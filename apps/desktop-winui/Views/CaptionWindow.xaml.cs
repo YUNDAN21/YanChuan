@@ -9,17 +9,17 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using Windows.Foundation;
 using Windows.Graphics;
+using Row = LiveCaptions.Desktop.ViewModels.CaptionRow;
 
 namespace LiveCaptions.Desktop.Views;
 
 public sealed partial class CaptionWindow : Window
 {
-    public sealed record Row(string Key, string Time, string Text, bool Pending, string SourceKey, int SourceOffset,
-                             string Translation = "");
     private readonly DesktopViewModel model;
     private readonly Func<(string? Microphone, string? System)> devices;
-    private readonly ObservableCollection<Row> rows = [];
-    private readonly Dictionary<string, List<string>> splitCache = [];
+    private readonly CaptionHistoryRows historyRows = new();
+    private ObservableCollection<CaptionDisplayRow> rows => historyRows.Rows;
+    private readonly CaptionSplitCache splitCache = new();
     private readonly Dictionary<string, double> glyphWidths = [];
     private readonly TextBlock measure = new() { FontSize = 26 };
     private bool expanded, following = true, disposed, rendering, dirty;
@@ -28,6 +28,8 @@ public sealed partial class CaptionWindow : Window
     private (string Key, int Offset)? reflowAnchor;
     private readonly CaptionSurface surface;
     private readonly CaptionChromeState chrome = new();
+    private readonly RenderInvalidation renderRequests;
+    private Action? pendingFrame;
     private readonly DispatcherTimer hoverTimer = new() { Interval = TimeSpan.FromMilliseconds(100) };
     private DateTime? outsideSince;
     private bool chromeVisible = true, initialized;
@@ -35,6 +37,7 @@ public sealed partial class CaptionWindow : Window
     public CaptionWindow(DesktopViewModel model, Func<(string?, string?)> devices)
     {
         this.model = model; this.devices = devices;
+        renderRequests = new(QueueFrame, RenderFrame);
         InitializeComponent();
         AppIcons.Apply(this);
         ExtendsContentIntoTitleBar = true; SetTitleBar(DragRegion);
@@ -66,7 +69,8 @@ public sealed partial class CaptionWindow : Window
         };
         Closed += async (_, _) =>
         {
-            disposed = true; model.Changed -= Changed;
+            disposed = true; model.Changed -= Changed; historyRows.Invalidate();
+            renderRequests.Dispose(); pendingFrame = null; CompositionTarget.Rendering -= RenderingFrame;
             hoverTimer.Stop(); surface.Dispose();
             try { await model.WatchCaptionsAsync(false); } catch (Exception) { }
             if (model.Active && model.Mode == "captions")
@@ -156,6 +160,8 @@ public sealed partial class CaptionWindow : Window
 
     private void Changed(string kind)
     {
+        if (kind is "captions.reset" or "snapshot" or "configuration") historyRows.Invalidate();
+        if (kind is "captions.reset" or "snapshot") splitCache.Clear();
         StartButton.IsEnabled = model.Connected && (!model.Active || model.Mode == "captions");
         var running = model.Active && model.Mode == "captions";
         StartIcon.Glyph = running ? "\uE71A" : "\uE768";
@@ -175,7 +181,7 @@ public sealed partial class CaptionWindow : Window
             var row = rows[panel.FirstVisibleIndex];
             reflowAnchor = (row.SourceKey, row.SourceOffset);
         }
-        lastWidth = args.NewSize.Width; splitCache.Clear(); RequestRender();
+        lastWidth = args.NewSize.Width; splitCache.Clear(); historyRows.Invalidate(); RequestRender();
     }
     private void ToggleHistory(object sender, RoutedEventArgs args)
     {
@@ -186,67 +192,55 @@ public sealed partial class CaptionWindow : Window
         IconActions.Describe(HistoryButton, expanded ? "收起历史" : "展开历史");
         UpdateHover(immediate: true);
         ResizeWindow();
-        following = true; splitCache.Clear(); RequestRender();
+        following = true; splitCache.Clear(); historyRows.Invalidate(); RequestRender();
     }
 
-    private async void RequestRender()
+    private void QueueFrame(Action render)
+    {
+        pendingFrame = render;
+        CompositionTarget.Rendering += RenderingFrame;
+    }
+
+    private void RenderingFrame(object? sender, object args)
+    {
+        CompositionTarget.Rendering -= RenderingFrame;
+        var render = pendingFrame; pendingFrame = null;
+        // Mutate item collections after composition has finished walking the visual tree.
+        if (render is not null) DispatcherQueue.TryEnqueue(() => render());
+    }
+
+    private void RequestRender()
     {
         dirty = true;
+        if (rendering || disposed || !model.Connected || SubtitleArea.ActualWidth <= 0) return;
+        renderRequests.Request();
+    }
+
+    private async void RenderFrame()
+    {
         if (rendering || disposed || !model.Connected || SubtitleArea.ActualWidth <= 0) return;
         rendering = true;
         try
         {
-            while (dirty && !disposed)
+            if (dirty && !disposed)
             {
                 dirty = false;
                 if (model.Configuration.Captions.Enabled && model.Configuration.Captions.DisplayMode != "original")
                 {
                     RenderTranslations();
-                    continue;
                 }
-                var width = Math.Max(40, SubtitleArea.ActualWidth - (expanded ? 108 : 0));
-                var source = model.Captions.ToList();
-                if (!expanded) source = source.TakeLast(2).ToList();
-                if (model.Pending is { } pending) source.Add(pending);
-                var output = new List<Row>();
-                foreach (var entry in source)
+                else if (expanded)
                 {
-                    var key = $"{entry.Key}:{entry.Text}";
-                    if (!splitCache.TryGetValue(key, out var lines))
-                    {
-                        // Measured widths stay cached here; each request carries only this text's glyphs.
-                        var widths = new Dictionary<string, double>();
-                        foreach (var rune in entry.Text.EnumerateRunes())
-                        {
-                            var character = rune.ToString();
-                            if (!glyphWidths.TryGetValue(character, out var glyph))
-                            {
-                                measure.Text = character; measure.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
-                                glyph = glyphWidths[character] = measure.DesiredSize.Width;
-                            }
-                            widths[character] = glyph;
-                        }
-                        lines = WireJson.Read<List<string>>(await model.Backend.CallAsync("subtitle.split",
-                            new { entry.Text, width, glyph_widths = widths }));
-                        if (!entry.Pending) splitCache[key] = lines;
-                    }
-                    int offset = 0;
-                    for (int i = 0; i < lines.Count; i++)
-                    {
-                        var start = entry.Text.IndexOf(lines[i], offset, StringComparison.Ordinal);
-                        if (start < 0) start = offset;
-                        output.Add(new Row($"{entry.Key}:{start}", i == 0 ? TranscriptEntry.Format(entry.StartSeconds) : "",
-                            lines[i], entry.Pending, entry.Key, start));
-                        offset = start + lines[i].Length;
-                    }
-                }
-                if (disposed) break;
-                if (expanded)
-                {
-                    UpdateRows(output);
+                    if (!await historyRows.UpdateAsync(model.Captions, model.Pending, SplitAsync))
+                        dirty = true;
+                    else if (!disposed) FollowRows();
                 }
                 else
                 {
+                    var output = new List<Row>();
+                    foreach (var entry in CaptionHistoryRows.Tail(model.Captions, model.Pending))
+                        CaptionHistoryRows.Append(output, entry, await SplitAsync(entry));
+                    if (disposed) return;
                     var tail = output.TakeLast(2).Select(row => row.Text).ToList();
                     Line1.Text = tail.Count > 1 ? tail[0] : "";
                     Line2.Text = tail.Count > 0 ? tail[^1] : "字幕将在这里显示";
@@ -254,43 +248,50 @@ public sealed partial class CaptionWindow : Window
             }
         }
         catch (Exception error) { if (!disposed) Status.Text = error.Message; }
-        finally { rendering = false; }
+        finally { rendering = false; if (dirty) RequestRender(); }
+    }
+
+    private async Task<List<string>> SplitAsync(CaptionEntry entry)
+    {
+        if (splitCache.TryGetValue(entry, out var cached)) return cached;
+        var width = Math.Max(40, SubtitleArea.ActualWidth - (expanded ? 108 : 0));
+        // Measured widths stay cached here; each request carries only this text's glyphs.
+        var widths = new Dictionary<string, double>();
+        foreach (var rune in entry.Text.EnumerateRunes())
+        {
+            var character = rune.ToString();
+            if (!glyphWidths.TryGetValue(character, out var glyph))
+            {
+                measure.Text = character; measure.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+                glyph = glyphWidths[character] = measure.DesiredSize.Width;
+            }
+            widths[character] = glyph;
+        }
+        var lines = WireJson.Read<List<string>>(await model.Backend.CallAsync("subtitle.split",
+            new { entry.Text, width, glyph_widths = widths }));
+        if (!entry.Pending && width == Math.Max(40, SubtitleArea.ActualWidth - (expanded ? 108 : 0)))
+            splitCache.Add(entry, lines);
+        return lines;
     }
 
     private void RenderTranslations()
     {
-        var translatedOnly = model.Configuration.Captions.DisplayMode == "translated";
-        TranslationResult? Result(TranslationUnit unit) => model.Translations.TryGetValue(unit.Key, out var result)
-            && result.SourceText == unit.Text && result.TargetLanguage == model.Configuration.Captions.TargetLanguage
-            ? result : null;
         if (expanded)
         {
-            var output = model.TranslationUnits.Select(unit =>
-            {
-                var result = Result(unit);
-                var translation = result?.State == "ready" ? result.Text
-                    : result?.State == "error" ? "翻译失败" : result?.State == "skipped" ? "未翻译" : "翻译中…";
-                return new Row(unit.Key, TranscriptEntry.Format(unit.StartSeconds),
-                    translatedOnly ? translation : unit.Text, unit.Pending, unit.Key, 0,
-                    translatedOnly ? "" : translation);
-            }).ToList();
-            UpdateRows(output);
+            historyRows.UpdateTranslations(model.Configuration.Captions, model.TranslationUnits, model.Translations);
+            FollowRows();
             return;
         }
         var display = SubtitleProjection.Compact(model.Configuration.Captions, model.TranslationUnits, model.Translations);
         Line1.Text = display.Top; Line2.Text = display.Bottom;
     }
 
-    private void UpdateRows(List<Row> output)
+    private void FollowRows()
     {
-        int common = 0;
-        while (common < rows.Count && common < output.Count && rows[common] == output[common]) common++;
-        while (rows.Count > common) rows.RemoveAt(rows.Count - 1);
-        for (int i = common; i < output.Count; i++) rows.Add(output[i]);
         if (following && rows.Count > 0) History.ScrollIntoView(rows[^1]);
         else if (reflowAnchor is { } anchor)
         {
-            var row = output.LastOrDefault(r => r.SourceKey == anchor.Key && r.SourceOffset <= anchor.Offset);
+            var row = rows.LastOrDefault(r => r.SourceKey == anchor.Key && r.SourceOffset <= anchor.Offset);
             if (row is not null) History.ScrollIntoView(row, ScrollIntoViewAlignment.Leading);
             reflowAnchor = null;
         }

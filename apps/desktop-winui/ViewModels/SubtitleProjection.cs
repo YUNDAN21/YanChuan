@@ -12,12 +12,17 @@ public static class SubtitleProjection
     public static (string Top, string Bottom) Compact(CaptionSettings settings,
         IReadOnlyList<TranslationUnit> units, IReadOnlyDictionary<string, TranslationResult> results)
     {
-        var ready = units.Where(unit => Matching(unit, settings, results)?.State == "ready").ToList();
         if (settings.DisplayMode == "translated")
         {
-            var tail = ready.TakeLast(2).Select(unit => Matching(unit, settings, results)!.Text).ToList();
-            return (tail.Count > 1 ? tail[0] : "", tail.Count > 0 ? tail[^1]
-                : units.Count > 0 ? "翻译中…" : "译文将在这里显示");
+            string? bottom = null;
+            for (int index = units.Count - 1; index >= 0; index--)
+            {
+                var result = Matching(units[index], settings, results);
+                if (result?.State != "ready") continue;
+                if (bottom is not null) return (result.Text, bottom);
+                bottom = result.Text;
+            }
+            return ("", bottom ?? (units.Count > 0 ? "翻译中…" : "译文将在这里显示"));
         }
         var current = units.LastOrDefault();
         return (current?.Text ?? "", current is null ? "字幕和译文将在这里显示"

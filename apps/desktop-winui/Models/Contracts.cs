@@ -43,7 +43,9 @@ public sealed record MeetingMetadata(string Id, string Title, string StartedAt, 
                                      string Status, int SummaryCursor);
 public sealed record MeetingData(string Directory, MeetingMetadata Metadata,
                                  List<TranscriptEntry> Entries, List<SummaryEntry> Summaries,
-                                 string ExportError = "");
+                                 string ExportError = "", string? RecordingPath = null);
+public sealed record MeetingRecordingInfo(string MeetingId, string? RecordingPath);
+public sealed record RecordingRetentionPreview(string Token, int DeletionCount, long TotalBytes);
 public sealed record DeletedMeeting(string Id, string Directory, string Title, bool Current);
 public sealed record MeetingItem(string Directory, string Title, string StartedAt, string Status,
                                  string? EndedAt = null)
@@ -175,6 +177,10 @@ public sealed class Configuration
     public int ChatContextTokens { get; set; } = 272000;
     public string ChatModel { get; set; } = "";
     public string ChatReasoningEffort { get; set; } = "default";
+    public string RecordingRetention { get; set; } = "none";
+    public int RecordingRetentionCount { get; set; } = 10;
+    public string RecordingDirectory { get; set; } = "";
+    public long RecordingBytesPerHour { get; set; } = 115200044;
 }
 public sealed record AudioSourceState(string Source, string? RequestedSource = null,
                                      bool Switching = false, string Error = "");

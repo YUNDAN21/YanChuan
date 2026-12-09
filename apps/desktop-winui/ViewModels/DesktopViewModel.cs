@@ -9,6 +9,7 @@ namespace LiveCaptions.Desktop.ViewModels;
 
 public sealed class DesktopViewModel : INotifyPropertyChanged
 {
+    private static readonly PropertyChangedEventArgs AllPropertiesChanged = new(null);
     public IBackendClient Backend { get; }
     public Action<Action> Post { get; set; } = action => action();
     public event PropertyChangedEventHandler? PropertyChanged;
@@ -31,6 +32,7 @@ public sealed class DesktopViewModel : INotifyPropertyChanged
     public string TranslationStatus { get; private set; } = "";
     public CaptionEntry? Pending { get; private set; }
     public string Directory { get; private set; } = "";
+    public string? RecordingPath { get; private set; }
     public string MeetingTitle { get; private set; } = "";
     public string MeetingStartedAt { get; private set; } = "";
     public string? MeetingEndedAt { get; private set; }
@@ -90,6 +92,16 @@ public sealed class DesktopViewModel : INotifyPropertyChanged
     }
 
     public async Task RetryExportAsync() => await Backend.CallAsync("meetings.export");
+
+    public async Task<bool> ConfigureRecordingRetentionAsync(string mode, int count,
+        Func<RecordingRetentionPreview, Task<bool>> confirm)
+    {
+        var preview = WireJson.Read<RecordingRetentionPreview>(await Backend.CallAsync(
+            "recordings.preview", new { mode, count }));
+        if (preview.DeletionCount > 0 && !await confirm(preview)) return false;
+        await Backend.CallAsync("recordings.configure", new { mode, count, confirmation = preview.Token });
+        return true;
+    }
 
     public async Task RefreshDevicesAsync()
     {
@@ -166,6 +178,7 @@ public sealed class DesktopViewModel : INotifyPropertyChanged
         if (MeetingId != deleted.Id) return;
         Directory = MeetingTitle = MeetingId = MeetingStartedAt = "";
         MeetingEndedAt = null;
+        RecordingPath = null;
         Entries.Clear(); Summaries.Clear(); ChatMessages.Clear();
         chatPreview = null;
         ChatContext = new(); ChatActivity = "";
@@ -247,6 +260,10 @@ public sealed class DesktopViewModel : INotifyPropertyChanged
                 if (!string.IsNullOrEmpty(AudioSource.Error)) Error = AudioSource.Error;
                 break;
             case "meeting.loaded": LoadMeeting(WireJson.Read<MeetingData>(value.Payload)); break;
+            case "meeting.recording":
+                var recording = WireJson.Read<MeetingRecordingInfo>(value.Payload);
+                if (recording.MeetingId == MeetingId) RecordingPath = recording.RecordingPath;
+                break;
             case "meeting.renamed":
                 var metadata = WireJson.Read<MeetingMetadata>(value.Payload);
                 if (metadata.Id == MeetingId) MeetingTitle = metadata.Title;
@@ -341,6 +358,7 @@ public sealed class DesktopViewModel : INotifyPropertyChanged
         {
             Directory = MeetingTitle = MeetingId = MeetingStartedAt = "";
             MeetingEndedAt = null;
+            RecordingPath = null;
             Entries.Clear(); Summaries.Clear(); ChatMessages.Clear();
             chatPreview = null;
             ChatContext = new(); ChatActivity = "";
@@ -354,6 +372,7 @@ public sealed class DesktopViewModel : INotifyPropertyChanged
         Directory = value.Directory; MeetingTitle = value.Metadata.Title; MeetingId = value.Metadata.Id;
         MeetingStartedAt = value.Metadata.StartedAt; MeetingEndedAt = value.Metadata.EndedAt;
         ExportError = value.ExportError;
+        RecordingPath = value.RecordingPath;
         ChatContext = new(); ChatActivity = "";
         chatPreview = null;
         ChatMessages.Clear();
@@ -371,7 +390,7 @@ public sealed class DesktopViewModel : INotifyPropertyChanged
 
     private void Notify(string kind)
     {
-        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(null));
+        PropertyChanged?.Invoke(this, AllPropertiesChanged);
         Changed?.Invoke(kind);
     }
 

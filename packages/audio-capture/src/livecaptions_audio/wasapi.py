@@ -103,6 +103,7 @@ class WasapiRecording:
         self._tracks: list[deque[CapturedBlock]] = [deque(), deque()]
         self._source_tracks = dict(zip(("microphone", "system"), self._tracks, strict=True))
         self._blocks_lock = threading.Lock()
+        self._close_requested = False
         self._source_lock = threading.Lock()
         self._stop_at = None
         self._source_requests: Queue[tuple[str, Future[str]]] = Queue()
@@ -170,9 +171,18 @@ class WasapiRecording:
         return self.archive if self.archive is not None else self.backlog
 
     def close(self):
-        """Release the owned backlog once nothing reads this recording any more."""
-        if self.backlog is not None:
-            self.backlog.close()
+        """Release the backlog and stopped PCM once nothing reads this recording any more."""
+        try:
+            if self.backlog is not None:
+                self.backlog.close()
+        finally:
+            # A timed-out stop may still have callbacks running; their owner thread must
+            # finish before its buffers can be discarded.
+            with self._blocks_lock:
+                self._close_requested = True
+                if self.done_event.is_set():
+                    for track in self._tracks:
+                        track.clear()
 
     @staticmethod
     def _validate_source(source):
@@ -377,6 +387,13 @@ class WasapiRecording:
                     logger.exception("Failed to finish audio archive")
             self.ready_event.set()
             self.done_event.set()
+            with self._blocks_lock:
+                if self._close_requested:
+                    for track in self._tracks:
+                        track.clear()
+            with _OWNERS_LOCK:
+                if self in _OWNERS:
+                    _OWNERS.remove(self)
 
     def window(self, start: float, end: float) -> AudioData:
         duration = (

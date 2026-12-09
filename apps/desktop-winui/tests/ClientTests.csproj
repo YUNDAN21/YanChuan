@@ -19,6 +19,8 @@
     <Compile Include="../ViewModels/DesktopViewModel.cs" Link="DesktopViewModel.cs" />
     <Compile Include="../ViewModels/NotesViewModel.cs" Link="NotesViewModel.cs" />
     <Compile Include="../ViewModels/SubtitleProjection.cs" Link="SubtitleProjection.cs" />
+    <Compile Include="../ViewModels/CaptionHistoryRows.cs" Link="CaptionHistoryRows.cs" />
+    <Compile Include="../ViewModels/RenderInvalidation.cs" Link="RenderInvalidation.cs" />
     <Compile Include="../ViewModels/CaptionChromeState.cs" Link="CaptionChromeState.cs" />
     <Compile Include="../ViewModels/MeetingListProjection.cs" Link="MeetingListProjection.cs" />
     <Compile Include="../Rendering/MarkdownDocument.cs" Link="MarkdownDocument.cs" />

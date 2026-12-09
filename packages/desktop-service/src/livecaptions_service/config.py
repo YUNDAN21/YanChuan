@@ -10,6 +10,7 @@ from livecaptions_meetings import (
     PromptTemplateLibrary,
     default_prompt_templates,
 )
+from livecaptions_meetings.recordings import validate_retention
 
 
 @dataclass
@@ -29,8 +30,11 @@ class MeetingSettings:
     chat_context_tokens: int = 272000
     chat_model: str = ""
     chat_reasoning_effort: str = "default"
+    recording_retention: str = "none"
+    recording_retention_count: int = 10
 
     def __post_init__(self):
+        validate_retention(self.recording_retention, self.recording_retention_count)
         if self.prompt_templates is None:
             library = PromptTemplateLibrary(default_prompt_templates(), "general")
             if self.summary_prompt != SUMMARY_SYSTEM_PROMPT:
@@ -72,6 +76,7 @@ class MeetingSettings:
         return cls(**{key: value for key, value in data.items() if key in cls.__dataclass_fields__})
 
     def save(self, path: Path):
+        validate_retention(self.recording_retention, self.recording_retention_count)
         self.profile_library()
         self.template_library()
         if not isinstance(self.chat_model, str) or len(self.chat_model) > 1024:

@@ -26,6 +26,17 @@ from .notes import NoteStore
 from .profiles import ApiProfile, ApiProfileLibrary
 from .prompts import SUMMARY_SYSTEM_PROMPT
 from .protocols import PROTOCOL_LABELS
+from .recordings import (
+    RECORDING_FILENAME,
+    MeetingRecording,
+    RecordingFile,
+    apply_recording_retention,
+    plan_recording_retention,
+    recording_files,
+    recording_path,
+    repair_recording,
+    validate_retention,
+)
 from .store import MeetingStore, MeetingSummary, TranscriptEntry, list_meetings, timestamp
 from .templates import PromptTemplate, PromptTemplateLibrary, default_prompt_templates
 from .worker import SummaryClient, SummaryWorker
@@ -35,6 +46,7 @@ __all__ = [
     "CHAT_SYSTEM_PROMPT",
     "COMPACTION_PROMPT",
     "PROTOCOL_LABELS",
+    "RECORDING_FILENAME",
     "SUMMARY_SYSTEM_PROMPT",
     "AgentCatalog",
     "AgentModel",
@@ -49,6 +61,7 @@ __all__ = [
     "LocalAgentClient",
     "LocalAgentSettings",
     "MeetingAgent",
+    "MeetingRecording",
     "MeetingReference",
     "MeetingStore",
     "MeetingSummary",
@@ -57,11 +70,13 @@ __all__ = [
     "NoteStore",
     "PromptTemplate",
     "PromptTemplateLibrary",
+    "RecordingFile",
     "SummaryClient",
     "SummaryError",
     "SummarySettings",
     "SummaryWorker",
     "TranscriptEntry",
+    "apply_recording_retention",
     "chat_context_usage",
     "create_summary_client",
     "default_prompt_templates",
@@ -71,5 +86,10 @@ __all__ = [
     "local_agent_catalog",
     "local_agent_version",
     "meeting_for_deletion",
+    "plan_recording_retention",
+    "recording_files",
+    "recording_path",
+    "repair_recording",
     "timestamp",
+    "validate_retention",
 ]

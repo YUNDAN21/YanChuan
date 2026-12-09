@@ -77,6 +77,12 @@ class Router:
             s.configure_schedule(params["minutes"], params["automatic"])
         elif method == "configuration.get":
             return s.configuration()
+        elif method == "recordings.preview":
+            return s.preview_recording_retention(params["mode"], params.get("count", 10))
+        elif method == "recordings.configure":
+            return s.configure_recording_retention(
+                params["mode"], params.get("count", 10), confirmation=params.get("confirmation")
+            )
         elif method == "models.list":
             return s.model_inventory()
         elif method == "models.configure":

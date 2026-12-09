@@ -44,7 +44,7 @@ public partial class App : Application
         window = new MainWindow(model, dataRoot, Argument(arguments, "--verify") ?? captionVerification,
                                 Argument(arguments, "--report"), captionVerification is not null,
                                 arguments.Contains("--verify-startup"), arguments.Contains("--verify-exit"),
-                                Argument(arguments, "--screenshot"));
+                                Argument(arguments, "--screenshot"), arguments.Contains("--verify-recordings"));
         window.Closed += (_, _) => { instanceLock?.Dispose(); instanceLock = null; };
         window.Activate();
         StartupMetrics.Record("window_activated");

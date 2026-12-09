@@ -20,6 +20,8 @@ WinUI 在启动后台连接前先设置 UI 调度，连接期间的事件与断�
 
 自包含发布对应用、WinRT、WinUI、App SDK 投影、Bootstrap 与 WinUIEx 选择性启用 ReadyToRun，缩短启动路径的 JIT 等待。Windows SDK 大投影、Markdig、SkiaSharp 和 CSharpMath 保持 IL；开发构建和 C# 客户端测试沿用原有编译方式。发布配置与程序集状态检查见[架构说明](decoupling.md)。
 
+字幕窗按显示帧合并呈现更新，复用已确认历史行及待定行的控件绑定；紧凑模式只投影最后两段与当前待定字幕，分行缓存最多保留 256 项、128 Ki 个字符。完整字幕、译文及事件处理保持不变，窗口宽度、显示模式或会话改变时重新投影。
+
 ## 方法
 
 | 方法 | 参数 / 返回 |
@@ -46,6 +48,8 @@ WinUI 在启动后台连接前先设置 UI 调度，连接期间的事件与断�
 | `summary.request` | 是否有未总结内容；成功后保存并推进检查点 |
 | `schedule.set` | 整数 `minutes` 1–120、`automatic` |
 | `configuration.get` | 本地配置，含 API 密钥，勿记录 |
+| `recordings.preview` | `mode`: none / recent / all，整数 `count`（1–999，默认 10）；返回 `token`、`deletion_count`、`total_bytes`，不保存、不删除 |
+| `recordings.configure` | 同一 `mode`、`count` 与预览的 `confirmation` token；存在待删除录音时必须确认且清理范围未变化，成功后保存设置并清理 |
 | `profiles.save` | `profiles` 列表和 `selected_id`，先校验再原子保存 |
 | `profiles.select` | 配置 `id`；当前总结任务保持旧客户端快照 |
 | `profiles.models` | `base_url`、`api_key`、`protocol`；返回去重排序的模型 ID 列表，允许使用未保存草稿，不需要填写 model |
@@ -78,6 +82,7 @@ WinUI 在启动后台连接前先设置 UI 调度，连接期间的事件与断�
 - `session.source`：`source` 为实际音源，`requested_source` 为待切换音源（无请求时 null），`switching` 为切换状态，失败时附 `error`。按事件所属 session_id 应用，完成事件可能早于请求响应。快照中以 `audio_source` 提供同样的状态字段。
 - `progress`：核心启动阶段、状态及秒数；`file.progress`：已处理秒数与块数。
 - `meeting.loaded`：元数据、目录、完整转写和总结；`transcript`：新增确认记录。
+- `meeting.recording`：`meeting_id` 与可空的 `recording_path`，更新当前会议的录音操作；快照和 `meeting.loaded` 同样提供 `recording_path`，不写入会议导出。
 - `meeting.renamed`：更新后的会议元数据；`chat.updated`：`meeting_id`、全部消息和 `context` 状态。聊天事件归属以 payload 的会议 ID 为准，外层 session_id 仍属于当前识别会话。
 - `chat.preview` 提供 `meeting_id`、`request_id`、`revision` 和当前已生成的 `text`，只用于展示正在回答的请求。切换会议时可从 `chat.list` 恢复该预览。任务完成、失败或取消后，以 `chat.updated` 的最终状态为准。
 - `meeting.deleted`：id/title/directory/current，删除成功后移除历史项；若删除的是当前会议，清空转写、总结、问答和会议名称，后端回到 idle。
@@ -178,6 +183,8 @@ SQLite `chat_message` 表按需创建，不改已有转写和总结。消息包�
 旧 selected_model/directory 保留；旧 ModelScope 选择映射到当前唯一有效 Hugging Face 源，旧 safetensors 缓存保持原位。
 模型管理不会修改会议、API 密钥、模板、翻译或外观文件。模型切换和服务 close 显式释放原生权重。
 
+任一会议、独立字幕或文件转写进入 ended/error、完成停止后补读时，桌面服务开始计时。空闲满 10 分钟调用 `DesktopRuntime.close()`，释放识别、人声检测和端点模型；失败和取消的任务同样计时。时限为服务常量 `MODEL_IDLE_UNLOAD_SECONDS`，不是用户设置。新任务取消待执行计时，若卸载已开始则等待关闭后按原设备、原 Q8_0 配置重新加载，沿用已有 progress 事件。退出、模型切换和空闲卸载串行协调，不重复关闭同一模型；GPU 失败不转 CPU。总结、问答、笔记和翻译继续独立工作。卸载可释放显存和部分进程内存，但分配器与驱动可能保留高水位。
+
 GGUF 结构检查在进程内最多缓存 16 个文件版本，键包含解析后的绝对路径、大小、纳秒修改时间、创建/状态时间与文件标识。修改或替换文件后重新检查；失败不缓存，返回结果相互独立。识别型号与精度仍在每次引擎加载时核对，模型装入设备的时机不变。
 
 后台默认加载包内 `backend/native/crispasr.dll`，开发模式加载 `runtime/native/win-x64/crispasr.dll`。
@@ -204,3 +211,15 @@ WinUI 的“API 配置”中点击“获取模型列表”，随后在模型框�
 问答/历史压缩默认 180 秒任务时限，期间 `chat.activity` 带当前阶段与已等待秒数；超时保存失败状态，可以重新发送，原记录和总结检查点保留。API 日志位于应用数据目录的 `data/desktop-backend/stderr.log`，新增请求阶段、耗时、正文块计数及 token 数字，不包含请求或响应正文。
 
 本地 Agent 的诊断日志使用同一请求 ID 串起问答阶段、CLI 类型、首次正文耗时、总耗时、增量数、退出码及失败类别。言川只记录诊断字段，CLI stderr 用于本地归类错误。
+
+## 原始录音保留
+
+会议设置 `recording_retention` 支持 `none`（默认不保存）、`recent` 和 `all`；`recording_retention_count` 为 1–999 的整数，默认 10，选择 recent 时使用。旧配置缺少字段时按 none / 10 处理。它们随现有会议设置持久化，不是密钥字段。`configuration` 还提供 `recording_directory` 和 `recording_bytes_per_hour`，供界面呈现位置与大小。
+
+只保存实时会议实际接收的混合单声道 16 kHz 音频，包括切换音源后的内容。文件固定为该会议目录下的 `recording.wav`，16-bit PCM WAV，与 PcmSpool 使用相同量化和时间线。实测十分钟为 19,200,044 字节，每小时约 115.2 MB（109.9 MiB）。字幕模式和文件导入不保存、不复制、不占保留数量。录音不进入 Markdown / JSON 内容导出，也不进入安装包或公开源码。
+
+`livecaptions_meetings.MeetingRecording(directory, on_error)` 流式接收 PCM16 字节，增量更新 WAV 长度，不积累整场音频。采集包 `RecordingBacklog` 将混合 PCM 同时交给临时 PcmSpool 和可注入录音写入器；关闭前仍可从 spool 补读，关闭后释放临时文件。录音写入失败只报告一条 error，转写继续，已写出的部分保留。下次服务启动调用 `repair_recording`，按实际文件长度修复未完成的 WAV 头；不保证断电或物理介质损坏后的数据恢复。WAV 采用 RIFF 格式，单文件上限约 4 GiB（约 37 小时），达到上限时按写入失败处理并保留已有录音。
+
+会议库 `recording_path`、`recording_files`、`plan_recording_retention` 与 `apply_recording_retention` 提供独立路径查询、清理预览和清理接口，只操作固定录音文件，按数据库中的会议开始时间排序。recent 在录音写完和设置改变后保留最新 N 场录音；正在录音的文件计入排序但永不在活动期间删除，短暂超出上限会在结束后清理。all 不删。none 不为新会议创建录音；设置变更时清理已完成录音，当前正在录制的文件继续写完并保留，后续可通过新的预览确认删除。改变保存方式不在当前会议中途启停录音。删除会议仍通过原会议删除 API 连同录音一起删除，笔记继续保留。
+
+服务用预览 token 绑定方式、数量、待删除路径、大小和修改时间。预览不改变设置，取消不保存；确认范围变化则拒绝保存，要求重新预览，避免删除未确认的录音。保存设置后的清理只使用已确认的文件清单，不因这期间新出现录音而扩大删除范围。WinUI 设置页展示数量、总大小及不可恢复提示，默认按钮为取消；会议页仅在服务返回录音路径时显示“在文件夹中显示录音”，将该路径交给资源管理器选中文件，不拼路径、不自行删除。

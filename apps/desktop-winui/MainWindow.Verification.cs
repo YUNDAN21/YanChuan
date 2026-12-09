@@ -17,6 +17,51 @@ public sealed partial class MainWindow
 {
     // ── Silent verification ─────────────────────────────────────────────────
 
+    private async Task VerifyRecordingsAsync()
+    {
+        try
+        {
+            if (!Model.Connected) throw new InvalidOperationException("后端未连接");
+            var meeting = Model.Meetings.First();
+            await Model.OpenAsync(meeting);
+            ShowView("meeting");
+            if (string.IsNullOrEmpty(Model.RecordingPath) || RecordingButton.Visibility != Visibility.Visible)
+                throw new InvalidOperationException("会议页录音操作未显示");
+            await CaptureVerificationAsync(Root, "recording-meeting");
+            ShowView("settings");
+            SettingsNav.SelectedItem = SettingsNav.Items.OfType<ListViewItem>().First(item => (string)item.Tag == "audio");
+            RecordingRetentionPicker.SelectedIndex = 1;
+            RecordingRetentionCount.Value = 10;
+            await CaptureVerificationAsync(Root, "recording-settings");
+            var original = Model.Configuration.RecordingRetention;
+            RecordingRetentionPicker.SelectedIndex = 0;
+            SaveRecordingRetention(this, new RoutedEventArgs());
+            ContentDialog? dialog = null;
+            var deadline = DateTime.UtcNow.AddSeconds(10);
+            while (dialog is null)
+            {
+                if (DateTime.UtcNow > deadline) throw new TimeoutException("录音删除确认未显示");
+                await Task.Delay(25);
+                foreach (var popup in VisualTreeHelper.GetOpenPopupsForXamlRoot(Root.XamlRoot))
+                    if (FindDialog(popup.Child) is { } found) { dialog = found; break; }
+            }
+            await CaptureVerificationAsync(dialog, "recording-confirmation");
+            dialog.Hide();
+            while (savingRecording) await Task.Delay(25);
+            var settings = WireJson.Read<Configuration>(await Model.Backend.CallAsync("configuration.get"));
+            if (settings.RecordingRetention != original) throw new InvalidOperationException("取消确认改变了设置");
+            if (reportPath is not null) await File.WriteAllTextAsync(reportPath, JsonSerializer.Serialize(new {
+                success = true, silent = true, device_opened = false, recording_action_visible = true,
+                settings_visible = true, confirmation_visible = true, cancellation_preserved_settings = true
+            }));
+        }
+        catch (Exception error)
+        {
+            if (reportPath is not null) await File.WriteAllTextAsync(reportPath,
+                JsonSerializer.Serialize(new { success = false, error = error.Message, stack = error.StackTrace }));
+        }
+    }
+
     private async Task VerifyAsync(string file)
     {
         var completed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);

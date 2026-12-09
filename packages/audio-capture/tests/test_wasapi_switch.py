@@ -2,6 +2,7 @@
 
 import threading
 import time
+import weakref
 from types import SimpleNamespace
 
 import numpy as np
@@ -161,6 +162,44 @@ def test_stop_signal_freezes_duration_and_rejects_late_callbacks(devices):
     assert all(s.closed for s in devices.streams)
 
 
+def test_stopped_recording_releases_ownership_but_stays_readable_until_close(devices):
+    capture = WasapiRecording("system", None, None, None)
+    capture.start()
+    devices.clock = 100.1
+    devices.latest("system").emit(0.8)
+    block = weakref.ref(capture._tracks[1][0].samples)
+    capture.stop()
+    capture.thread.join(3)
+    assert capture not in wasapi._OWNERS
+    np.testing.assert_allclose(capture.window(0, 0.1).samples, 0.8, atol=1e-6)
+    capture.close()
+    capture.close()
+    assert block() is None
+    assert not any(capture._tracks)
+
+
+def test_close_keeps_buffers_and_ownership_until_device_teardown_finishes(devices):
+    capture = WasapiRecording("system", None, None, None)
+    capture.start()
+    try:
+        devices.clock = 100.1
+        devices.latest("system").emit(0.8)
+        capture.close()
+        assert capture in wasapi._OWNERS
+        assert sum(len(track) for track in capture._tracks) == 1
+        fresh = WasapiRecording("system", None, None, None)
+        with pytest.raises(ASRError) as error:
+            fresh.start()
+        assert error.value.code == "capture_busy"
+    finally:
+        capture.stop()
+        capture.thread.join(3)
+        assert not any(capture._tracks)  # the earlier close is honored after teardown
+        capture.close()
+    assert capture not in wasapi._OWNERS
+    assert not any(capture._tracks)
+
+
 def test_stop_before_start_never_opens_devices(devices):
     capture = WasapiRecording("both", None, None, None)
     capture.request_stop()
@@ -267,3 +306,39 @@ def test_active_mix_counts_sources_at_each_sample_including_silent_source():
     actual = mix_samples(tracks, 0.2, active_gain=True)
     np.testing.assert_allclose(actual[:1600], 0.8)
     np.testing.assert_allclose(actual[1600:], 0.4)
+
+
+def test_recording_tee_receives_same_mixed_timeline_across_source_switch(devices, tmp_path):
+    from livecaptions_audio.recording import RecordingBacklog
+
+    class Recording:
+        pcm = b""
+
+        def append_pcm(self, pcm):
+            self.pcm += pcm
+
+        def finish(self):
+            pass
+
+    writer = Recording()
+    spool = PcmSpool(tmp_path)
+    capture = WasapiRecording("system", None, None, None, backlog=RecordingBacklog(spool, writer))
+    capture.start()
+    try:
+        devices.clock = 100.1
+        devices.latest("system").emit(0.8)
+        capture.set_source("both").result(3)
+        devices.clock = 100.2
+        devices.latest("system").emit(0.8)
+        devices.latest("microphone").emit(0.4)
+        capture.set_source("microphone").result(3)
+        devices.clock = 100.3
+        devices.latest("microphone").emit(0.4)
+        capture.stop()
+        saved = np.frombuffer(writer.pcm, "<i2").astype(np.float32) / 32768
+        np.testing.assert_array_equal(saved, spool.samples(0, 0.3))
+        np.testing.assert_allclose(saved[:1600], 0.8, atol=1e-4)
+        np.testing.assert_allclose(saved[1600:3200], 0.6, atol=1e-4)
+        np.testing.assert_allclose(saved[3200:], 0.4, atol=1e-4)
+    finally:
+        capture.close()

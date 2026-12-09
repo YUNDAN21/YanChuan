@@ -60,6 +60,17 @@ public sealed partial class MainWindow
     }
 
     private void OpenFolder(object sender, RoutedEventArgs args) => OpenDirectory(Model.Directory);
+    private void ShowRecording(object sender, RoutedEventArgs args)
+    {
+        if (string.IsNullOrEmpty(Model.RecordingPath)) return;
+        try
+        {
+            var start = new ProcessStartInfo("explorer.exe") { UseShellExecute = false };
+            start.ArgumentList.Add("/select," + Model.RecordingPath);
+            Process.Start(start);
+        }
+        catch (Exception error) { Model.ShowError(error); }
+    }
     private static void OpenDirectory(string directory)
     {
         if (System.IO.Directory.Exists(directory)) Process.Start(new ProcessStartInfo(directory) { UseShellExecute = true });
