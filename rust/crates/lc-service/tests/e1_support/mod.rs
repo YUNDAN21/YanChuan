@@ -23,7 +23,7 @@ use lc_meetings::http_transport::{
 use lc_service::runtime::{FileSession, PcmCaptureFactory, Runtime};
 use lc_service::{
     DesktopService, DesktopServiceOptions, EventObserver, InputSelection, ModelSettings, Result,
-    ServiceError, ServiceEvent, ServiceFacade, StartSession, SummaryCoordinatorHook,
+    ServiceError, ServiceEvent, ServiceFacade, StartSession, SummaryManager,
 };
 use parking_lot::Mutex;
 
@@ -57,7 +57,7 @@ pub fn with_options(
     options: DesktopServiceOptions,
     runtime: Arc<FakeRuntime>,
     http: Arc<dyn HttpClient>,
-    hook: Option<Arc<dyn SummaryCoordinatorHook>>,
+    hook: Option<Arc<dyn SummaryManager>>,
     idle: Duration,
 ) -> (Arc<DesktopService>, Receiver<ServiceEvent>) {
     let (send, events) = unbounded();
@@ -532,18 +532,28 @@ pub struct FakeSummary {
     pub calls: Mutex<Vec<String>>,
     pub worker: AtomicBool,
     pub busy: AtomicBool,
+    pub requested: AtomicBool,
     pub retire_gate: Mutex<Option<Gate>>,
     pub failure: Mutex<Option<ServiceError>>,
 }
 
-impl SummaryCoordinatorHook for FakeSummary {
+impl SummaryManager for FakeSummary {
     fn has_worker(&self) -> bool {
         self.worker.load(SeqCst)
     }
     fn is_busy(&self) -> bool {
-        self.busy.load(SeqCst)
+        self.has_worker() && self.busy.load(SeqCst)
     }
-    fn ensure_worker(&self, automatic: bool) -> Result<()> {
+    fn is_pending(&self) -> bool {
+        self.is_busy() || (self.has_worker() && self.requested.load(SeqCst))
+    }
+    fn ensure_worker(
+        &self,
+        _store: Arc<lc_meetings::MeetingStore>,
+        _settings: &lc_service::MeetingSettings,
+        automatic: bool,
+        _on_update: Arc<lc_meetings::worker::SummaryObserver>,
+    ) -> Result<()> {
         self.calls.lock().push(format!("ensure:{automatic}"));
         if let Some(error) = self.failure.lock().clone() {
             return Err(error);
@@ -555,13 +565,16 @@ impl SummaryCoordinatorHook for FakeSummary {
         self.calls.lock().push(format!("close:{drain}"));
         Ok(())
     }
-    fn retire(&self) -> Result<()> {
+    fn retire(&self, store: Option<Arc<lc_meetings::MeetingStore>>) -> Result<bool> {
         let gate = self.retire_gate.lock().take();
         if let Some(gate) = gate {
             gate.block();
         }
         self.calls.lock().push("retire".into());
         self.worker.store(false, SeqCst);
-        Ok(())
+        if let Some(store) = store {
+            store.close()?;
+        }
+        Ok(false)
     }
 }

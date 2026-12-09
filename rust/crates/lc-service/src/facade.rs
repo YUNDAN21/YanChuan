@@ -11,16 +11,6 @@ use crate::{
     StartSession, StartedSession, SubtitleSplit,
 };
 
-pub trait SummaryCoordinatorHook: Send + Sync {
-    /// Whether the current meeting owns a worker, including an idle worker.
-    fn has_worker(&self) -> bool;
-    /// Whether the current worker is actively summarizing.
-    fn is_busy(&self) -> bool;
-    fn ensure_worker(&self, automatic: bool) -> Result<()>;
-    fn close_current(&self, drain: bool) -> Result<()>;
-    fn retire(&self) -> Result<()>;
-}
-
 /// Application methods used by the JSONL adapter. Unit results map to wire true
 /// or, for close, to the shutdown object.
 pub trait ServiceFacade: Send + Sync {

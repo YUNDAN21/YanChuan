@@ -43,6 +43,7 @@ fn allowed(package: &str) -> Option<Dependencies> {
             &["parking_lot", "crossbeam-channel"],
         ),
         "lc-capture-wasapi" => (&["lc-capture", "lc-asr-core"], &["windows"]),
+        "lc-translation" => (&["lc-pycompat"], &["parking_lot", "serde"]),
         "lc-meetings" => (
             &["lc-pycompat"],
             &[
@@ -70,6 +71,7 @@ fn allowed(package: &str) -> Option<Dependencies> {
                 "lc-capture",
                 "lc-capture-wasapi",
                 "lc-meetings",
+                "lc-translation",
                 "lc-pycompat",
             ],
             &[
@@ -113,7 +115,7 @@ const MODELS: &[&str] = &[
     "lc-whisper-features",
     "lc-endpoint-smart-turn",
 ];
-const DESKTOP: &[&str] = &["lc-meetings", "lc-service", "lc-backend"];
+const DESKTOP: &[&str] = &["lc-meetings", "lc-translation", "lc-service", "lc-backend"];
 const POLICIES: &[&str] = &["lc-asr-segment", "lc-asr-pipeline", "lc-capture"];
 
 fn forbidden(source: &str, target: &str, direct: bool) -> bool {
@@ -122,11 +124,12 @@ fn forbidden(source: &str, target: &str, direct: bool) -> bool {
         || (MODELS.contains(&source) && POLICIES.contains(&target))
         || (source.starts_with("lc-asr-")
             && (target.starts_with("lc-capture") || target == "lc-tools"))
+        || (source == "lc-translation" && target != "lc-pycompat")
         || (source == "lc-meetings"
             && (target.starts_with("lc-asr-")
                 || target.starts_with("lc-capture")
                 || MODELS.contains(&target)
-                || matches!(target, "lc-service" | "lc-backend")))
+                || matches!(target, "lc-translation" | "lc-service" | "lc-backend")))
         || ((source.starts_with("lc-asr-") || source.starts_with("lc-capture"))
             && DESKTOP.contains(&target))
         // Service owns model composition. Only the direct backend edge is forbidden.
@@ -188,7 +191,7 @@ fn normal_dependencies_follow_workspace_contract() {
         .iter()
         .map(|&id| (packages[id]["name"].as_str().unwrap(), id))
         .collect();
-    assert_eq!(names.len(), 18, "workspace crate inventory");
+    assert_eq!(names.len(), 19, "workspace crate inventory");
 
     let mut findings = BTreeSet::new();
     let mut graph: InternalGraph<'_> = names.keys().map(|&name| (name, BTreeSet::new())).collect();

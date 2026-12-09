@@ -1,6 +1,10 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::time::Duration;
 
-use lc_meetings::{ApiProfile, PromptTemplate};
+use lc_meetings::PromptTemplate;
+use lc_meetings::client::InferenceSettings;
+use lc_meetings::local_agent::LocalAgentSettings;
+use lc_meetings::templates::SUMMARY_SYSTEM_PROMPT;
 use serde_json::{Map, Value};
 
 use crate::{
@@ -44,54 +48,52 @@ pub(crate) fn redact(mut message: String, credentials: &[String]) -> String {
     message
 }
 
-pub(crate) fn validate_summary(settings: &MeetingSettings) -> Result<()> {
-    let profile = settings.profile_library()?;
-    let selected = profile.selected();
-    selected.validate_for_inference("default")?;
-    if lc_pycompat::strip(&settings.summary_prompt).is_empty() {
-        let message = if selected.connection == "http" {
-            "总结提示词不能为空"
-        } else {
-            "本地 Agent 需要有效的提示词和超时时间"
-        };
-        return Err(ServiceError::request_failed(message));
+impl MeetingSettings {
+    pub fn summary_settings(&self) -> Result<InferenceSettings> {
+        Ok(self.profile_library()?.selected().inference_settings(
+            &self.summary_prompt,
+            "default",
+            Duration::from_secs(90),
+        )?)
     }
-    Ok(())
+
+    pub fn chat_settings(&self, system_prompt: &str) -> Result<(String, InferenceSettings)> {
+        let id = self
+            .chat_api_profile
+            .as_deref()
+            .filter(|id| !id.is_empty())
+            .unwrap_or(&self.selected_api_profile);
+        let mut profile = self
+            .api_profiles
+            .iter()
+            .find(|profile| profile.id == id)
+            .cloned()
+            .ok_or_else(|| ServiceError::request_failed("聊天 API 已被删除，请重新选择"))?;
+        if self
+            .chat_model
+            .as_ref()
+            .is_some_and(|model| !model.is_empty())
+        {
+            profile.model.clone_from(&self.chat_model);
+        }
+        let settings = profile.inference_settings(
+            system_prompt,
+            self.chat_reasoning_effort.as_deref().unwrap_or_default(),
+            Duration::from_secs(90),
+        )?;
+        Ok((id.to_owned(), settings))
+    }
 }
 
-pub(crate) fn validate_chat(settings: &MeetingSettings) -> Result<()> {
-    let id = settings
-        .chat_api_profile
-        .as_deref()
-        .filter(|id| !id.is_empty())
-        .unwrap_or(&settings.selected_api_profile);
-    let mut profile = settings
-        .api_profiles
-        .iter()
-        .find(|profile| profile.id == id)
-        .cloned()
-        .ok_or_else(|| ServiceError::request_failed("聊天 API 已被删除，请重新选择"))?;
-    if settings
-        .chat_model
-        .as_ref()
-        .is_some_and(|model| !model.is_empty())
-    {
-        profile.model.clone_from(&settings.chat_model);
-    }
-    profile.validate_for_inference("default")?;
-    Ok(profile.validate_for_inference(
-        settings
-            .chat_reasoning_effort
-            .as_deref()
-            .unwrap_or_default(),
-    )?)
+pub(crate) fn validate_summary(settings: &MeetingSettings) -> Result<()> {
+    settings.summary_settings().map(|_| ())
 }
 
 pub(crate) fn default_templates() -> Vec<PromptTemplate> {
     lc_meetings::templates::default_prompt_templates()
 }
 
-pub(crate) fn validate_agent(connection: &Value, executable: &Value) -> Result<()> {
+pub(crate) fn agent_settings(connection: &Value, executable: &Value) -> Result<LocalAgentSettings> {
     let unsupported = || ServiceError::request_failed("不支持的本地 Agent");
     let agent = match connection {
         Value::Array(_) => return Err(ServiceError::request_failed("unhashable type: 'list'")),
@@ -102,96 +104,14 @@ pub(crate) fn validate_agent(connection: &Value, executable: &Value) -> Result<(
     let executable = executable
         .as_str()
         .ok_or_else(|| ServiceError::request_failed("本地 Agent 路径或模型无效"))?;
-    let profile = ApiProfile {
-        id: String::new(),
-        name: String::new(),
-        base_url: Some(String::new()),
-        model: Some(String::new()),
-        api_key: Some(String::new()),
-        protocol: Some(String::new()),
-        connection: agent.clone(),
-        executable: Some(executable.to_owned()),
-    };
-    profile.validate_for_inference("default")?;
-    let name = if cfg!(windows) {
-        format!("{agent}.exe")
-    } else {
-        agent.clone()
-    };
-    let requested = lc_pycompat::strip(executable);
-    if !requested.is_empty() {
-        let path = expand_home(requested);
-        if path.is_absolute()
-            && path.is_file()
-            && (!cfg!(windows)
-                || path
-                    .extension()
-                    .is_some_and(|extension| extension.eq_ignore_ascii_case("exe")))
-        {
-            return Ok(());
-        }
-        return Err(ServiceError::request_failed(format!(
-            "请选择有效的 {name} 完整路径"
-        )));
-    }
-    if let Some(environment) = std::env::var_os("PATH")
-        && std::env::split_paths(&environment)
-            .any(|directory| directory.is_absolute() && directory.join(&name).is_file())
-    {
-        return Ok(());
-    }
-    if cfg!(windows) {
-        if agent == "agy" {
-            if std::env::var_os("LOCALAPPDATA")
-                .is_some_and(|directory| PathBuf::from(directory).join("agy/bin/agy.exe").is_file())
-            {
-                return Ok(());
-            }
-        } else if std::env::var_os("APPDATA").is_some_and(|directory| {
-            let npm = PathBuf::from(directory).join("npm/node_modules/@openai/codex");
-            let dist = "vendor/x86_64-pc-windows-msvc/bin/codex.exe";
-            npm.join(dist).is_file()
-                || npm
-                    .join("node_modules/@openai/codex-win32-x64")
-                    .join(dist)
-                    .is_file()
-        }) {
-            return Ok(());
-        }
-    }
-    Err(ServiceError::request_failed(format!(
-        "未找到 {name}，请在 AI 配置中填写命令行程序路径"
-    )))
-}
-
-fn expand_home(value: &str) -> std::path::PathBuf {
-    let suffix = value.strip_prefix("~/").or_else(|| {
-        if cfg!(windows) {
-            value.strip_prefix("~\\")
-        } else {
-            None
-        }
-    });
-    if let Some(home) = home_directory(std::env::var_os::<&str>) {
-        if value == "~" {
-            return home;
-        }
-        if let Some(suffix) = suffix {
-            return home.join(suffix);
-        }
-    }
-    value.into()
-}
-
-fn home_directory(var: impl Fn(&'static str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
-    if cfg!(windows) {
-        var("USERPROFILE").map(PathBuf::from).or_else(|| {
-            let path = var("HOMEPATH")?;
-            Some(PathBuf::from(var("HOMEDRIVE").unwrap_or_default()).join(path))
-        })
-    } else {
-        var("HOME").map(PathBuf::from)
-    }
+    Ok(LocalAgentSettings {
+        agent: agent.clone(),
+        executable: executable.to_owned(),
+        model: String::new(),
+        system_prompt: SUMMARY_SYSTEM_PROMPT.into(),
+        reasoning_effort: "default".into(),
+        timeout: Duration::from_secs(90),
+    })
 }
 
 pub(crate) fn bind_note_call(action: &str, params: &Map<String, Value>) -> Result<()> {
@@ -238,33 +158,50 @@ pub(crate) fn bind_note_call(action: &str, params: &Map<String, Value>) -> Resul
     )))
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests {
-    use super::home_directory;
-    use std::path::Path;
+    use super::*;
+    use lc_meetings::meeting_agent::AGENT_PROMPT;
 
     #[test]
-    fn windows_home_uses_profile_then_drive_and_path() {
-        let values = |name| match name {
-            "HOMEDRIVE" => Some("Q:".into()),
-            "HOMEPATH" => Some(r"\fixture home".into()),
-            _ => None,
+    fn meeting_inference_settings_select_and_override_profiles() {
+        let mut settings = MeetingSettings::default();
+        settings.api_profiles[0].model = Some("summary model".into());
+        settings.api_profiles[0].api_key = Some("sk-test-fake-01".into());
+        let mut chat = settings.api_profiles[0].clone();
+        chat.id = "chat".into();
+        chat.model = Some("chat model".into());
+        settings.api_profiles.push(chat);
+        let InferenceSettings::Http(summary) = settings.summary_settings().unwrap() else {
+            panic!("HTTP expected")
         };
+        assert_eq!(summary.system_prompt, settings.summary_prompt);
+        assert_eq!(summary.reasoning_effort, "default");
+        assert_eq!(summary.model, "summary model");
+        assert_eq!(summary.timeout, Duration::from_secs(90));
+        let (id, _) = settings.chat_settings(AGENT_PROMPT).unwrap();
+        assert_eq!(id, settings.selected_api_profile);
+        settings.chat_api_profile = Some("chat".into());
+        settings.chat_model = Some("override".into());
+        settings.chat_reasoning_effort = Some("high".into());
+        let (id, InferenceSettings::Http(chat)) =
+            settings.chat_settings("compression prompt").unwrap()
+        else {
+            panic!("HTTP expected")
+        };
+        assert_eq!(id, "chat");
+        assert_eq!(chat.system_prompt, "compression prompt");
+        assert_eq!(chat.model, "override");
+        assert_eq!(chat.reasoning_effort, "high");
+        assert_eq!(chat.timeout, Duration::from_secs(90));
         assert_eq!(
-            home_directory(values).as_deref(),
-            Some(Path::new(r"Q:\fixture home"))
+            settings.api_profiles[1].model.as_deref(),
+            Some("chat model")
         );
+        settings.chat_api_profile = Some("missing".into());
         assert_eq!(
-            home_directory(|name| {
-                if name == "USERPROFILE" {
-                    Some(r"Q:\profile".into())
-                } else {
-                    values(name)
-                }
-            })
-            .as_deref(),
-            Some(Path::new(r"Q:\profile")),
+            settings.chat_settings(AGENT_PROMPT).err().unwrap().message,
+            "聊天 API 已被删除，请重新选择"
         );
-        assert!(home_directory(|name| (name == "HOMEDRIVE").then(|| "Q:".into())).is_none());
     }
 }

@@ -21,6 +21,7 @@ lc-asr-pipeline.workspace = true
 lc-capture.workspace = true
 lc-capture-wasapi.workspace = true
 lc-meetings.workspace = true
+lc-translation.workspace = true
 lc-pycompat.workspace = true
 serde.workspace = true
 serde_json.workspace = true

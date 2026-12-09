@@ -388,6 +388,7 @@ dependencies = [
  "lc-meetings",
  "lc-ort",
  "lc-pycompat",
+ "lc-translation",
  "lc-vad-silero",
  "parking_lot",
  "serde",
@@ -417,6 +418,15 @@ dependencies = [
  "lc-whisper-features",
  "serde_json",
  "windows-sys",
+]
+
+[[package]]
+name = "lc-translation"
+version = "0.1.0"
+dependencies = [
+ "lc-pycompat",
+ "parking_lot",
+ "serde",
 ]
 
 [[package]]

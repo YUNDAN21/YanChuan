@@ -54,6 +54,7 @@ pub fn serve(
                 if !matches!(written, Ok(Ok(()))) {
                     broken.store(true, Ordering::Release);
                     let _ = loss.send(());
+                    cancel_queries(&*service);
                     error("Protocol output closed; stopping capture");
                     if !matches!(
                         catch_unwind(AssertUnwindSafe(|| service.stop(false))),
@@ -382,6 +383,8 @@ fn redact_result(method: &str, result: &mut Value, service: &dyn ServiceFacade) 
         }
         "snapshot" => redact_snapshot(result, service),
         "chat.list" => redact_chat(result, service),
+        "chat.context.reset" => redact_text(result.get_mut("error"), service),
+        "profiles.agent_catalog" => redact_text(result.get_mut("warning"), service),
         "meetings.open" => redact_meeting(result, service),
         "meetings.export" => redact_text(result.get_mut("error"), service),
         "models.list" | "models.configure" => {
@@ -426,4 +429,41 @@ fn write_lines(
         output.flush()?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod redaction_tests {
+    use serde_json::json;
+
+    use super::*;
+
+    const FAKE_KEY: &str = "sk-test-fake-01";
+
+    struct RedactingService;
+
+    impl ServiceFacade for RedactingService {
+        fn redact(&self, message: &str) -> String {
+            message.replace(FAKE_KEY, "[redacted]")
+        }
+    }
+
+    #[test]
+    fn context_reset_redacts_top_level_error() {
+        let mut result = json!({"error": format!("任务失败 {FAKE_KEY}"), "revision": 2});
+        redact_result("chat.context.reset", &mut result, &RedactingService);
+        assert_eq!(
+            result,
+            json!({"error": "任务失败 [redacted]", "revision": 2})
+        );
+    }
+
+    #[test]
+    fn agent_catalog_redacts_warning() {
+        let mut result = json!({"warning": format!("配置错误 {FAKE_KEY}"), "models": []});
+        redact_result("profiles.agent_catalog", &mut result, &RedactingService);
+        assert_eq!(
+            result,
+            json!({"warning": "配置错误 [redacted]", "models": []})
+        );
+    }
 }

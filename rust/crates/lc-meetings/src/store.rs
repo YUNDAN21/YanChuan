@@ -130,6 +130,7 @@ pub struct MeetingStore {
 struct Inner {
     db: Option<Connection>,
     export_error: String,
+    reference_cache: Option<std::sync::Arc<crate::meeting_reference::MeetingReference>>,
 }
 
 const DATABASE: &str = "meeting.sqlite3";
@@ -189,6 +190,30 @@ pub(crate) fn read_database(directory: &Path) -> Result<Connection> {
 }
 
 impl MeetingStore {
+    pub fn reference_snapshot(
+        &self,
+    ) -> Result<std::sync::Arc<crate::meeting_reference::MeetingReference>> {
+        let mut inner = self.inner.lock();
+        let db = inner.db()?;
+        let metadata = metadata_locked(db)?;
+        let last = last_entry_locked(db)?;
+        if let Some(cache) = &inner.reference_cache
+            && cache.meeting_id == metadata.id
+            && cache.title == metadata.title
+            && cache.through_entry == last
+        {
+            return Ok(cache.clone());
+        }
+        let entries = entries_locked(db, 0, last)?;
+        let reference = std::sync::Arc::new(crate::meeting_reference::MeetingReference::new(
+            &metadata.id,
+            &metadata.title,
+            &entries,
+        ));
+        inner.reference_cache = Some(reference.clone());
+        Ok(reference)
+    }
+
     pub fn open(directory: &Path) -> Result<Self> {
         Self::connect(directory, OpenFlags::SQLITE_OPEN_READ_WRITE)
     }
@@ -203,6 +228,7 @@ impl MeetingStore {
             inner: Mutex::new(Inner {
                 db: Some(db),
                 export_error: String::new(),
+                reference_cache: None,
             }),
         })
     }

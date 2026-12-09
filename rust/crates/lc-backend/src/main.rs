@@ -52,10 +52,11 @@ fn desktop_service(
     options: BackendOptions,
     observer: Arc<EventObserver>,
 ) -> Result<Arc<dyn ServiceFacade>> {
-    Ok(Arc::new(DesktopService::new(
-        options.into_service_options()?,
-        Some(observer),
-    )?))
+    Ok(Arc::new(
+        DesktopService::builder(options.into_service_options()?)
+            .observer(Some(observer))
+            .build()?,
+    ))
 }
 
 #[cfg(not(windows))]

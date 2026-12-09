@@ -5,6 +5,16 @@ edition.workspace = true
 rust-version.workspace = true
 publish = false
 
+[features]
+test-fixtures = []
+
+[[bin]]
+name = "lc-fake-agent"
+path = "tests/fixtures/fake_agent/main.rs"
+required-features = ["test-fixtures"]
+test = false
+bench = false
+
 [lints]
 workspace = true
 

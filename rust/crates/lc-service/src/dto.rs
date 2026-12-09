@@ -130,27 +130,7 @@ pub struct CaptionUpdate {
     pub pending: Option<CaptionEntry>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct TranslationUnit {
-    pub key: String,
-    pub text: String,
-    pub start_seconds: f64,
-    pub source_language: String,
-    pub pending: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct TranslationResult {
-    pub key: String,
-    pub source_text: String,
-    pub text: String,
-    pub target_language: String,
-    pub start_seconds: f64,
-    pub pending: bool,
-    pub state: String,
-    pub error: String,
-    pub generation: i64,
-}
+pub use lc_translation::{TranslationResult, TranslationUnit};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Snapshot {

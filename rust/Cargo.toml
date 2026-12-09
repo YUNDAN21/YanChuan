@@ -17,6 +17,7 @@ members = [
     "crates/lc-capture-wasapi",
     "crates/lc-tools",
     "crates/lc-meetings",
+    "crates/lc-translation",
     "crates/lc-service",
     "crates/lc-backend",
 ]
@@ -42,6 +43,7 @@ lc-asr-pipeline = { path = "crates/lc-asr-pipeline" }
 lc-capture = { path = "crates/lc-capture" }
 lc-capture-wasapi = { path = "crates/lc-capture-wasapi" }
 lc-meetings = { path = "crates/lc-meetings" }
+lc-translation = { path = "crates/lc-translation" }
 lc-service = { path = "crates/lc-service" }
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-31"] }
 rustfft = "6.4.1"
@@ -67,10 +69,13 @@ windows-sys = { version = "=0.61.2", features = [
     "Win32_Storage_FileSystem",
     "Win32_System_Console",
     "Win32_System_IO",
+    "Win32_System_JobObjects",
     "Win32_System_Diagnostics_Debug",
     "Win32_System_LibraryLoader",
+    "Win32_System_Pipes",
     "Win32_System_ProcessStatus",
     "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision"] }

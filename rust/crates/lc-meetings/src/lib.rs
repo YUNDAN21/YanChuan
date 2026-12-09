@@ -1,16 +1,29 @@
 //! Meeting persistence, recording, settings, and HTTP contracts.
+pub mod agent_catalog;
+pub mod agent_process;
+pub mod agent_wire;
+pub mod answer_preview;
+pub mod chat;
+pub mod chat_context;
+pub mod client;
 pub mod deletion;
 pub mod http_transport;
+pub mod local_agent;
+pub mod meeting_agent;
+pub mod meeting_reference;
 pub mod model_catalog;
+pub mod notes;
 pub mod path;
 pub mod profiles;
-mod protocols;
+pub mod prompts;
+pub mod protocols;
 pub mod recordings;
 pub mod store;
 pub mod templates;
 mod unicode_data;
 #[cfg(windows)]
 mod winhttp;
+pub mod worker;
 
 pub use profiles::ApiProfile;
 pub use protocols::validate_api_url;

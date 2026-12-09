@@ -1,4 +1,7 @@
 mod e1_support;
+#[cfg(windows)]
+#[path = "../../lc-meetings/tests/support/fake_agent.rs"]
+mod fake_agent;
 mod support;
 
 use std::fs;
@@ -8,12 +11,18 @@ use std::sync::atomic::Ordering::SeqCst;
 use std::thread;
 use std::time::Duration;
 
-use crossbeam_channel::{Sender, bounded};
+use crossbeam_channel::{Sender, bounded, unbounded};
 use e1_support::*;
+use lc_meetings::TranscriptEntry;
+use lc_meetings::chat::{ChatClient, ChatMessageInput};
 use lc_meetings::http_transport::{
     HttpCancellation, HttpCancellationScope, HttpClient, HttpExchange, HttpRequest, HttpResponse,
 };
-use lc_service::{CaptionSettings, ConfigureChat, QueryApiModels, ServiceFacade};
+use lc_meetings::worker::SummaryClient;
+use lc_service::{
+    CaptionSettings, ConfigureChat, DesktopService, DesktopServiceFactories, QueryApiModels,
+    ServiceFacade,
+};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use support::Scratch;
@@ -244,6 +253,16 @@ fn test_file_chunks_project_semantic_captions_and_reuse_model() {
     let runtime = Arc::new(FakeRuntime::default());
     let (service, events) = service(root.path(), runtime.clone());
     service.configure_schedule(5, false).unwrap();
+    let setup: Vec<_> = events.try_iter().collect();
+    assert_eq!(
+        setup
+            .iter()
+            .map(|event| event.name.as_str())
+            .collect::<Vec<_>>(),
+        ["configuration", "translation.reset", "translation.status"]
+    );
+    assert_eq!(setup[1].payload, Value::Null);
+    assert_eq!(setup[2].payload, "请在 API 配置中设置翻译模型和密钥");
     for _ in 0..2 {
         service.start(file_request(root.path())).unwrap();
         assert!(service.wait(LIMIT));
@@ -255,13 +274,41 @@ fn test_file_chunks_project_semantic_captions_and_reuse_model() {
         assert_eq!(snapshot.captions.len(), 3);
         assert!(snapshot.pending.is_none());
         let events: Vec<_> = events.try_iter().collect();
+        let projected: Vec<_> = events
+            .iter()
+            .map(|event| event.name.as_str())
+            .filter(|name| {
+                matches!(
+                    *name,
+                    "transcript" | "captions.reset" | "captions" | "file.progress"
+                ) || name.starts_with("translation.")
+            })
+            .collect();
+        let batch = [
+            "transcript",
+            "captions",
+            "translation.units",
+            "file.progress",
+        ];
+        assert_eq!(
+            projected,
+            [
+                &["captions.reset", "captions"],
+                batch.as_slice(),
+                &batch,
+                &batch,
+                &["captions", "translation.units"]
+            ]
+            .concat()
+        );
         for (index, progress) in events
             .iter()
             .enumerate()
             .filter(|(_, event)| event.name == "file.progress")
         {
-            assert_eq!(events[index - 2].name, "transcript");
-            assert_eq!(events[index - 1].name, "captions");
+            assert_eq!(events[index - 3].name, "transcript");
+            assert_eq!(events[index - 2].name, "captions");
+            assert_eq!(events[index - 1].name, "translation.units");
             assert!(
                 progress.payload["processed_seconds"]
                     .as_number()
@@ -338,10 +385,52 @@ fn test_tray_preference_preserves_theme_and_never_stops_recording() {
     assert_eq!(configuration.appearance, "light");
 }
 
+struct PreflightClient;
+
+impl ChatClient for PreflightClient {
+    fn model(&self) -> &str {
+        "override"
+    }
+
+    fn chat(&self, _: &[ChatMessageInput]) -> lc_meetings::Result<String> {
+        Ok(r#"{"text":"会议原文答复","citations":[0]}"#.into())
+    }
+}
+
+impl SummaryClient for PreflightClient {
+    fn model(&self) -> &str {
+        "fixture-model"
+    }
+
+    fn summarize(&self, _: &str, _: &[TranscriptEntry], _: &str) -> lc_meetings::Result<String> {
+        Ok("会议摘要".into())
+    }
+}
+
 #[test]
 fn reserved_methods_preflight_current_meeting_and_configuration() {
+    const KEY: &str = "sk-test-fake-01";
     let root = Scratch::new();
-    let (service, _) = service(root.path(), Arc::new(FakeRuntime::default()));
+    let (sender, events) = unbounded();
+    let service = DesktopService::builder(options(root.path()))
+        .observer(Some(Arc::new(move |event| {
+            let _ = sender.send(event);
+        })))
+        .runtime(Arc::new(FakeRuntime::default()))
+        .http(Arc::new(NoHttp))
+        .factories(DesktopServiceFactories {
+            chat: Some(Arc::new(|settings, prompt| {
+                settings.chat_settings(prompt)?;
+                Ok(Arc::new(PreflightClient))
+            })),
+            summary: Some(Arc::new(|settings| {
+                settings.summary_settings()?;
+                Ok(Arc::new(PreflightClient))
+            })),
+            ..DesktopServiceFactories::default()
+        })
+        .build()
+        .unwrap();
     assert_eq!(
         service.chat_list().unwrap(),
         json!({"meeting_id": null, "messages": []})
@@ -352,10 +441,12 @@ fn reserved_methods_preflight_current_meeting_and_configuration() {
         service.chat_send(&json!("")).unwrap_err().message,
         "请先打开或开始会议"
     );
-    assert_eq!(
-        service.chat_usage(&json!("")).unwrap_err().code,
-        "not_implemented"
-    );
+    let usage = service.chat_usage(&json!("")).unwrap();
+    assert_eq!(usage["meeting_id"], Value::Null);
+    assert_eq!(usage["source_tokens"], 0);
+    assert_eq!(usage["retrieval_mode"], true);
+    assert_eq!(usage["question_tokens"], 0);
+    assert_eq!(usage["over_budget"], false);
     assert_eq!(
         service
             .note_call("update", &Default::default())
@@ -371,21 +462,19 @@ fn reserved_methods_preflight_current_meeting_and_configuration() {
             .message,
         "NotesService.create() got an unexpected keyword argument 'unexpected'"
     );
+    let notes_path = root.path().join("data/notes.sqlite3");
+    assert!(!notes_path.exists());
     assert_eq!(
-        service
-            .note_call("groups", &Default::default())
-            .unwrap_err()
-            .code,
-        "not_implemented"
+        service.note_call("groups", &Default::default()).unwrap(),
+        json!([])
     );
-    let agent = root.path().join("codex.exe");
-    fs::write(&agent, b"not executed").unwrap();
+    assert!(notes_path.is_file());
+    #[cfg(windows)]
     assert_eq!(
         service
-            .agent_version(&json!("codex"), &json!(agent))
-            .unwrap_err()
-            .code,
-        "not_implemented"
+            .agent_version(&json!("codex"), &json!(fake_agent::fake_agent()))
+            .unwrap(),
+        "0.1.0"
     );
     assert_eq!(
         service
@@ -400,12 +489,15 @@ fn reserved_methods_preflight_current_meeting_and_configuration() {
         service.chat_compress(&Value::Null).unwrap_err().message,
         "当前会议已切换，请重新打开上下文设置"
     );
+    let context = service
+        .chat_context_reset(&json!(meeting.metadata.id))
+        .unwrap();
     assert_eq!(
-        service
-            .chat_context_reset(&json!(meeting.metadata.id))
-            .unwrap_err()
-            .code,
-        "not_implemented"
+        context,
+        json!({
+            "summary": "", "through_message": 0, "model": "", "updated_at": "",
+            "status": "idle", "request_id": "", "error": "", "revision": 1
+        })
     );
     assert_eq!(
         service.summary_request().unwrap_err().message,
@@ -413,7 +505,7 @@ fn reserved_methods_preflight_current_meeting_and_configuration() {
     );
     let mut profile = service.configuration().unwrap().api_profiles.remove(0);
     profile.model = Some("fixture-model".into());
-    profile.api_key = Some("fixture-key-for-preflight".into());
+    profile.api_key = Some(KEY.into());
     let id = profile.id.clone();
     service.set_api_profiles(vec![profile], &id).unwrap();
     service
@@ -428,22 +520,39 @@ fn reserved_methods_preflight_current_meeting_and_configuration() {
         service.configuration().unwrap().chat_model.as_deref(),
         Some("override")
     );
+    let answer = service.chat_send(&json!("question")).unwrap();
+    assert_eq!(answer["meeting_id"], meeting.metadata.id);
+    let request_id = answer["request_id"].as_str().unwrap();
+    assert_eq!(request_id.len(), 32);
+    assert!(answer["estimated_tokens"].as_u64().unwrap() > 0);
+    assert_eq!(service.configuration().unwrap().chat_api_profile, Some(id));
+    until(|| service.chat_list().unwrap()["messages"][1]["status"] != "pending");
+    let chat = service.chat_list().unwrap();
+    assert_eq!(chat["messages"][1]["request_id"], request_id);
+    assert_eq!(chat["messages"][1]["status"], "completed");
     assert_eq!(
-        service.chat_send(&json!("question")).unwrap_err().code,
-        "not_implemented"
+        chat["messages"][1]["text"],
+        "会议原文答复\n\n来源：[00:00:00–00:00:02]"
     );
+    assert!(!chat.to_string().contains(KEY));
+    let compression = service
+        .chat_compress(&json!(meeting.metadata.id))
+        .unwrap_err();
+    assert_eq!(compression.code, "request_failed");
     assert_eq!(
-        service
-            .chat_compress(&json!(meeting.metadata.id))
-            .unwrap_err()
-            .code,
-        "not_implemented"
+        compression.message,
+        "没有可压缩的早期对话；最近两轮问答会完整保留"
     );
-    assert_eq!(
-        service.summary_request().unwrap_err().code,
-        "not_implemented"
-    );
-    assert!(!root.path().join("data/notes.sqlite3").exists());
+    assert!(service.summary_request().unwrap());
+    until(|| {
+        let snapshot = service.snapshot().unwrap();
+        !snapshot.summary_busy && !snapshot.meeting.unwrap().summaries.is_empty()
+    });
+    assert!(!service.summary_request().unwrap());
+    let summarized = service.snapshot().unwrap().meeting.unwrap();
+    assert_eq!(summarized.metadata.summary_cursor, meeting.entries[0].id);
+    assert_eq!(summarized.summaries[0].model, "fixture-model");
+    assert!(notes_path.is_file());
     assert!(service.watch_captions(true).unwrap());
     assert!(!service.watch_captions(false).unwrap());
     service
@@ -453,6 +562,13 @@ fn reserved_methods_preflight_current_meeting_and_configuration() {
         })
         .unwrap();
     assert!(!service.configuration().unwrap().captions.enabled);
+    service.close().unwrap();
+    assert!(
+        events
+            .try_iter()
+            .filter(|event| event.name != "configuration")
+            .all(|event| !event.payload.to_string().contains(KEY))
+    );
 }
 
 struct DraftHttp {

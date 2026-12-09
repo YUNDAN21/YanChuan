@@ -1,9 +1,12 @@
 use std::collections::BTreeSet;
+use std::time::Duration;
 
 use lc_pycompat::strip;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::client::{InferenceSettings, SummarySettings};
+use crate::local_agent::LocalAgentSettings;
 use crate::protocols::{validate_api_url, validate_protocol};
 use crate::{MeetingError, Result};
 
@@ -55,6 +58,47 @@ impl ApiProfile {
             }
             "codex" | "agy" => Ok(()),
             _ => Err(MeetingError::request_failed("不支持的 AI 连接方式")),
+        }
+    }
+
+    /// Assemble and validate the same settings used by summary, chat and translation clients.
+    pub fn inference_settings(
+        &self,
+        system_prompt: &str,
+        reasoning_effort: &str,
+        timeout: Duration,
+    ) -> Result<InferenceSettings> {
+        // Python first builds the profile settings with default effort, then applies
+        // the requested effort. Keep the same null-field and validation ordering.
+        self.validate_for_inference("default")?;
+        if self.connection == "http" {
+            let settings = SummarySettings {
+                base_url: require_text(self.base_url.as_deref())?.to_owned(),
+                model: require_text(self.model.as_deref())?.to_owned(),
+                api_key: require_text(self.api_key.as_deref())?.to_owned(),
+                protocol: self.protocol.clone().unwrap_or_default(),
+                system_prompt: system_prompt.to_owned(),
+                reasoning_effort: reasoning_effort.to_owned(),
+                timeout,
+            };
+            settings.validate()?;
+            Ok(InferenceSettings::Http(settings))
+        } else {
+            let settings = LocalAgentSettings {
+                agent: self.connection.clone(),
+                executable: self.executable.clone().unwrap_or_default(),
+                model: self.model.clone().unwrap_or_default(),
+                system_prompt: system_prompt.to_owned(),
+                reasoning_effort: "default".into(),
+                timeout,
+            };
+            settings.validate()?;
+            let settings = LocalAgentSettings {
+                reasoning_effort: reasoning_effort.to_owned(),
+                ..settings
+            };
+            settings.validate()?;
+            Ok(InferenceSettings::LocalAgent(settings))
         }
     }
 
@@ -200,5 +244,91 @@ impl ApiProfileLibrary {
             self.selected_id.clone_from(&self.profiles[0].id);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn profile(connection: &str) -> ApiProfile {
+        ApiProfile {
+            id: "fixture".into(),
+            name: "Fixture".into(),
+            base_url: Some("http://127.0.0.1:1234/v1".into()),
+            model: Some("fixture-model".into()),
+            api_key: Some("sk-test-fake-01".into()),
+            protocol: Some("responses".into()),
+            connection: connection.into(),
+            executable: Some("fixture-agent.exe".into()),
+        }
+    }
+
+    #[test]
+    fn inference_settings_for_http_and_local_agents() {
+        let InferenceSettings::Http(settings) = profile("http")
+            .inference_settings("translation prompt", "default", Duration::from_secs(25))
+            .unwrap()
+        else {
+            panic!("HTTP variant expected")
+        };
+        assert_eq!(settings.timeout, Duration::from_secs(25));
+        assert_eq!(settings.system_prompt, "translation prompt");
+        assert_eq!(settings.protocol, "responses");
+        assert_eq!(settings.model, "fixture-model");
+        assert!(settings.api_key == "sk-test-fake-01");
+        for agent in ["codex", "agy"] {
+            let InferenceSettings::LocalAgent(settings) = profile(agent)
+                .inference_settings("chat prompt", "high", Duration::from_secs(90))
+                .unwrap()
+            else {
+                panic!("local agent variant expected")
+            };
+            assert_eq!(settings.agent, agent);
+            assert_eq!(settings.executable, "fixture-agent.exe");
+            assert_eq!(settings.model, "fixture-model");
+            assert_eq!(settings.reasoning_effort, "high");
+            assert_eq!(settings.system_prompt, "chat prompt");
+            assert_eq!(settings.timeout, Duration::from_secs(90));
+        }
+    }
+
+    #[test]
+    fn inference_settings_validates_nulls_and_python_order() {
+        let timeout = Duration::from_secs(90);
+        let mut http = profile("http");
+        http.model = None;
+        assert_eq!(
+            http.inference_settings("", "invalid", timeout)
+                .err()
+                .unwrap()
+                .message,
+            "'NoneType' object has no attribute 'strip'"
+        );
+        http.model = Some("fixture-model".into());
+        assert_eq!(
+            http.inference_settings("", "invalid", timeout)
+                .err()
+                .unwrap()
+                .message,
+            "总结提示词不能为空"
+        );
+        let mut agy = profile("agy");
+        agy.executable = None;
+        assert_eq!(
+            agy.inference_settings("prompt", "none", timeout)
+                .err()
+                .unwrap()
+                .message,
+            "本地 Agent 路径或模型无效"
+        );
+        agy.executable = Some(String::new());
+        assert_eq!(
+            agy.inference_settings("prompt", "none", timeout)
+                .err()
+                .unwrap()
+                .message,
+            "Antigravity (agy) 不支持所选思考强度"
+        );
     }
 }

@@ -6,8 +6,10 @@ extern crate self as lc_service;
 #[path = "../tests/e1_support/mod.rs"]
 mod e1_support;
 
+pub mod agent_queries;
 pub mod appearance;
 pub mod caption_settings;
+pub mod chat;
 pub mod config;
 pub mod dto;
 pub mod endpoint_assets;
@@ -15,21 +17,28 @@ pub mod events;
 pub mod facade;
 pub mod models;
 pub mod native_assets;
+pub mod notes;
 pub mod presentation;
 mod recordings;
 pub mod runtime;
 mod service;
 mod settings;
 pub mod startup_trace;
+pub mod summaries;
+pub mod translation;
 
 pub use appearance::AppearanceSettings;
 pub use caption_settings::CaptionSettings;
 pub use config::{Configuration, MeetingSettings};
 pub use dto::*;
 pub use events::{EventObserver, ServiceEvent};
-pub use facade::{ServiceFacade, SummaryCoordinatorHook};
+pub use facade::ServiceFacade;
 pub use models::{DownloadProgress, ModelAssetDto, ModelDownload, ModelInventory, ModelSettings};
-pub use service::{DesktopService, DesktopServiceOptions, MODEL_IDLE_UNLOAD_SECONDS};
+pub use service::{
+    DesktopService, DesktopServiceBuilder, DesktopServiceFactories, DesktopServiceOptions,
+    MODEL_IDLE_UNLOAD_SECONDS,
+};
+pub use summaries::SummaryManager;
 
 pub type Result<T> = std::result::Result<T, ServiceError>;
 
@@ -65,6 +74,35 @@ impl From<lc_asr_core::AsrError> for ServiceError {
 
 impl From<lc_meetings::MeetingError> for ServiceError {
     fn from(error: lc_meetings::MeetingError) -> Self {
-        Self::new(error.code, error.message)
+        let code = match error.code.as_str() {
+            "cancelled" | "not_implemented" => error.code,
+            _ => "request_failed".into(),
+        };
+        Self {
+            code,
+            message: error.message,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ServiceError;
+    use lc_meetings::MeetingError;
+
+    #[test]
+    fn meeting_errors_keep_the_message_and_use_service_codes() {
+        for (internal, exposed) in [
+            ("summary_error", "request_failed"),
+            ("agent_error", "request_failed"),
+            ("request_failed", "request_failed"),
+            ("http_timeout", "request_failed"),
+            ("cancelled", "cancelled"),
+            ("not_implemented", "not_implemented"),
+        ] {
+            let message = "请求失败，请重试。";
+            let error = ServiceError::from(MeetingError::new(internal, message));
+            assert_eq!(error, ServiceError::new(exposed, message), "{internal}");
+        }
     }
 }

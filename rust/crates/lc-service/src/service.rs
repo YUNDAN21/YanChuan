@@ -1,8 +1,7 @@
-use std::collections::BTreeMap;
 use std::fs;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -14,28 +13,43 @@ use lc_capture::{
     DeviceKind, RecordingReceiver, SessionCallbacks, SessionLogLevel, SessionRunner, SessionState,
     StopSignal,
 };
+#[cfg(windows)]
+use lc_meetings::agent_process::WindowsAgentProcessSpawner;
+use lc_meetings::agent_process::{
+    AgentCancellationScope, AgentProcess, AgentProcessRequest, AgentProcessSpawner,
+};
+use lc_meetings::chat::{ChatCoordinator, ChatEvent};
+use lc_meetings::client::{create_chat_client, create_summary_client};
 use lc_meetings::deletion::{delete_meeting, meeting_for_deletion};
-use lc_meetings::http_transport::{HttpCancellationScope, HttpClient};
+use lc_meetings::http_transport::HttpClient;
 use lc_meetings::model_catalog::{ModelCatalogSettings, list_api_models};
 use lc_meetings::path::path_to_string;
 use lc_meetings::recordings::{
     MeetingRecording, apply_recording_retention, plan_recording_retention, recording_path,
 };
 use lc_meetings::store::{MeetingListItem, MeetingMetadata, list_meetings};
+use lc_meetings::worker::{SummaryObserver, SummaryUpdate};
 use lc_meetings::{ApiProfile, MeetingStore, PromptTemplate};
 use parking_lot::{Condvar, Mutex};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
+use crate::agent_queries::{self, ApiQueryCancellations};
+use crate::chat::{ChatClientFactory, ChatLifecycle, DesktopChat};
 use crate::endpoint_assets::EndpointValidator;
 use crate::events::{diagnostic, publish_locked};
 use crate::models::ModelManager;
+use crate::notes::NotesService;
 use crate::presentation::{CaptionHistory, split_subtitle};
 use crate::recordings::{self, Preview, RETENTION_WARNING, Receiver};
 use crate::runtime::{DesktopRuntime, FileSession, PcmCaptureFactory, Runtime};
 use crate::settings::{self, Settings};
 use crate::startup_trace::{StartupTrace, progress_payload};
+use crate::summaries::{DesktopSummaryManager, SummaryClientFactory};
+use crate::translation::{
+    ApiTranslator, CaptionTranslation, CaptionTranslationState, TranslatorFactory,
+};
 use crate::*;
 
 pub const MODEL_IDLE_UNLOAD_SECONDS: u64 = 10 * 60;
@@ -48,6 +62,155 @@ pub struct DesktopServiceOptions {
     pub capture: Option<Arc<PcmCaptureFactory>>,
 }
 
+#[derive(Default)]
+pub struct DesktopServiceFactories {
+    pub summary: Option<Arc<SummaryClientFactory>>,
+    pub chat: Option<Arc<ChatClientFactory>>,
+    pub translation: Option<Arc<TranslatorFactory>>,
+    pub agent_process: Option<Arc<dyn AgentProcessSpawner>>,
+}
+
+// Inference scopes live as long as their requests. Closing admission also
+// cancels scopes created before a process has attached its Job Object.
+struct InferenceAgentSpawner {
+    inner: Arc<dyn AgentProcessSpawner>,
+    scopes: Mutex<Option<Vec<Weak<dyn AgentCancellationScope>>>>,
+}
+
+impl InferenceAgentSpawner {
+    fn cancel_all(&self) {
+        let scopes = self.scopes.lock().take();
+        for scope in scopes
+            .into_iter()
+            .flatten()
+            .filter_map(|scope| scope.upgrade())
+        {
+            scope.cancel();
+        }
+    }
+}
+
+impl AgentProcessSpawner for InferenceAgentSpawner {
+    fn cancellation_scope(&self) -> Arc<dyn AgentCancellationScope> {
+        let scope = self.inner.cancellation_scope();
+        let mut admission = self.scopes.lock();
+        if let Some(scopes) = admission.as_mut() {
+            scopes.retain(|scope| scope.strong_count() != 0);
+            scopes.push(Arc::downgrade(&scope));
+        } else {
+            drop(admission);
+            scope.cancel();
+        }
+        scope
+    }
+
+    fn spawn(
+        &self,
+        request: &AgentProcessRequest,
+        cancellation: Arc<dyn AgentCancellationScope>,
+    ) -> lc_meetings::Result<Box<dyn AgentProcess>> {
+        self.inner.spawn(request, cancellation)
+    }
+}
+
+#[cfg(windows)]
+fn default_agent_spawner() -> Arc<dyn AgentProcessSpawner> {
+    Arc::new(WindowsAgentProcessSpawner)
+}
+
+#[cfg(not(windows))]
+struct UnavailableAgent;
+
+#[cfg(not(windows))]
+impl AgentCancellationScope for UnavailableAgent {
+    fn cancel(&self) {}
+    fn is_cancelled(&self) -> bool {
+        false
+    }
+    fn attach(&self, _: Arc<dyn Fn() + Send + Sync>) -> lc_meetings::Result<()> {
+        Err(lc_meetings::MeetingError::new(
+            "request_failed",
+            "本地 Agent 仅支持 Windows",
+        ))
+    }
+    fn detach(&self) {}
+}
+
+#[cfg(not(windows))]
+impl AgentProcessSpawner for UnavailableAgent {
+    fn cancellation_scope(&self) -> Arc<dyn AgentCancellationScope> {
+        Arc::new(UnavailableAgent)
+    }
+
+    fn spawn(
+        &self,
+        _: &AgentProcessRequest,
+        _: Arc<dyn AgentCancellationScope>,
+    ) -> lc_meetings::Result<Box<dyn AgentProcess>> {
+        Err(lc_meetings::MeetingError::new(
+            "request_failed",
+            "本地 Agent 仅支持 Windows",
+        ))
+    }
+}
+
+#[cfg(not(windows))]
+fn default_agent_spawner() -> Arc<dyn AgentProcessSpawner> {
+    Arc::new(UnavailableAgent)
+}
+
+pub struct DesktopServiceBuilder {
+    options: DesktopServiceOptions,
+    observer: Option<Arc<EventObserver>>,
+    summary: Option<Arc<dyn SummaryManager>>,
+    chat_lifecycle: Option<Arc<dyn ChatLifecycle>>,
+    factories: DesktopServiceFactories,
+    http: Option<Arc<dyn HttpClient>>,
+    idle_timeout: Duration,
+    runtime: Option<Arc<dyn Runtime>>,
+}
+
+impl DesktopServiceBuilder {
+    pub fn observer(mut self, observer: Option<Arc<EventObserver>>) -> Self {
+        self.observer = observer;
+        self
+    }
+
+    pub fn summary_manager(mut self, manager: Arc<dyn SummaryManager>) -> Self {
+        self.summary = Some(manager);
+        self
+    }
+
+    pub fn chat_lifecycle(mut self, lifecycle: Arc<dyn ChatLifecycle>) -> Self {
+        self.chat_lifecycle = Some(lifecycle);
+        self
+    }
+
+    pub fn factories(mut self, factories: DesktopServiceFactories) -> Self {
+        self.factories = factories;
+        self
+    }
+
+    pub fn http(mut self, http: Arc<dyn HttpClient>) -> Self {
+        self.http = Some(http);
+        self
+    }
+
+    pub fn idle_timeout(mut self, timeout: Duration) -> Self {
+        self.idle_timeout = timeout;
+        self
+    }
+
+    pub fn runtime(mut self, runtime: Arc<dyn Runtime>) -> Self {
+        self.runtime = Some(runtime);
+        self
+    }
+
+    pub fn build(self) -> Result<DesktopService> {
+        DesktopService::build(self)
+    }
+}
+
 pub struct DesktopService {
     shared: Arc<Shared>,
 }
@@ -58,7 +221,15 @@ struct Shared {
     observer: Option<Arc<EventObserver>>,
     model_manager: ModelManager,
     runtime: Arc<dyn Runtime>,
-    summary: Option<Arc<dyn SummaryCoordinatorHook>>,
+    summary: Arc<dyn SummaryManager>,
+    summary_factory: Arc<SummaryClientFactory>,
+    chat: DesktopChat,
+    chat_lifecycle: Option<Arc<dyn ChatLifecycle>>,
+    notes: NotesService,
+    translation: CaptionTranslation,
+    translator_factory: Arc<TranslatorFactory>,
+    agent_process: Arc<InferenceAgentSpawner>,
+    api_queries: ApiQueryCancellations,
     http: Arc<dyn HttpClient>,
     idle_timeout: Duration,
     commands: Mutex<Commands>,
@@ -94,24 +265,11 @@ struct State {
     history: CaptionHistory,
     settings: Settings,
     model_settings: ModelSettings,
-    captions_watched: bool,
-    translation_configuration: Option<TranslationConfiguration>,
-    translation_state: String,
+    translation: CaptionTranslationState,
     summary_state: String,
     idle_generation: u64,
     closing: bool,
     closed: Option<Result<()>>,
-    queries_closed: bool,
-    next_query: u64,
-    api_queries: BTreeMap<u64, Arc<dyn HttpCancellationScope>>,
-}
-
-#[derive(PartialEq, Eq)]
-struct TranslationConfiguration {
-    enabled: bool,
-    translated_display: bool,
-    language: String,
-    profile: Option<ApiProfile>,
 }
 
 struct Meeting {
@@ -151,6 +309,11 @@ fn payload(value: impl Serialize) -> Value {
     serde_json::to_value(value).expect("validated service event payload")
 }
 
+fn close_step(run: impl FnOnce() -> Result<()>) -> Result<()> {
+    catch_unwind(AssertUnwindSafe(run))
+        .unwrap_or_else(|_| Err(ServiceError::request_failed("关闭桌面服务失败")))
+}
+
 fn path_error(error: std::io::Error) -> ServiceError {
     ServiceError::request_failed(error.to_string())
 }
@@ -164,6 +327,13 @@ fn resolved_path(path: PathBuf) -> PathBuf {
 }
 
 impl Meeting {
+    fn update_metadata(&mut self, mut metadata: MeetingMetadata) {
+        metadata.summary_cursor = metadata
+            .summary_cursor
+            .max(self.data.metadata.summary_cursor);
+        self.data.metadata = metadata;
+    }
+
     fn read(store: Arc<MeetingStore>) -> Result<Self> {
         let entries = store.entries(0, None)?;
         let summaries = store.summaries()?;
@@ -190,49 +360,100 @@ impl Meeting {
 }
 
 impl DesktopService {
+    pub fn builder(options: DesktopServiceOptions) -> DesktopServiceBuilder {
+        DesktopServiceBuilder {
+            options,
+            observer: None,
+            summary: None,
+            chat_lifecycle: None,
+            factories: DesktopServiceFactories::default(),
+            http: None,
+            idle_timeout: Duration::from_secs(MODEL_IDLE_UNLOAD_SECONDS),
+            runtime: None,
+        }
+    }
+
     #[cfg(windows)]
     pub fn new(
         options: DesktopServiceOptions,
         observer: Option<Arc<EventObserver>>,
     ) -> Result<Self> {
-        let http = Arc::new(lc_meetings::http_transport::WinHttpClient);
-        Self::build(
-            options,
-            observer,
-            http,
-            None,
-            Duration::from_secs(MODEL_IDLE_UNLOAD_SECONDS),
-            None,
-        )
+        Self::builder(options).observer(observer).build()
     }
 
-    /// Inject a runtime, transport and summary hook without preparing any model or device.
+    /// Construct a service without preparing any model or device.
     pub fn with_runtime(
         options: DesktopServiceOptions,
         observer: Option<Arc<EventObserver>>,
         http: Arc<dyn HttpClient>,
-        summary: Option<Arc<dyn SummaryCoordinatorHook>>,
+        summary: Option<Arc<dyn SummaryManager>>,
         idle_timeout: Duration,
         runtime: Arc<dyn Runtime>,
     ) -> Result<Self> {
-        Self::build(
+        let mut builder = Self::builder(options)
+            .observer(observer)
+            .http(http)
+            .idle_timeout(idle_timeout)
+            .runtime(runtime);
+        if let Some(summary) = summary {
+            builder = builder.summary_manager(summary);
+        }
+        builder.build()
+    }
+
+    fn build(builder: DesktopServiceBuilder) -> Result<Self> {
+        let DesktopServiceBuilder {
             options,
             observer,
             http,
             summary,
+            chat_lifecycle,
+            factories,
             idle_timeout,
-            Some(runtime),
-        )
-    }
-
-    fn build(
-        options: DesktopServiceOptions,
-        observer: Option<Arc<EventObserver>>,
-        http: Arc<dyn HttpClient>,
-        summary: Option<Arc<dyn SummaryCoordinatorHook>>,
-        idle_timeout: Duration,
-        runtime: Option<Arc<dyn Runtime>>,
-    ) -> Result<Self> {
+            runtime,
+        } = builder;
+        let http = match http {
+            Some(http) => http,
+            #[cfg(windows)]
+            None => Arc::new(lc_meetings::http_transport::WinHttpClient),
+            #[cfg(not(windows))]
+            None => return Err(ServiceError::request_failed("当前平台需要显式 HTTP 传输")),
+        };
+        let agent_process = Arc::new(InferenceAgentSpawner {
+            inner: factories
+                .agent_process
+                .unwrap_or_else(default_agent_spawner),
+            scopes: Mutex::new(Some(Vec::new())),
+        });
+        let summary_factory = factories.summary.unwrap_or_else(|| {
+            let http = http.clone();
+            let spawner = agent_process.clone();
+            Arc::new(move |settings| {
+                Ok(create_summary_client(
+                    settings.summary_settings()?,
+                    http.clone(),
+                    spawner.clone(),
+                )?)
+            })
+        });
+        let summary = summary
+            .unwrap_or_else(|| Arc::new(DesktopSummaryManager::new(summary_factory.clone())));
+        let chat_factory = factories.chat.unwrap_or_else(|| {
+            let http = http.clone();
+            let spawner = agent_process.clone();
+            Arc::new(move |settings, prompt| {
+                let (_, inference) = settings.chat_settings(prompt)?;
+                Ok(create_chat_client(
+                    inference,
+                    http.clone(),
+                    spawner.clone(),
+                )?)
+            })
+        });
+        let translator_factory = factories.translation.unwrap_or_else(|| {
+            let http = http.clone();
+            Arc::new(move |profile| Ok(Arc::new(ApiTranslator::new(profile, http.clone())?)))
+        });
         let root = std::path::absolute(&options.root).map_err(path_error)?;
         let root = resolved_path(root);
         let data = root.join("data");
@@ -251,16 +472,11 @@ impl DesktopService {
             history: CaptionHistory::new(),
             settings,
             model_settings: ModelSettings::default(),
-            captions_watched: false,
-            translation_configuration: None,
-            translation_state: String::new(),
+            translation: CaptionTranslationState::default(),
             summary_state: String::new(),
             idle_generation: 0,
             closing: false,
             closed: None,
-            queries_closed: false,
-            next_query: 0,
-            api_queries: BTreeMap::new(),
         }));
         let model_manager =
             ModelManager::with_validator(root.clone(), http.clone(), validator.clone(), {
@@ -280,6 +496,36 @@ impl DesktopService {
             model_settings.validate()?;
         }
         state.lock().model_settings = model_settings.clone();
+        let coordinator = Arc::new(ChatCoordinator::new(
+            Some(Arc::new({
+                let state = Arc::downgrade(&state);
+                let observer = observer.clone();
+                move |event| {
+                    if let Some(state) = state.upgrade() {
+                        let mut state = state.lock();
+                        let (name, value) = match event {
+                            ChatEvent::Updated(mut updated) => {
+                                let credentials = state.settings.credentials();
+                                for message in &mut updated.messages {
+                                    message.error = settings::redact(
+                                        std::mem::take(&mut message.error),
+                                        &credentials,
+                                    );
+                                }
+                                updated.context.error =
+                                    settings::redact(updated.context.error, &credentials);
+                                ("chat.updated", payload(updated))
+                            }
+                            ChatEvent::Preview(preview) => ("chat.preview", payload(preview)),
+                            ChatEvent::Activity(activity) => ("chat.activity", payload(activity)),
+                        };
+                        state.emit(observer.as_deref(), name, value);
+                    }
+                }
+            })),
+            Duration::from_secs(180),
+        )?);
+        let notes = NotesService::new(&root);
         let runtime = match runtime {
             Some(runtime) => {
                 runtime.configure_models(model_settings)?;
@@ -293,13 +539,28 @@ impl DesktopService {
                 options.capture,
             )?),
         };
-        let shared = Arc::new(Shared {
+        let shared = Arc::new_cyclic(|shared: &Weak<Shared>| Shared {
             data,
             meetings,
             observer,
             model_manager,
             runtime,
             summary,
+            summary_factory,
+            chat: DesktopChat::new(coordinator, chat_factory),
+            chat_lifecycle,
+            notes,
+            translation: CaptionTranslation::new(Arc::new({
+                let shared = shared.clone();
+                move |result| {
+                    if let Some(shared) = shared.upgrade() {
+                        shared.translation_update(result);
+                    }
+                }
+            })),
+            translator_factory,
+            agent_process,
+            api_queries: ApiQueryCancellations::default(),
             http,
             idle_timeout,
             state,
@@ -359,6 +620,20 @@ impl Shared {
         settings::redact(message.into(), &credentials)
     }
 
+    fn agent_query<T>(&self, run: impl FnOnce() -> Result<T>) -> Result<T> {
+        let cancelled = || ServiceError::new("cancelled", "已取消本地 Agent 查询。");
+        if self.api_queries.is_closed() {
+            return Err(cancelled());
+        }
+        catch_unwind(AssertUnwindSafe(run)).unwrap_or_else(|_| {
+            if self.api_queries.is_closed() {
+                Err(cancelled())
+            } else {
+                Err(ServiceError::request_failed("请求处理失败"))
+            }
+        })
+    }
+
     fn complete_source(&self, id: &str, requested: &str, result: lc_asr_core::Result<String>) {
         let result = result.map_err(|error| self.redact(&switch_error(error).message));
         let mut state = self.state.lock();
@@ -410,54 +685,79 @@ impl Shared {
         configuration
     }
 
-    // Publish the local configuration status without creating a translation worker.
-    fn sync_translation_configuration_locked(&self, state: &mut State) {
-        let captions = &state.settings.captions;
-        let configuration = TranslationConfiguration {
-            enabled: captions.enabled,
-            translated_display: captions.display_mode != "original",
-            language: captions.target_language.clone(),
-            profile: captions
-                .translation_profile(&state.settings.meeting)
-                .cloned(),
-        };
-        if state.translation_configuration.as_ref() == Some(&configuration) {
-            return;
-        }
-
-        let message = if !configuration.enabled || !configuration.translated_display {
-            ""
-        } else {
-            match &configuration.profile {
-                Some(profile) if profile.connection != "http" => "请为字幕翻译选择 HTTP API 配置",
-                Some(profile) if profile.validate_for_inference("default").is_ok() => "",
-                _ => "请在 API 配置中设置翻译模型和密钥",
+    fn sync_translation_locked(
+        &self,
+        state: &mut State,
+        factory: &TranslatorFactory,
+    ) -> Result<()> {
+        if state.translation.sync(
+            &self.translation,
+            &state.settings.captions,
+            &state.settings.meeting,
+            factory,
+        )? {
+            let status = state.translation.status.clone();
+            self.emit_locked(state, "translation.reset", Value::Null);
+            if !status.is_empty() {
+                self.emit_locked(state, "translation.status", Value::String(status));
             }
-        };
-        let message = message.to_owned();
-        state.translation_configuration = Some(configuration);
-        state.translation_state.clone_from(&message);
-        self.emit_locked(state, "translation.reset", Value::Null);
-        if !message.is_empty() {
-            self.emit_locked(state, "translation.status", Value::String(message));
+        }
+        Ok(())
+    }
+
+    fn translation_update(&self, result: TranslationResult) {
+        let mut state = self.state.lock();
+        let credentials = state.settings.credentials();
+        if let Some(result) = state
+            .translation
+            .apply_result(&self.translation, result, |error| {
+                settings::redact(error.into(), &credentials)
+            })
+        {
+            self.emit_locked(&mut state, "translation", payload(result));
         }
     }
 
-    fn save_settings(&self, candidate: MeetingSettings) -> Result<Configuration> {
+    fn submit_translations(&self, units: Vec<TranslationUnit>) {
+        for unit in units {
+            self.translation.submit(unit);
+        }
+    }
+
+    fn save_settings(
+        &self,
+        candidate: MeetingSettings,
+        require_summary: bool,
+    ) -> Result<Configuration> {
+        let client = if require_summary || self.summary.has_running_worker() {
+            settings::validate_summary(&candidate)?;
+            Some((self.summary_factory)(&candidate)?)
+        } else {
+            None
+        };
         candidate.save(&self.data.join("meeting-settings.json"))?;
+        self.state.lock().settings.meeting = candidate;
+        if let Some(client) = client
+            && self.summary.has_worker()
+        {
+            self.summary.set_client(client);
+        }
         let mut state = self.state.lock();
-        state.settings.meeting = candidate;
         let configuration = self.publish_configuration_locked(&mut state);
-        self.sync_translation_configuration_locked(&mut state);
+        self.sync_translation_locked(&mut state, &*self.translator_factory)?;
         Ok(configuration)
     }
 
-    fn meeting_store(&self) -> Result<Arc<MeetingStore>> {
+    fn current_store(&self) -> Option<Arc<MeetingStore>> {
         self.state
             .lock()
             .meeting
             .as_ref()
             .map(|meeting| meeting.store.clone())
+    }
+
+    fn meeting_store(&self) -> Result<Arc<MeetingStore>> {
+        self.current_store()
             .ok_or_else(|| ServiceError::request_failed("请先打开会议"))
     }
 
@@ -465,12 +765,18 @@ impl Shared {
         if self.state.lock().session.is_some() {
             return Err(ServiceError::request_failed("请先结束当前任务"));
         }
-        if let Some(summary) = &self.summary {
-            summary.retire()?;
-        }
-        let meeting = self.state.lock().meeting.take();
-        if let Some(meeting) = meeting {
-            meeting.store.close()?;
+        let store = self
+            .state
+            .lock()
+            .meeting
+            .as_ref()
+            .map(|meeting| meeting.store.clone());
+        let background = self.summary.retire(store)?;
+        let mut state = self.state.lock();
+        state.meeting = None;
+        if background {
+            state.summary_state.clear();
+            self.emit_locked(&mut state, "summary.busy", Value::Bool(false));
         }
         Ok(())
     }
@@ -655,18 +961,38 @@ impl Shared {
         }
     }
 
-    fn captions(&self, id: &str, batch: &[StreamEvent]) -> Result<()> {
-        let mut state = self.state.lock();
-        if state.id.as_deref() == Some(id) && state.session.is_some() {
+    // Callers hold commands across projection and submission. Submit can report
+    // queue eviction synchronously and must run outside the state lock.
+    fn captions_locked(&self, id: &str, batch: &[StreamEvent]) -> Result<()> {
+        let (pending, units) = {
+            let mut state = self.state.lock();
+            if state.id.as_deref() != Some(id) || state.session.is_none() {
+                return Ok(());
+            }
             let update = state.history.project(batch)?;
-            self.emit_locked(&mut state, "captions", payload(update));
-        }
+            for segment in batch.iter().filter_map(|event| event.segment.as_ref()) {
+                state.translation.observe_language(&segment.language);
+            }
+            self.emit_locked(&mut state, "captions", payload(&update));
+            self.sync_translation_locked(&mut state, &*self.translator_factory)?;
+            let update = state
+                .translation
+                .project(&update.confirmed, update.pending.as_ref())?;
+            self.emit_locked(&mut state, "translation.units", payload(&update));
+            let submit = state.translation.should_submit(state.mode);
+            (
+                state.translation.pending_keys(),
+                if submit { update.units } else { Vec::new() },
+            )
+        };
+        self.translation.reset_pending(&pending);
+        self.submit_translations(units);
         Ok(())
     }
 
     fn ingest(&self, id: &str, store: Option<&MeetingStore>, batch: &[StreamEvent]) -> Result<()> {
+        let _commands = self.commands.lock();
         if let Some(store) = store {
-            let _commands = self.commands.lock();
             for sentence in batch.iter().filter_map(|event| event.sentence.as_ref()) {
                 self.append(
                     id,
@@ -679,7 +1005,7 @@ impl Shared {
             }
             self.publish_export(store.directory(), store.export_error(), false);
         }
-        self.captions(id, batch)
+        self.captions_locked(id, batch)
     }
 
     fn ingest_file(&self, id: &str, store: &MeetingStore, value: FileProgress) -> Result<()> {
@@ -699,7 +1025,7 @@ impl Shared {
             sentence: None,
         }];
         events.extend(value.semantic_sections.into_iter().map(sentence_event));
-        self.captions(id, &events)?;
+        self.captions_locked(id, &events)?;
         if !value.processed_seconds.is_finite() {
             return Err(ServiceError::request_failed("转写时间范围无效"));
         }
@@ -710,10 +1036,21 @@ impl Shared {
     }
 
     fn ensure_summary_worker(&self, settings: &MeetingSettings, automatic: bool) -> Result<()> {
-        match &self.summary {
-            Some(summary) => summary.ensure_worker(automatic),
-            None => settings::validate_summary(settings),
-        }
+        let store = self.meeting_store()?;
+        let on_update = self.summary_observer(&store);
+        self.summary
+            .ensure_worker(store, settings, automatic, on_update)
+    }
+
+    fn summary_observer(&self, store: &Arc<MeetingStore>) -> Arc<SummaryObserver> {
+        let store = Arc::downgrade(store);
+        let state = Arc::downgrade(&self.state);
+        let observer = self.observer.clone();
+        Arc::new(move |update| {
+            if let (Some(store), Some(state)) = (store.upgrade(), state.upgrade()) {
+                apply_summary_update(&state, observer.as_deref(), &store, update);
+            }
+        })
     }
 
     fn summary_error(&self, error: ServiceError) {
@@ -753,7 +1090,7 @@ impl Shared {
                 }
                 let mut state = self.state.lock();
                 if let Some(meeting) = &mut state.meeting {
-                    meeting.data.metadata = metadata;
+                    meeting.update_metadata(metadata);
                 }
                 if state.phase != "draining"
                     && state
@@ -997,7 +1334,8 @@ impl Shared {
                     .into_iter()
                     .map(sentence_event)
                     .collect();
-                self.captions(id, &events)?;
+                let _commands = self.commands.lock();
+                self.captions_locked(id, &events)?;
             }
         } else {
             let recording = session.recording.as_ref().map(|recording| {
@@ -1055,7 +1393,7 @@ impl Shared {
         store.set_status(if failed { "error" } else { "ended" }, true)?;
         let metadata = store.metadata()?;
         if let Some(meeting) = &mut self.state.lock().meeting {
-            meeting.data.metadata = metadata;
+            meeting.update_metadata(metadata);
         }
         Ok(())
     }
@@ -1066,17 +1404,10 @@ impl Shared {
             self.publish_export(store.directory(), store.export_error(), true);
             let settings = self.state.lock().settings.meeting.clone();
             let automatic = settings.automatic_summary.unwrap_or_default();
-            if automatic
-                || self
-                    .summary
-                    .as_ref()
-                    .is_some_and(|summary| summary.has_worker())
-            {
-                let result = self.ensure_summary_worker(&settings, false).and_then(|()| {
-                    self.summary
-                        .as_ref()
-                        .map_or(Ok(()), |summary| summary.close_current(automatic))
-                });
+            if automatic || self.summary.has_worker() {
+                let result = self
+                    .ensure_summary_worker(&settings, false)
+                    .and_then(|()| self.summary.close_current(automatic));
                 if let Err(error) = result {
                     self.summary_error(error);
                 }
@@ -1084,6 +1415,96 @@ impl Shared {
         }
         Ok(())
     }
+}
+
+fn apply_summary_update(
+    state: &Mutex<State>,
+    observer: Option<&EventObserver>,
+    store: &Arc<MeetingStore>,
+    update: SummaryUpdate,
+) {
+    let credentials = {
+        let state = state.lock();
+        if !state
+            .meeting
+            .as_ref()
+            .is_some_and(|meeting| Arc::ptr_eq(&meeting.store, store))
+        {
+            return;
+        }
+        state.settings.credentials()
+    };
+    let refreshed = match &update {
+        SummaryUpdate::Summary(_) | SummaryUpdate::Error(_) | SummaryUpdate::Export(_) => (|| {
+            Some((
+                store.metadata().ok()?.summary_cursor,
+                store.summaries().ok()?,
+                store.summary_errors().ok()?,
+                store.export_error(),
+            ))
+        })(
+        ),
+        SummaryUpdate::Busy(_) => None,
+    };
+    let (name, value, status) = match update {
+        SummaryUpdate::Summary(summary) => {
+            if !summary.start_seconds.is_finite() || !summary.end_seconds.is_finite() {
+                return;
+            }
+            (
+                "summary.summary",
+                payload(summary),
+                Some("总结已保存".to_owned()),
+            )
+        }
+        SummaryUpdate::Export(error) => (
+            "summary.export",
+            Value::String(settings::redact(error, &credentials)),
+            None,
+        ),
+        SummaryUpdate::Busy(busy) => (
+            "summary.busy",
+            Value::Bool(busy),
+            busy.then(|| "正在总结…".to_owned()),
+        ),
+        SummaryUpdate::Error(error) => {
+            let message = settings::redact(error, &credentials);
+            (
+                "summary.error",
+                Value::String(message.clone()),
+                Some(message),
+            )
+        }
+    };
+    let refreshed = refreshed.map(|(cursor, summaries, mut errors, export_error)| {
+        for error in &mut errors {
+            error.message = settings::redact(std::mem::take(&mut error.message), &credentials);
+        }
+        (
+            cursor,
+            summaries,
+            errors,
+            settings::redact(export_error, &credentials),
+        )
+    });
+    let mut state = state.lock();
+    let Some(meeting) = state
+        .meeting
+        .as_mut()
+        .filter(|meeting| Arc::ptr_eq(&meeting.store, store))
+    else {
+        return;
+    };
+    if let Some((cursor, summaries, errors, export_error)) = refreshed {
+        meeting.data.metadata.summary_cursor = cursor;
+        meeting.data.summaries = summaries;
+        meeting.data.summary_errors = errors;
+        meeting.data.export_error = export_error;
+    }
+    if let Some(status) = status {
+        state.summary_state = status;
+    }
+    state.emit(observer, name, value);
 }
 
 fn sentence_event(sentence: lc_asr_core::Sentence) -> StreamEvent {
@@ -1124,10 +1545,7 @@ impl ServiceFacade for DesktopService {
 
     fn snapshot(&self) -> Result<Snapshot> {
         let shared = &self.shared;
-        let summary_busy = shared
-            .summary
-            .as_ref()
-            .is_some_and(|hook| hook.has_worker() && hook.is_busy());
+        let summary_busy = shared.summary.is_busy();
         let state = shared.state.lock();
         Ok(Snapshot {
             sequence: state.sequence,
@@ -1141,9 +1559,9 @@ impl ServiceFacade for DesktopService {
             meeting: state.meeting.as_ref().map(|meeting| meeting.data.clone()),
             captions: state.history.confirmed().to_vec(),
             pending: state.history.pending(),
-            translation_units: Vec::new(),
-            translations: Vec::new(),
-            translation_state: state.translation_state.clone(),
+            translation_units: state.translation.units.clone(),
+            translations: state.translation.translations.clone(),
+            translation_state: state.translation.status.clone(),
         })
     }
 
@@ -1247,7 +1665,12 @@ impl ServiceFacade for DesktopService {
                 shared.load_meeting_locked(&mut state, meeting);
             }
             state.history = CaptionHistory::new();
-            state.translation_state.clear();
+            let target_language = state.settings.captions.target_language.clone();
+            state.translation.begin(
+                &shared.translation,
+                &request.selection.language,
+                &target_language,
+            )?;
             shared.emit_locked(&mut state, "captions.reset", Value::Null);
             shared.emit_locked(
                 &mut state,
@@ -1381,10 +1804,34 @@ impl ServiceFacade for DesktopService {
             return Err(ServiceError::request_failed("应用正在退出"));
         }
         shared.retire()?;
-        let store = Arc::new(MeetingStore::open(&directory)?);
+        let resumed = shared.summary.resume_background(&directory)?;
+        let store = match &resumed {
+            Some(store) => store.clone(),
+            None => Arc::new(MeetingStore::open(&directory)?),
+        };
         store.retry_export();
-        let meeting = shared.read_meeting(store)?;
-        Ok(shared.load_meeting_locked(&mut shared.state.lock(), meeting))
+        let meeting = match shared.read_meeting(store.clone()) {
+            Ok(meeting) => meeting,
+            Err(error) => {
+                if resumed.is_some() {
+                    let _ = shared.summary.retire(Some(store));
+                }
+                return Err(error);
+            }
+        };
+        let data = {
+            let pending = resumed.is_some() && shared.summary.is_pending();
+            let mut state = shared.state.lock();
+            let data = shared.load_meeting_locked(&mut state, meeting);
+            if pending {
+                shared.emit_locked(&mut state, "summary.busy", Value::Bool(true));
+            }
+            data
+        };
+        if resumed.is_some() {
+            shared.summary.resume_updates(&store);
+        }
+        Ok(data)
     }
 
     fn rename_meeting(&self, title: &str) -> Result<MeetingMetadata> {
@@ -1395,7 +1842,7 @@ impl ServiceFacade for DesktopService {
         {
             let mut state = shared.state.lock();
             if let Some(meeting) = &mut state.meeting {
-                meeting.data.metadata = metadata.clone();
+                meeting.update_metadata(metadata.clone());
             }
             shared.emit_locked(&mut state, "meeting.renamed", payload(&metadata));
         }
@@ -1420,17 +1867,18 @@ impl ServiceFacade for DesktopService {
             .meeting
             .as_ref()
             .is_some_and(|meeting| meeting.data.directory == directory);
+        if current && shared.summary.is_pending() {
+            return Err(ServiceError::request_failed(
+                "该会议正在总结，请等总结完成后再删除",
+            ));
+        }
+        shared.summary.release_background(&directory)?;
         if current {
-            if shared
-                .summary
-                .as_ref()
-                .is_some_and(|worker| worker.has_worker() && worker.is_busy())
-            {
-                return Err(ServiceError::request_failed(
-                    "该会议正在总结，请等总结完成后再删除",
-                ));
-            }
             shared.retire()?;
+        }
+        shared.chat.forget(&target.id, &directory)?;
+        if let Some(chat) = &shared.chat_lifecycle {
+            chat.forget(&target.id, &directory)?;
         }
         let deleted = match delete_meeting(&shared.meetings, &target.directory) {
             Ok(deleted) => deleted,
@@ -1495,14 +1943,13 @@ impl ServiceFacade for DesktopService {
             )
         };
         let candidate = settings.with_schedule(minutes, automatic)?;
-        shared.save_settings(candidate.clone())?;
-        if automatic
-            && active
-            && !shared
-                .summary
-                .as_ref()
-                .is_some_and(|hook| hook.has_worker())
-        {
+        shared.save_settings(candidate.clone(), false)?;
+        if shared.summary.has_running_worker() {
+            shared.summary.configure(
+                Duration::from_secs(minutes as u64 * 60),
+                automatic && active,
+            );
+        } else if automatic && active {
             shared.ensure_summary_worker(&candidate, true)?;
         }
         Ok(())
@@ -1545,7 +1992,7 @@ impl ServiceFacade for DesktopService {
         let mut settings = shared.state.lock().settings.meeting.clone();
         settings.recording_retention = mode.into();
         settings.recording_retention_count = count;
-        let configuration = shared.save_settings(settings)?;
+        let configuration = shared.save_settings(settings, false)?;
         #[cfg(test)]
         if let Some(after_save) = shared.hooks.after_recording_settings_saved.lock().take() {
             after_save();
@@ -1611,8 +2058,7 @@ impl ServiceFacade for DesktopService {
         let _commands = shared.commands.lock();
         let settings = shared.state.lock().settings.meeting.clone();
         let candidate = settings.with_profiles(profiles, selected_id)?;
-        settings::validate_summary(&candidate)?;
-        shared.save_settings(candidate)?;
+        shared.save_settings(candidate, true)?;
         Ok(())
     }
 
@@ -1621,28 +2067,24 @@ impl ServiceFacade for DesktopService {
         let _commands = shared.commands.lock();
         let settings = shared.state.lock().settings.meeting.clone();
         let candidate = settings.with_profiles(settings.api_profiles.clone(), id)?;
-        settings::validate_summary(&candidate)?;
-        shared.save_settings(candidate)?;
+        shared.save_settings(candidate, true)?;
         Ok(())
     }
 
     fn api_models(&self, request: QueryApiModels) -> Result<Vec<String>> {
         let shared = &self.shared;
         let cancelled = || ServiceError::new("cancelled", "已取消获取模型列表。");
-        if shared.state.lock().queries_closed {
+        if shared.api_queries.is_closed() {
             return Err(cancelled());
         }
         let scope = shared.http.cancellation_scope();
-        let query = {
-            let mut state = shared.state.lock();
-            if state.queries_closed {
-                return Err(cancelled());
-            }
-            state.next_query += 1;
-            let query = state.next_query;
-            state.api_queries.insert(query, scope.clone());
-            query
-        };
+        let query = shared
+            .api_queries
+            .register({
+                let scope = scope.clone();
+                move || scope.cancel()
+            })
+            .ok_or_else(cancelled)?;
         let settings = ModelCatalogSettings {
             base_url: request.base_url,
             api_key: request.api_key,
@@ -1651,12 +2093,8 @@ impl ServiceFacade for DesktopService {
         let result = catch_unwind(AssertUnwindSafe(|| {
             list_api_models(&*shared.http, &settings, &*scope)
         }));
-        {
-            let mut state = shared.state.lock();
-            state.api_queries.remove(&query);
-            if state.queries_closed {
-                return Err(cancelled());
-            }
+        if !query.finish() {
+            return Err(cancelled());
         }
         let result = result.map_err(|_| {
             ServiceError::request_failed("获取模型列表连接失败或超时，请检查地址后重试。")
@@ -1672,21 +2110,14 @@ impl ServiceFacade for DesktopService {
     }
 
     fn cancel_api_queries(&self) {
-        let scopes = {
-            let mut state = self.shared.state.lock();
-            state.queries_closed = true;
-            std::mem::take(&mut state.api_queries)
-        };
-        for scope in scopes.into_values() {
-            scope.cancel();
-        }
+        self.shared.api_queries.cancel_all();
     }
 
     fn set_templates(&self, templates: Vec<PromptTemplate>, selected_id: &str) -> Result<()> {
         let shared = &self.shared;
         let _commands = shared.commands.lock();
         let settings = shared.state.lock().settings.meeting.clone();
-        shared.save_settings(settings.with_templates(templates, selected_id)?)?;
+        shared.save_settings(settings.with_templates(templates, selected_id)?, false)?;
         Ok(())
     }
 
@@ -1723,22 +2154,47 @@ impl ServiceFacade for DesktopService {
         let _commands = shared.commands.lock();
         let meeting = shared.state.lock().settings.meeting.clone();
         settings.validate_for_configuration(&meeting)?;
+        let prepared = if settings.enabled && settings.display_mode != "original" {
+            settings
+                .translation_profile(&meeting)
+                .map(|profile| (shared.translator_factory)(profile))
+                .transpose()?
+        } else {
+            None
+        };
+        let factory = move |_: &ApiProfile| {
+            Ok(prepared
+                .as_ref()
+                .expect("validated translation profile")
+                .clone())
+        };
         settings.save(&shared.data.join("caption-settings.json"))?;
-        let mut state = shared.state.lock();
-        state.settings.captions = settings;
-        shared.sync_translation_configuration_locked(&mut state);
-        shared.publish_configuration_locked(&mut state);
+        let units = {
+            let mut state = shared.state.lock();
+            state.settings.captions = settings;
+            shared.sync_translation_locked(&mut state, &factory)?;
+            shared.publish_configuration_locked(&mut state);
+            state.translation.recent_units(state.mode)
+        };
+        shared.submit_translations(units);
         Ok(())
     }
 
     fn watch_captions(&self, enabled: bool) -> Result<bool> {
         let shared = &self.shared;
         let _commands = shared.commands.lock();
-        let mut state = shared.state.lock();
-        state.captions_watched = enabled;
-        if enabled {
-            shared.sync_translation_configuration_locked(&mut state);
-        }
+        let units = {
+            let mut state = shared.state.lock();
+            if enabled {
+                shared.sync_translation_locked(&mut state, &*shared.translator_factory)?;
+            }
+            let mode = state.mode;
+            let target = state.settings.captions.target_language.clone();
+            state
+                .translation
+                .watch(&shared.translation, enabled, mode, &target)?
+        };
+        shared.submit_translations(units);
         Ok(enabled)
     }
 
@@ -1746,7 +2202,7 @@ impl ServiceFacade for DesktopService {
         let shared = &self.shared;
         let _commands = shared.commands.lock();
         let settings = shared.state.lock().settings.meeting.clone();
-        shared.save_settings(settings.with_chat(request)?)?;
+        shared.save_settings(settings.with_chat(request)?, false)?;
         Ok(())
     }
 
@@ -1761,76 +2217,114 @@ impl ServiceFacade for DesktopService {
                 .map(|_| state.settings.meeting.clone())
         };
         if let Some(settings) = meeting {
-            settings::validate_summary(&settings)?;
-            return Err(ServiceError::not_implemented());
+            shared.ensure_summary_worker(&settings, false)?;
+            return shared.summary.request();
         }
         Ok(false)
     }
 
     fn chat_list(&self) -> Result<Value> {
-        let _commands = self.shared.commands.lock();
-        if self.shared.state.lock().meeting.is_none() {
-            return Ok(json!({"meeting_id": null, "messages": []}));
-        }
-        Err(ServiceError::not_implemented())
-    }
-
-    fn chat_send(&self, _question: &Value) -> Result<Value> {
         let shared = &self.shared;
         let _commands = shared.commands.lock();
-        let settings = {
-            let state = shared.state.lock();
-            if state.meeting.is_none() {
-                return Err(ServiceError::request_failed("请先打开或开始会议"));
-            }
-            state.settings.meeting.clone()
-        };
-        settings::validate_chat(&settings)?;
-        Err(ServiceError::not_implemented())
+        shared.chat.list(shared.current_store().as_deref())
+    }
+
+    fn chat_usage(&self, question: &Value) -> Result<Value> {
+        let shared = &self.shared;
+        let _commands = shared.commands.lock();
+        let settings = shared.state.lock().settings.meeting.clone();
+        shared
+            .chat
+            .usage(shared.current_store().as_deref(), &settings, question)
+    }
+
+    fn chat_send(&self, question: &Value) -> Result<Value> {
+        let shared = &self.shared;
+        let _commands = shared.commands.lock();
+        let store = shared
+            .current_store()
+            .ok_or_else(|| ServiceError::request_failed("请先打开或开始会议"))?;
+        let mut settings = shared.state.lock().settings.meeting.clone();
+        let (result, profile) = shared.chat.send(&store, &settings, question)?;
+        if let Some(profile) = profile {
+            settings.chat_api_profile = Some(profile);
+            shared.save_settings(settings, false)?;
+        }
+        Ok(result)
     }
 
     fn chat_compress(&self, meeting_id: &Value) -> Result<Value> {
         let shared = &self.shared;
         let _commands = shared.commands.lock();
-        let settings = {
-            let state = shared.state.lock();
-            check_meeting_id(&state, meeting_id)?;
-            state.settings.meeting.clone()
-        };
-        settings::validate_chat(&settings)?;
-        Err(ServiceError::not_implemented())
+        let store = shared.current_store().ok_or_else(chat_meeting_changed)?;
+        let mut settings = shared.state.lock().settings.meeting.clone();
+        let (result, profile) = shared.chat.compress(&store, &settings, meeting_id)?;
+        if let Some(profile) = profile {
+            settings.chat_api_profile = Some(profile);
+            shared.save_settings(settings, false)?;
+        }
+        Ok(result)
     }
 
     fn chat_context_reset(&self, meeting_id: &Value) -> Result<Value> {
         let shared = &self.shared;
         let _commands = shared.commands.lock();
-        check_meeting_id(&shared.state.lock(), meeting_id)?;
-        Err(ServiceError::not_implemented())
+        let store = shared.current_store().ok_or_else(chat_meeting_changed)?;
+        shared.chat.reset(&store, meeting_id)
     }
 
-    fn chat_cancel(&self, _request_id: &Value) -> Result<bool> {
-        Ok(false)
+    fn chat_cancel(&self, request_id: &Value) -> Result<bool> {
+        let shared = &self.shared;
+        let _commands = shared.commands.lock();
+        shared
+            .chat
+            .cancel(shared.current_store().as_deref(), request_id)
     }
 
     fn agent_version(&self, connection: &Value, executable: &Value) -> Result<String> {
-        settings::validate_agent(connection, executable)?;
-        Err(ServiceError::not_implemented())
+        let shared = &self.shared;
+        shared.agent_query(|| {
+            agent_queries::agent_version(
+                &settings::agent_settings(connection, executable)?,
+                shared.agent_process.inner.clone(),
+                &shared.api_queries,
+            )
+        })
     }
 
     fn agent_catalog(
         &self,
         connection: &Value,
         executable: &Value,
-        _include_models: &Value,
+        include_models: &Value,
     ) -> Result<Value> {
-        settings::validate_agent(connection, executable)?;
-        Err(ServiceError::not_implemented())
+        let shared = &self.shared;
+        let include_models = match include_models {
+            Value::Null => false,
+            Value::Bool(value) => *value,
+            Value::Number(value) => value.as_f64() != Some(0.0),
+            Value::String(value) => !value.is_empty(),
+            Value::Array(value) => !value.is_empty(),
+            Value::Object(value) => !value.is_empty(),
+        };
+        shared.agent_query(|| {
+            Ok(payload(agent_queries::agent_catalog(
+                &settings::agent_settings(connection, executable)?,
+                include_models,
+                shared.agent_process.inner.clone(),
+                &shared.api_queries,
+            )?))
+        })
     }
 
     fn note_call(&self, action: &str, params: &Map<String, Value>) -> Result<Value> {
-        let _commands = self.shared.commands.lock();
-        settings::bind_note_call(action, params)?;
-        Err(ServiceError::not_implemented())
+        let shared = &self.shared;
+        let _commands = shared.commands.lock();
+        let result = shared.notes.call(action, params)?;
+        if !matches!(action, "groups" | "list") {
+            shared.emit("notes.changed", json!({"action": action}));
+        }
+        Ok(result)
     }
 
     fn split_subtitle(&self, request: SubtitleSplit) -> Result<Vec<String>> {
@@ -1838,7 +2332,10 @@ impl ServiceFacade for DesktopService {
     }
 
     fn close(&self) -> Result<()> {
-        self.cancel_api_queries();
+        let cancel_queries = close_step(|| {
+            self.cancel_api_queries();
+            Ok(())
+        });
         let shared = &self.shared;
         let worker = {
             let mut commands = shared.commands.lock();
@@ -1854,18 +2351,49 @@ impl ServiceFacade for DesktopService {
             Shared::cancel_idle_locked(&mut commands, &mut state);
             commands.worker.take()
         };
-        let result = catch_unwind(AssertUnwindSafe(|| {
-            let stop = self.stop(false);
+        let stop = close_step(|| self.stop(false));
+        let models = close_step(|| {
             shared.model_manager.close();
-            if let Some(worker) = worker {
-                let _ = worker.join();
-            }
-            let mut commands = shared.commands.lock();
-            let retire = shared.retire();
-            let runtime = shared.close_runtime(&mut commands);
-            stop.and(retire).and(runtime)
-        }))
-        .unwrap_or_else(|_| Err(ServiceError::request_failed("关闭桌面服务失败")));
+            Ok(())
+        });
+        let chat = close_step(|| shared.chat.close());
+        let agents = close_step(|| {
+            shared.agent_process.cancel_all();
+            Ok(())
+        });
+        let extra_chat = close_step(|| {
+            shared
+                .chat_lifecycle
+                .as_ref()
+                .map_or(Ok(()), |chat| chat.close())
+        });
+        if let Some(worker) = worker {
+            let _ = worker.join();
+        }
+        let retire = close_step(|| {
+            let _commands = shared.commands.lock();
+            shared.retire()
+        });
+        let summaries = close_step(|| shared.summary.shutdown(Duration::from_secs(3)));
+        let translation = close_step(|| {
+            shared.translation.close();
+            Ok(())
+        });
+        let runtime = close_step(|| shared.close_runtime(&mut shared.commands.lock()));
+        let result: Result<()> = [
+            cancel_queries,
+            stop,
+            models,
+            chat,
+            agents,
+            extra_chat,
+            retire,
+            summaries,
+            translation,
+            runtime,
+        ]
+        .into_iter()
+        .collect();
         let mut state = shared.state.lock();
         state.closed = Some(result.clone());
         shared.changed.notify_all();
@@ -1877,94 +2405,8 @@ impl ServiceFacade for DesktopService {
     }
 }
 
-fn check_meeting_id(state: &State, meeting_id: &Value) -> Result<()> {
-    if state
-        .meeting
-        .as_ref()
-        .is_some_and(|meeting| Some(meeting.data.metadata.id.as_str()) == meeting_id.as_str())
-    {
-        Ok(())
-    } else {
-        Err(ServiceError::request_failed(
-            "当前会议已切换，请重新打开上下文设置",
-        ))
-    }
-}
-
-#[cfg(all(test, windows))]
-mod tests {
-    use super::*;
-    use crate::models::test_support::Scratch;
-
-    #[test]
-    fn stale_source_completion_cannot_mutate_or_publish_for_a_new_session() {
-        let root = Scratch::new();
-        let service = DesktopService::new(
-            DesktopServiceOptions {
-                root: root.path().to_owned(),
-                native_library: None,
-                ort_library: root.path().join("missing-ort.dll"),
-                device: None,
-                capture: None,
-            },
-            None,
-        )
-        .unwrap();
-        let shared = &service.shared;
-        {
-            let mut state = shared.state.lock();
-            state.id = Some("new-session".into());
-            state.source = "system".into();
-            state.requested_source = Some("microphone".into());
-            state.session = Some(Session {
-                stop: Arc::default(),
-                cancel: Arc::default(),
-                runner: None,
-                recording: None,
-            });
-        }
-        shared.complete_source("old-session", "microphone", Ok("microphone".into()));
-        shared.complete_source("new-session", "both", Ok("both".into()));
-        {
-            let state = shared.state.lock();
-            assert_eq!(state.sequence, 0);
-            assert_eq!(state.source, "system");
-            assert_eq!(state.requested_source.as_deref(), Some("microphone"));
-        }
-        shared.complete_source("new-session", "microphone", Ok("microphone".into()));
-        {
-            let mut state = shared.state.lock();
-            assert_eq!(state.sequence, 1);
-            assert_eq!(state.source, "microphone");
-            assert!(state.requested_source.is_none());
-            state.session = None;
-        }
-        shared.complete_source("new-session", "microphone", Ok("system".into()));
-        assert_eq!(shared.state.lock().sequence, 1);
-    }
-
-    #[test]
-    fn capture_error_codes_change_only_for_the_frozen_source_branches() {
-        for (internal, message) in [
-            ("invalid_options", "音源必须为 system、microphone 或 both"),
-            ("capture_unavailable", "当前没有正在采集的音频"),
-            ("capture_unavailable", "当前采集器不支持切换音源"),
-        ] {
-            let error = switch_error(AsrError::new(internal, message));
-            assert_eq!(error.code, "request_failed");
-            assert_eq!(error.message, message);
-        }
-        for (internal, message) in [
-            ("invalid_options", "other"),
-            ("capture_unavailable", "录音已结束"),
-            ("capture_source_failed", "切换音源失败：测试"),
-            ("cancelled", "已取消切换音源。"),
-        ] {
-            let error = switch_error(AsrError::new(internal, message));
-            assert_eq!(error.code, internal);
-            assert_eq!(error.message, message);
-        }
-    }
+fn chat_meeting_changed() -> ServiceError {
+    ServiceError::request_failed("当前会议已切换，请重新打开上下文设置")
 }
 
 #[cfg(test)]

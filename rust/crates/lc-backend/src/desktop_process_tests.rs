@@ -45,15 +45,18 @@ pub(super) fn service(
         switch_sources: mode == "source",
         loaded: AtomicBool::new(false),
     });
-    Ok(Arc::new(DesktopService::with_runtime(
-        options,
-        Some(observer),
-        Arc::new(WinHttpClient),
-        None,
-        Duration::from_secs(60),
-        runtime,
-    )?))
+    Ok(Arc::new(
+        DesktopService::builder(options)
+            .observer(Some(observer))
+            .http(Arc::new(WinHttpClient))
+            .idle_timeout(Duration::from_secs(60))
+            .runtime(runtime)
+            .build()?,
+    ))
 }
+
+#[path = "../../lc-meetings/tests/fake_agent_fixture.rs"]
+mod fake_agent_fixture;
 
 struct FakeRuntime {
     root: PathBuf,
