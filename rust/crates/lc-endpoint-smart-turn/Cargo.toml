@@ -1,0 +1,18 @@
+[package]
+name = "lc-endpoint-smart-turn"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+lc-asr-core.workspace = true
+lc-ort.workspace = true
+lc-whisper-features.workspace = true
+parking_lot.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

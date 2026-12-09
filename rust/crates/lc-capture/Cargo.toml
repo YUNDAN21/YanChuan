@@ -1,0 +1,19 @@
+[package]
+name = "lc-capture"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+crossbeam-channel.workspace = true
+lc-asr-core.workspace = true
+lc-pycompat.workspace = true
+lc-asr-dsp.workspace = true
+parking_lot.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

@@ -1,0 +1,224 @@
+{
+  "sessions": [
+    {
+      "name": "keep-up",
+      "polls": [
+        0.1,
+        0.2,
+        0.3,
+        0.4,
+        0.5,
+        0.6,
+        0.71,
+        0.71
+      ],
+      "stopped_at": 7
+    },
+    {
+      "name": "slow-035",
+      "polls": [
+        3.5,
+        3.85,
+        4.2,
+        4.55,
+        4.9,
+        5.25,
+        5.6,
+        5.95,
+        6.3,
+        6.65,
+        7,
+        7.35,
+        7.7,
+        7.7
+      ],
+      "stopped_at": 13
+    },
+    {
+      "name": "backlog",
+      "polls": [
+        8.3,
+        8.55,
+        8.8,
+        9.05,
+        9.28,
+        9.28
+      ],
+      "buffer": 2,
+      "window": "backlog",
+      "stopped_at": 5
+    },
+    {
+      "name": "spool",
+      "polls": [
+        3.5,
+        3.66,
+        3.89,
+        4.06,
+        4.29,
+        4.52,
+        4.77,
+        5.03,
+        5.29,
+        5.55,
+        5.55
+      ],
+      "buffer": 1,
+      "window": "spool",
+      "stopped_at": 10
+    },
+    {
+      "name": "stop-on-poll",
+      "polls": [
+        0.3,
+        0.53,
+        0.87,
+        0.891,
+        0.891,
+        0.891
+      ],
+      "stop_at": 4
+    },
+    {
+      "name": "cancel-on-poll",
+      "polls": [
+        0.3,
+        0.53,
+        0.87,
+        0.891
+      ],
+      "cancel_at": 4
+    }
+  ],
+  "recording": {
+    "name": "callback-timeline",
+    "origin": 100,
+    "source": "system",
+    "devices": [
+      {
+        "kind": "microphone",
+        "sample_rate": 44100,
+        "channels": 1
+      },
+      {
+        "kind": "system",
+        "sample_rate": 48000,
+        "channels": 2
+      }
+    ],
+    "steps": [
+      {
+        "time": 0.024,
+        "track": "system",
+        "sample_rate": 48000,
+        "channels": 2,
+        "frames": 1024,
+        "seed": 13,
+        "flags": 0
+      },
+      {
+        "time": 0.043,
+        "track": "system",
+        "sample_rate": 48000,
+        "channels": 2,
+        "frames": 1024,
+        "seed": 17,
+        "flags": 1
+      },
+      {
+        "time": 0.049,
+        "source": "both"
+      },
+      {
+        "time": 0.062,
+        "track": "microphone",
+        "sample_rate": 44100,
+        "channels": 1,
+        "frames": 1024,
+        "seed": 41,
+        "flags": 0
+      },
+      {
+        "time": 0.07,
+        "track": "system",
+        "sample_rate": 48000,
+        "channels": 2,
+        "frames": 1024,
+        "seed": 22,
+        "flags": 2
+      },
+      {
+        "time": 0.084,
+        "track": "microphone",
+        "sample_rate": 44100,
+        "channels": 1,
+        "frames": 1024,
+        "seed": 43,
+        "flags": 0
+      },
+      {
+        "time": 0.095,
+        "track": "system",
+        "sample_rate": 48000,
+        "channels": 2,
+        "frames": 1024,
+        "seed": 27,
+        "flags": 0
+      },
+      {
+        "time": 0.1,
+        "source": "microphone"
+      },
+      {
+        "time": 0.11,
+        "track": "system",
+        "sample_rate": 48000,
+        "channels": 2,
+        "frames": 1024,
+        "seed": 37,
+        "flags": 0
+      },
+      {
+        "time": 0.121,
+        "track": "microphone",
+        "sample_rate": 44100,
+        "channels": 1,
+        "frames": 1024,
+        "seed": 51,
+        "flags": 0
+      },
+      {
+        "time": 0.148,
+        "track": "microphone",
+        "sample_rate": 44100,
+        "channels": 1,
+        "frames": 1024,
+        "seed": 67,
+        "flags": 0
+      },
+      {
+        "time": 0.168,
+        "stop": true
+      }
+    ],
+    "windows": [
+      [
+        0,
+        0.04
+      ],
+      [
+        0.03,
+        0.09
+      ],
+      [
+        0.09,
+        0.14
+      ],
+      [
+        0.13,
+        0.168
+      ]
+    ],
+    "first_status_time": 0.001
+  }
+}

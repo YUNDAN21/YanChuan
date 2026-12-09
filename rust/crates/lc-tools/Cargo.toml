@@ -1,0 +1,31 @@
+[package]
+name = "lc-tools"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+lc-asr-audio-file.workspace = true
+lc-asr-core.workspace = true
+lc-asr-dsp.workspace = true
+lc-asr-native.workspace = true
+lc-asr-pipeline.workspace = true
+lc-asr-segment.workspace = true
+lc-asr-text.workspace = true
+lc-capture.workspace = true
+lc-capture-wasapi.workspace = true
+lc-endpoint-smart-turn.workspace = true
+lc-ort.workspace = true
+lc-pycompat.workspace = true
+lc-vad-silero.workspace = true
+lc-whisper-features.workspace = true
+serde_json.workspace = true
+windows-sys.workspace = true
+
+[[bin]]
+name = "lc"
+path = "src/main.rs"

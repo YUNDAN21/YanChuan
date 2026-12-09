@@ -1,0 +1,20 @@
+[package]
+name = "lc-asr-pipeline"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+lc-asr-audio-file.workspace = true
+lc-asr-core.workspace = true
+lc-pycompat.workspace = true
+lc-asr-segment.workspace = true
+lc-asr-text.workspace = true
+parking_lot.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
