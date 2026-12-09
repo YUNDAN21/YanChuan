@@ -2,7 +2,10 @@ Unicode true
 RequestExecutionLevel user
 CRCCheck off
 SetCompressor /SOLID lzma
-SetCompressorDictSize 32
+!ifndef COMPRESSION_DICTIONARY
+  !define COMPRESSION_DICTIONARY 128
+!endif
+SetCompressorDictSize ${COMPRESSION_DICTIONARY}
 SetDatablockOptimize on
 
 !include "MUI2.nsh"

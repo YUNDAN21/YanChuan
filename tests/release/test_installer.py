@@ -78,3 +78,50 @@ def test_resumed_build_manifest_still_matches_its_payload(tmp_path):
     (package / "release-manifest.json").write_text(json.dumps(manifest), "utf-8")
     _, audited = installer.verified_payload(package, [])
     assert {item["path"] for item in audited["files"]} >= {"YanChuan.exe", "release-manifest.json"}
+
+
+def test_installer_dictionary_and_build_directory_keep_audit_and_compiler_pin(
+    tmp_path, monkeypatch
+):
+    package = payload(tmp_path)
+    output, build = tmp_path / "setup.exe", tmp_path / "compiler-output"
+    compiler = tmp_path / "makensis.exe"
+    calls = []
+
+    def compile(arguments, **kwargs):
+        calls.append(arguments)
+        output.write_bytes(b"compiled fixture")
+
+    scanned = []
+
+    def local_secrets(root):
+        scanned.append(root)
+        return [b"fixture-credential-not-in-payload"]
+
+    monkeypatch.setattr(installer, "local_secrets", local_secrets)
+    monkeypatch.setattr(installer.subprocess, "check_output", lambda *a, **k: "v3.13\n")
+    monkeypatch.setattr(installer.subprocess, "run", compile)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "package_installer.py",
+            "--package",
+            str(package),
+            "--compiler",
+            str(compiler),
+            "--output",
+            str(output),
+            "--build-directory",
+            str(build),
+            "--compression-dictionary",
+            "128",
+        ],
+    )
+    installer.main()
+    report = json.loads(output.with_suffix(".json").read_text("utf-8"))
+    assert report["compiler"] == "v3.13"
+    assert report["compression_dictionary_mib"] == 128
+    assert scanned == [SCRIPTS.parent]
+    assert (build / "payload.nsh").is_file()
+    assert "/DCOMPRESSION_DICTIONARY=128" in calls[0]

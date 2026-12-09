@@ -98,3 +98,9 @@ tail = segmenter.flush(current_end_seconds)
 完整提交的原文由 `MeetingAgent` 放在首条用户消息前部，聊天、压缩摘要、问题及会随录音变化的概览放在原文之后；不重复原文，不改变对话角色。新增转写保留已有片段前缀，客户端为渠道提供可复用输入。传输层统一读取 Responses、Chat Completions 与兼容渠道的缓存 token 字段，缺失记为未知，明确的零记为零。实际缓存行为及计费以渠道返回为准，不添加本地伪缓存或开启远程对话存储。
 
 模型目录与类型分派在 `models.py`，GGUF 查找/下载在 `native_assets.py`，端点模型与 ONNX 检查在 `endpoint_assets.py`；两个适配器都不反向导入管理层。AI HTTP opener、请求头及错误分类由 `http_transport.py` 统一提供，模型列表不依赖总结客户端的私有实现。WinUI 退出状态只由 `WindowLifetime` 管理，主窗口读取该状态，不另存关闭状态。
+
+发布由外层脚本组合 WinUI、DWrite、Runtime 组件包及其传递依赖，不引入未使用的 AI、ML、Search、Widgets。自包含 .NET、全部语言资源、SkiaSharp 与原生识别 DLL 保留。程序集裁剪在保留反射与 WinRT 回退支持后仍未通过完整探针验收，保持关闭。ReadyToRun 仅预编译应用、WinRT、WinUI、App SDK 投影、Bootstrap 与 WinUIEx 共 25 个程序集；`Microsoft.Windows.SDK.NET.dll`、Markdig、SkiaSharp 与 CSharpMath 系列共 7 个程序集排除。框架程序集保留运行时包自带的预编译代码。Python 发布排除测试、类型桩、头文件、链接库、Tk 和 ORT 开发工具及其 protobuf 序列化代码，保留运行代码与许可证；只对探针实际导入的启动、音频和推理模块生成时间戳失效的字节码，不计算文件哈希。
+
+`LiveCaptions.csproj` 只在 `dotnet publish` 的 `_IsPublishing=true` 或官方打包脚本传入的 `YanChuanPublish=true` 下启用 ReadyToRun；直接使用 MSBuild `/t:Publish` 时需同时传 `/p:YanChuanPublish=true`。普通 `dotnet build`、`start.ps1` 和客户端测试不启用该配置。打包脚本读取项目中的选中与排除清单，检查每个输出 DLL 的 CLR managed-native header 和 ReadyToRun 签名，状态不符即拒绝生成发布清单。
+
+`package_desktop.py` 和 `package_installer.py` 的 `--build-directory` 可将中间产物及日志放到显式工作目录。安装包固定 NSIS 3.13、solid LZMA，默认 128 MiB 字典，`--compression-dictionary` 可选 32/64/128，安装与卸载清单逻辑不变。公开文件检查、便携包与安装包构建始终在进程内读取已知本地凭据并逐字节扫描候选文件，不提供跳过开关，报告不包含凭据原文。

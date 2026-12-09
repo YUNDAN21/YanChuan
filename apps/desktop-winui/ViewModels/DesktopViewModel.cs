@@ -50,6 +50,7 @@ public sealed class DesktopViewModel : INotifyPropertyChanged
     private bool captionsWatched;
     public string LiveText => Pending?.Text ?? (Active ? "正在聆听…" : "等待开始");
     private long sequence;
+    private Task<Hello>? preparedConnection;
 
     public DesktopViewModel(IBackendClient backend)
     {
@@ -62,13 +63,22 @@ public sealed class DesktopViewModel : INotifyPropertyChanged
         });
     }
 
+    internal void PrepareConnection(Action<Action> post)
+    {
+        Post = post;
+        preparedConnection ??= Task.Run(Backend.ConnectAsync);
+    }
+
     public async Task ConnectAsync()
     {
-        var hello = await Backend.ConnectAsync();
+        var prepared = preparedConnection;
+        preparedConnection = null;
+        var hello = await (prepared ?? Backend.ConnectAsync());
         Configuration = hello.Configuration;
         Load(hello.Snapshot);
         Connected = true; Error = ""; Notify("configuration");
         await RefreshMeetingsAsync();
+        StartupMetrics.Record("meetings_ready");
         await RefreshDevicesAsync();
         if (captionsWatched) await WatchCaptionsAsync(true);
     }

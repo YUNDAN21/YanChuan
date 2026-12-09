@@ -48,6 +48,7 @@ MarkdownChecks.Run(Path.Combine(Path.GetTempPath(), "livecaptions-markdown-check
 await SourceSwitchChecks.RunAsync();
 MeetingListChecks.Run();
 await OpenMeetingChecks.RunAsync();
+await StartupChecks.RunAsync();
 await WindowLifetimeChecks.RunAsync();
 var contextUsage = new ChatContextUsage("m", 4000, 4096, 8096, 8192, false);
 Check(contextUsage.Percent > 98 && contextUsage.Percent < 99, "Context ring ratio omitted output reserve");

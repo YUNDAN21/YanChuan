@@ -16,6 +16,10 @@
 
 配置只通过父子管道提供给本地编辑器，不进入日志或导出。stdout 不是诊断输出；stderr 不承载请求。退出先请求 `shutdown` 并等待响应和进程结束；父进程异常关闭时 stdin EOF 同样收尾。
 
+WinUI 在启动后台连接前先设置 UI 调度，连接期间的事件与断开通知也经 UI 队列处理。在构造窗口期间预先连接后台，窗口加载后仍按原顺序应用 `hello`、会议列表和设备列表；重连重新获取状态。该并行初始化不加载识别模型。设置 `YANCHUAN_STARTUP_TRACE` 为显式文件路径可记录窗口激活、后台就绪、会议列表就绪等阶段的进程启动秒数与 PID，不记录配置或正文。`--verify-startup` 仅完成连接后退出；`--verify-exit` 在已有无声验证后收尾退出，`--screenshot <路径>` 为验证模式保存呈现截图。验证时始终显式指定隔离的 `--data-root`。
+
+自包含发布对应用、WinRT、WinUI、App SDK 投影、Bootstrap 与 WinUIEx 选择性启用 ReadyToRun，缩短启动路径的 JIT 等待。Windows SDK 大投影、Markdig、SkiaSharp 和 CSharpMath 保持 IL；开发构建和 C# 客户端测试沿用原有编译方式。发布配置与程序集状态检查见[架构说明](decoupling.md)。
+
 ## 方法
 
 | 方法 | 参数 / 返回 |
@@ -173,6 +177,8 @@ SQLite `chat_message` 表按需创建，不改已有转写和总结。消息包�
 `models.download` 在独立进程下载选定模型和分段模型；`models.cancel` 停止下载，GGUF 分段文件保留供重试续传，大小与格式检查通过后才原子替换。GGUF 检查架构、张量边界、型号和精度，ONNX 检查固定大小与 CPU 运行时输入接口；不计算文件哈希。ONNX 就绪检查按路径、大小和修改时间缓存。
 旧 selected_model/directory 保留；旧 ModelScope 选择映射到当前唯一有效 Hugging Face 源，旧 safetensors 缓存保持原位。
 模型管理不会修改会议、API 密钥、模板、翻译或外观文件。模型切换和服务 close 显式释放原生权重。
+
+GGUF 结构检查在进程内最多缓存 16 个文件版本，键包含解析后的绝对路径、大小、纳秒修改时间、创建/状态时间与文件标识。修改或替换文件后重新检查；失败不缓存，返回结果相互独立。识别型号与精度仍在每次引擎加载时核对，模型装入设备的时机不变。
 
 后台默认加载包内 `backend/native/crispasr.dll`，开发模式加载 `runtime/native/win-x64/crispasr.dll`。
 `--native-library` 可显式指定固定 ABI 运行库；`--device cpu` 显式使用 CPU，默认 Vulkan 独显。

@@ -5,6 +5,7 @@ import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import time
@@ -107,11 +108,171 @@ def copy_file(source, destination):
     shutil.copy2(source, destination)
 
 
-def copy_tree(source, destination, *, exclude=()):
+def copy_tree(source, destination, *, exclude=(), include=None):
     for path in sorted(source.rglob("*")):
         relative = path.relative_to(source)
-        if path.is_file() and not any(p in {"__pycache__", *exclude} for p in relative.parts):
+        if (
+            path.is_file()
+            and not any(p in {"__pycache__", *exclude} for p in relative.parts)
+            and (include is None or include(relative))
+        ):
             copy_file(path, destination / relative)
+
+
+def python_runtime_file(relative):
+    """Exclude development assets; keep runtime code, native libraries and licenses."""
+    parts = relative.parts
+    name = relative.name.lower()
+    if {"__pycache__", "test", "tests"} & set(parts):
+        return False
+    if relative.suffix.lower() in {".pyc", ".pyo", ".pyi", ".h", ".hpp", ".lib", ".pdb"}:
+        return False
+    if parts[0] in {"idlelib", "tkinter", "turtledemo", "ensurepip"} or name == "turtle.py":
+        return False
+    if name.startswith("_test") or name in {
+        "_ctypes_test.pyd",
+        "_tkinter.pyd",
+        "tcl86t.dll",
+        "tk86t.dll",
+    }:
+        return False
+    if (
+        len(parts) > 1
+        and parts[0] == "onnxruntime"
+        and parts[1] in {"backend", "datasets", "quantization", "tools", "transformers"}
+    ):
+        return False
+    # The application uses the native inference binding, not protobuf serialization
+    # from the excluded conversion and quantization tools.
+    if parts[:2] in {("google", "protobuf"), ("google", "_upb")}:
+        return False
+    return not (
+        len(parts) > 1
+        and parts[:2] in {("numpy", "f2py"), ("numpy", "_core")}
+        and (
+            parts[1] == "f2py"
+            or name.startswith(
+                (
+                    "_multiarray_tests",
+                    "_rational_tests",
+                    "_operand_flag_tests",
+                    "_struct_ufunc_tests",
+                    "_umath_tests",
+                )
+            )
+        )
+    )
+
+
+def frontend_runtime_file(relative):
+    name = relative.name.lower()
+    return (
+        relative.suffix.lower() != ".pdb"
+        and name
+        not in {
+            "createdump.exe",
+            "mscordbi.dll",
+            "mscordaccore.dll",
+            "microsoft.diasymreader.native.amd64.dll",
+        }
+        and not (name.startswith("mscordaccore_") and name.endswith(".dll"))
+    )
+
+
+def is_ready_to_run(path):
+    """Read the CLR managed-native header and ReadyToRun signature from a PE image."""
+    data = path.read_bytes()
+    pe = struct.unpack_from("<I", data, 0x3C)[0]
+    sections_count = struct.unpack_from("<H", data, pe + 6)[0]
+    optional_size = struct.unpack_from("<H", data, pe + 20)[0]
+    optional = pe + 24
+    magic = struct.unpack_from("<H", data, optional)[0]
+    directories = optional + (112 if magic == 0x20B else 96)
+    sections = optional + optional_size
+
+    def file_offset(rva):
+        for index in range(sections_count):
+            section = sections + index * 40
+            virtual_size, virtual, raw_size, raw = struct.unpack_from("<IIII", data, section + 8)
+            if virtual <= rva < virtual + max(virtual_size, raw_size):
+                return raw + rva - virtual
+        raise ValueError("Unmapped PE address: " + path.name)
+
+    clr_rva, clr_size = struct.unpack_from("<II", data, directories + 14 * 8)
+    if not clr_rva or not clr_size:
+        return False
+    native_rva, native_size = struct.unpack_from("<II", data, file_offset(clr_rva) + 64)
+    return bool(
+        native_rva
+        and native_size
+        and data[file_offset(native_rva) : file_offset(native_rva) + 4] == b"RTR\0"
+    )
+
+
+def verify_ready_to_run(output, project):
+    """Validate the published assemblies against the project's explicit release rules."""
+    configuration = ElementTree.parse(project)
+    compiled = [
+        item.attrib["Include"] for item in configuration.findall("./ItemGroup/YanChuanReadyToRun")
+    ]
+    excluded = [
+        item.attrib["Include"]
+        for item in configuration.findall("./ItemGroup/PublishReadyToRunExclude")
+    ]
+    for name in compiled:
+        if not is_ready_to_run(output / name):
+            raise ValueError("Published assembly is missing ReadyToRun: " + name)
+    for name in excluded:
+        if is_ready_to_run(output / name):
+            raise ValueError("Excluded assembly contains ReadyToRun: " + name)
+    return {"compiled": compiled, "excluded": excluded}
+
+
+def compile_runtime_bytecode(output):
+    """Compile only imported runtime modules, using timestamp invalidation (no digests)."""
+    python = output / "backend/python"
+    probe = """
+import importlib, json, sys
+from pathlib import Path
+for name in (
+    'livecaptions_backend.__main__', 'livecaptions_backend.protocol',
+    'livecaptions_asr.audio', 'livecaptions_asr.recognizer',
+    'livecaptions_asr.model_segmentation', 'livecaptions_asr.endpoints.silero',
+    'livecaptions_asr.endpoints.smart_turn', 'livecaptions_asr.engines.native_qwen',
+    'onnxruntime', 'soundfile',
+):
+    importlib.import_module(name)
+base = Path(sys.executable).parent
+files = sorted({str(Path(m.__file__).relative_to(base)) for m in tuple(sys.modules.values())
+    if getattr(m, '__file__', '').endswith('.py') and Path(m.__file__).is_relative_to(base)})
+print(json.dumps(files))
+"""
+    env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PYTHONNOUSERSITE": "1"}
+    result = subprocess.run(
+        [str(python / "python.exe"), "-I", "-B", "-c", probe],
+        check=True,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        env=env,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    sources = json.loads(result.stdout)
+    import py_compile
+
+    before = sum(p.stat().st_size for p in python.rglob("*") if p.is_file())
+    for name in sources:
+        source = python / name
+        if not source.resolve().is_relative_to(python.resolve()):
+            raise ValueError("Bytecode source outside bundled Python")
+        py_compile.compile(
+            str(source),
+            dfile="backend/python/" + Path(name).as_posix(),
+            doraise=True,
+            invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP,
+        )
+    after = sum(p.stat().st_size for p in python.rglob("*") if p.is_file())
+    return {"modules": len(sources), "bytes": after - before, "invalidation": "timestamp"}
 
 
 def copy_python(root, output, *, dependency_roots=None):
@@ -126,7 +287,7 @@ def copy_python(root, output, *, dependency_roots=None):
     for name in ("Lib", "DLLs"):
         if (base / name).is_dir():
             copy_tree(
-                base / name, python / name, exclude={"site-packages", "test", "tests", "ensurepip"}
+                base / name, python / name, exclude={"site-packages"}, include=python_runtime_file
             )
     site = python / "Lib/site-packages"
     versions = []
@@ -143,6 +304,8 @@ def copy_python(root, output, *, dependency_roots=None):
                 continue
             parts = Path(relative).parts
             if "__pycache__" in parts or path.name in BLOCKED_NAMES:
+                continue
+            if not python_runtime_file(Path(relative)):
                 continue
             if path.suffix.lower() in {".wav", ".flac", ".safetensors", ".gguf"}:
                 previous = site / Path(relative)
@@ -267,6 +430,9 @@ def main():
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1])
     parser.add_argument("--output", type=Path)
     parser.add_argument(
+        "--build-directory", type=Path, help="Directory for intermediate build outputs"
+    )
+    parser.add_argument(
         "--no-restore", action="store_true", help="Publish using already restored .NET dependencies"
     )
     parser.add_argument(
@@ -287,7 +453,8 @@ def main():
     if (output.exists() and not resumable) or archive_path.exists():
         raise FileExistsError("Release output already exists; choose a new output path")
     output.mkdir(parents=True, exist_ok=resumable)
-    publish = root / "work" / ("publish-" + stamp)
+    build = args.build_directory.resolve() if args.build_directory else None
+    publish = build / "publish" if build else root / "work" / ("publish-" + stamp)
     vswhere = (
         Path(os.environ["ProgramFiles(x86)"]) / "Microsoft Visual Studio/Installer/vswhere.exe"
     )
@@ -314,6 +481,16 @@ def main():
             "/p:Configuration=Release",
             "/p:Platform=x64",
             "/p:SelfContained=true",
+            "/p:YanChuanPublish=true",
+            *(
+                [
+                    "/p:BaseIntermediateOutputPath=" + str(build / "obj") + os.sep,
+                    "/p:BaseOutputPath=" + str(build / "bin") + os.sep,
+                    "/p:DefaultItemExcludesInProjectFolder=obj/**%3Bbin/**",
+                ]
+                if build
+                else []
+            ),
             "/p:PublishDir=" + str(publish) + os.sep,
             "/verbosity:minimal",
             "/nologo",
@@ -321,10 +498,13 @@ def main():
         check=True,
         cwd=root,
     )
-    copy_tree(publish, output)
+    copy_tree(publish, output, include=frontend_runtime_file)
+    ready_to_run = verify_ready_to_run(output, root / "apps/desktop-winui/LiveCaptions.csproj")
     print("Copying standalone Python and runtime dependencies...", flush=True)
     versions = copy_python(root, output)
     copy_native_runtime(root, output)
+    print("Precompiling imported runtime modules...", flush=True)
+    bytecode = compile_runtime_bytecode(output)
     (output / "yanchuan.runtime.json").write_text(
         json.dumps(
             {
@@ -353,6 +533,8 @@ def main():
     report = release_manifest(output, local_secrets(root))
     report["runtime_distributions"] = len(versions)
     report["dependencies"] = versions
+    report["bytecode"] = bytecode
+    report["ready_to_run"] = ready_to_run
     if report["bytes"] > 1024**3:
         raise ValueError("Unpacked release exceeds 1 GiB")
     (output / MANIFEST).write_text(json.dumps(report, ensure_ascii=False, indent=2), "utf-8")

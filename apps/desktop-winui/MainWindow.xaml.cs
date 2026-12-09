@@ -17,6 +17,9 @@ public sealed partial class MainWindow : Window
     private readonly string root, themeCache;
     private readonly string? verifyFile, reportPath;
     private readonly bool verifyCaptions;
+    private readonly bool verifyStartup;
+    private readonly bool verifyExit;
+    private readonly string? screenshotPath;
     private CaptionWindow? captions;
     private string? microphoneId, systemId;
     private bool updating, updatingDevices;
@@ -54,10 +57,14 @@ public sealed partial class MainWindow : Window
     }
 
     public MainWindow(DesktopViewModel model, string root, string? verifyFile = null, string? reportPath = null,
-                      bool verifyCaptions = false)
+                      bool verifyCaptions = false, bool verifyStartup = false, bool verifyExit = false,
+                      string? screenshotPath = null)
     {
         Model = model; this.root = root; this.verifyFile = verifyFile; this.reportPath = reportPath;
         this.verifyCaptions = verifyCaptions;
+        this.verifyStartup = verifyStartup;
+        this.verifyExit = verifyExit;
+        this.screenshotPath = screenshotPath;
         InitializeComponent(); Root.DataContext = model;
         meetingGroups = (CollectionViewSource)Root.Resources["MeetingGroups"];
         ExtendsContentIntoTitleBar = true;
@@ -122,10 +129,22 @@ public sealed partial class MainWindow : Window
         if (summaryScroll is not null) summaryScroll.ViewChanged += (_, _) =>
             summaryFollowing = summaryScroll.ScrollableHeight - summaryScroll.VerticalOffset < 40;
         await Run(Model.ConnectAsync);
+        if (verifyStartup)
+        {
+            await CaptureVerificationAsync(Root, "startup");
+            Close(); return;
+        }
         if (verifyFile is not null)
         {
             if (verifyCaptions) await VerifyCaptionsAsync();
             else await VerifyAsync(verifyFile);
+            Services.StartupMetrics.Record("verification_completed");
+            if (verifyExit)
+            {
+                await Model.Backend.DisposeAsync();
+                captions?.Close();
+                Application.Current.Exit();
+            }
         }
     }
 
@@ -318,6 +337,7 @@ public sealed partial class MainWindow : Window
 
     private async void Closing(AppWindow sender, AppWindowClosingEventArgs args)
     {
+        Services.StartupMetrics.Record("closing_requested");
         if (closed) return;
         args.Cancel = true;
         if (closing) return;
@@ -332,6 +352,7 @@ public sealed partial class MainWindow : Window
                     Title = "言川 · 正在保存并退出…";
                     AppTitleDetail.Text = "正在保存并退出…";
                     await Model.Backend.DisposeAsync();
+                    Services.StartupMetrics.Record("backend_closed");
                 },
                 () => { tray.Dispose(); captions?.Close(); Close(); });
         }

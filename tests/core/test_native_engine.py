@@ -1,5 +1,6 @@
 """Native adapter contracts independent of the DLL, GPU and UI."""
 
+import os
 import struct
 import threading
 from pathlib import Path
@@ -144,3 +145,45 @@ def test_recognizer_close_releases_engine_and_resets_warmup(engine):
     recognizer.prepare()
     assert engine.status().load_count == 2
     recognizer.close()
+
+
+def test_gguf_cache_invalidates_metadata_and_identity_and_isolates_results(tmp_path, monkeypatch):
+    from livecaptions_asr.engines import gguf_model
+
+    path = tmp_path / "cached.gguf"
+    path.write_bytes(b"first")
+    inspected = []
+
+    def inspect(filename):
+        data = filename.read_bytes()
+        inspected.append(data)
+        if data.startswith(b"bad"):
+            raise ASRError("invalid_model", "bad model")
+        return {"bytes": len(data), "value": data.decode()}
+
+    monkeypatch.setattr(gguf_model, "_inspect_qwen_gguf", inspect)
+    first = inspect_qwen_gguf(path)
+    first["value"] = "caller mutation"
+    assert inspect_qwen_gguf(path)["value"] == "first"
+    assert inspected == [b"first"]
+    previous = path.stat()
+    path.write_bytes(b"other")
+    os.utime(path, ns=(previous.st_atime_ns, previous.st_mtime_ns + 1_000_000))
+    assert inspect_qwen_gguf(path)["value"] == "other"
+    path.write_bytes(b"longer")
+    assert inspect_qwen_gguf(path)["bytes"] == 6
+    replacement = tmp_path / "replacement.gguf"
+    replacement.write_bytes(b"second")
+    previous = path.stat()
+    os.utime(replacement, ns=(previous.st_atime_ns, previous.st_mtime_ns))
+    replacement.replace(path)
+    assert inspect_qwen_gguf(path)["value"] == "second"
+    path.write_bytes(b"bad!!!")
+    for _ in range(2):
+        with pytest.raises(ASRError, match="bad model"):
+            inspect_qwen_gguf(path)
+    assert inspected[-2:] == [b"bad!!!", b"bad!!!"]
+    path.unlink()
+    with pytest.raises(ASRError) as error:
+        inspect_qwen_gguf(path)
+    assert error.value.code == "invalid_model"

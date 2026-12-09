@@ -74,6 +74,10 @@ def main():
     parser.add_argument("--package", type=Path, required=True)
     parser.add_argument("--compiler", type=Path, required=True)
     parser.add_argument("--output", type=Path)
+    parser.add_argument(
+        "--build-directory", type=Path, help="Directory for compiler inputs and logs"
+    )
+    parser.add_argument("--compression-dictionary", type=int, choices=(32, 64, 128), default=128)
     args = parser.parse_args()
     package, compiler = args.package.resolve(), args.compiler.resolve()
     marker, audited = verified_payload(package, local_secrets(root))
@@ -82,7 +86,7 @@ def main():
     ).resolve()
     if output.exists():
         raise FileExistsError("Installer already exists; choose a new output")
-    build = root / "work/installer-build" / output.stem
+    build = (args.build_directory or root / "work/installer-build" / output.stem).resolve()
     build.mkdir(parents=True, exist_ok=True)
     include = build / "payload.nsh"
     include.write_text(payload_include(package, output, marker, audited), "utf-8-sig")
@@ -96,6 +100,7 @@ def main():
                 "/INPUTCHARSET",
                 "UTF8",
                 "/V3",
+                f"/DCOMPRESSION_DICTIONARY={args.compression_dictionary}",
                 f"/DPAYLOAD_INCLUDE={include}",
                 str(root / "installer/YanChuan.nsi"),
             ],
@@ -110,6 +115,7 @@ def main():
         "payload_bytes": audited["bytes"],
         "payload_files": len(audited["files"]),
         "compiler": compiler_version,
+        "compression_dictionary_mib": args.compression_dictionary,
         "signed": False,
         "credentials_scan_passed": True,
         "models_included": False,

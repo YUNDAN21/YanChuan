@@ -70,6 +70,7 @@ public sealed class BackendClient(string root, string? serviceRoot = null, strin
         errors = DrainErrorsAsync(process);
         var hello = WireJson.Read<Hello>(await CallAsync("hello"));
         if (hello.Protocol != 1) throw new InvalidDataException("后端协议版本不匹配");
+        StartupMetrics.Record("backend_ready");
         return hello;
     }
 

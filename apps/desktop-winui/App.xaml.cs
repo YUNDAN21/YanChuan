@@ -39,10 +39,15 @@ public partial class App : Application
             nativeLibrary: Argument(arguments, "--native-library") ?? BundledNativeLibrary(root),
             pythonExecutable: Argument(arguments, "--backend-python"));
         var model = new DesktopViewModel(client);
+        var dispatcher = Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread();
+        model.PrepareConnection(action => dispatcher.TryEnqueue(() => action()));
         window = new MainWindow(model, dataRoot, Argument(arguments, "--verify") ?? captionVerification,
-                                Argument(arguments, "--report"), captionVerification is not null);
+                                Argument(arguments, "--report"), captionVerification is not null,
+                                arguments.Contains("--verify-startup"), arguments.Contains("--verify-exit"),
+                                Argument(arguments, "--screenshot"));
         window.Closed += (_, _) => { instanceLock?.Dispose(); instanceLock = null; };
         window.Activate();
+        StartupMetrics.Record("window_activated");
     }
 
     private static string? Argument(string[] args, string name)

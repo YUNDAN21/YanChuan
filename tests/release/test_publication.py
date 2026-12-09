@@ -17,6 +17,22 @@ def test_gateway_key_is_reported_without_printing_value(tmp_path):
     assert secret not in json.dumps(result)
 
 
+def test_publication_always_compares_local_credentials(tmp_path, monkeypatch, capsys):
+    secret = b"fixture-local-credential"
+    (tmp_path / "example.py").write_bytes(secret)
+    monkeypatch.setattr(publication, "local_secrets", lambda _: [secret])
+    monkeypatch.setattr(publication, "git_candidates", lambda _: ["example.py"])
+    monkeypatch.setattr(publication, "ignored_candidates", lambda *a: set())
+    monkeypatch.setattr(publication, "staged_blobs", lambda _: {})
+    monkeypatch.setattr("sys.argv", ["check_publication.py", "--root", str(tmp_path)])
+    assert publication.main() == 1
+    output = capsys.readouterr().out
+    assert json.loads(output)["findings"] == [
+        {"file": "example.py", "category": "known_local_credential"}
+    ]
+    assert secret.decode() not in output
+
+
 def test_scan_reports_locations_without_exposing_secret_values(tmp_path):
     secret = "sk-" + "A" * 32
     private_url = "http://" + "192.168." + "12.34:8317/v1"

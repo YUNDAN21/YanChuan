@@ -14,6 +14,7 @@
     <Compile Include="../Services/IBackendClient.cs" Link="IBackendClient.cs" />
     <Compile Include="../Services/ApplicationPaths.cs" Link="ApplicationPaths.cs" />
     <Compile Include="../Services/ThemeCache.cs" Link="ThemeCache.cs" />
+    <Compile Include="../Services/StartupMetrics.cs" Link="StartupMetrics.cs" />
     <Compile Include="../Services/BackendClient.cs" Link="BackendClient.cs" />
     <Compile Include="../ViewModels/DesktopViewModel.cs" Link="DesktopViewModel.cs" />
     <Compile Include="../ViewModels/NotesViewModel.cs" Link="NotesViewModel.cs" />

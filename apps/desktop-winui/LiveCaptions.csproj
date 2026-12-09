@@ -22,10 +22,50 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
   </PropertyGroup>
+  <PropertyGroup Condition="'$(_IsPublishing)' == 'true' or '$(YanChuanPublish)' == 'true'">
+    <PublishReadyToRun>true</PublishReadyToRun>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(_IsPublishing)' == 'true' or '$(YanChuanPublish)' == 'true'">
+    <YanChuanReadyToRun Include="YanChuan.dll" />
+    <YanChuanReadyToRun Include="WinRT.Runtime.dll" />
+    <YanChuanReadyToRun Include="Microsoft.WinUI.dll" />
+    <YanChuanReadyToRun Include="Microsoft.InteractiveExperiences.Projection.dll" />
+    <YanChuanReadyToRun Include="Microsoft.Security.Authentication.OAuth.Projection.dll" />
+    <YanChuanReadyToRun Include="Microsoft.Web.WebView2.Core.Projection.dll" />
+    <YanChuanReadyToRun Include="Microsoft.Windows.AppLifecycle.Projection.dll" />
+    <YanChuanReadyToRun Include="Microsoft.Windows.AppNotifications.Builder.Projection.dll" />
+    <YanChuanReadyToRun Include="Microsoft.Windows.AppNotifications.Projection.dll" />
+    <YanChuanReadyToRun Include="Microsoft.Windows.ApplicationModel.Background.Projection.dll" />
+    <YanChuanReadyToRun Include="Microsoft.Windows.ApplicationModel.DynamicDependency.Projection.dll" />
+    <YanChuanReadyToRun Include="Microsoft.Windows.ApplicationModel.Resources.Projection.dll" />
+    <YanChuanReadyToRun Include="Microsoft.Windows.ApplicationModel.WindowsAppRuntime.Projection.dll" />
+    <YanChuanReadyToRun Include="Microsoft.Windows.BadgeNotifications.Projection.dll" />
+    <YanChuanReadyToRun Include="Microsoft.Windows.Foundation.Projection.dll" />
+    <YanChuanReadyToRun Include="Microsoft.Windows.Management.Deployment.Projection.dll" />
+    <YanChuanReadyToRun Include="Microsoft.Windows.Media.Capture.Projection.dll" />
+    <YanChuanReadyToRun Include="Microsoft.Windows.PushNotifications.Projection.dll" />
+    <YanChuanReadyToRun Include="Microsoft.Windows.Security.AccessControl.Projection.dll" />
+    <YanChuanReadyToRun Include="Microsoft.Windows.Storage.Pickers.Projection.dll" />
+    <YanChuanReadyToRun Include="Microsoft.Windows.Storage.Projection.dll" />
+    <YanChuanReadyToRun Include="Microsoft.Windows.System.Power.Projection.dll" />
+    <YanChuanReadyToRun Include="Microsoft.Windows.System.Projection.dll" />
+    <YanChuanReadyToRun Include="Microsoft.WindowsAppRuntime.Bootstrap.Net.dll" />
+    <YanChuanReadyToRun Include="WinUIEx.dll" />
+    <PublishReadyToRunExclude Include="Microsoft.Windows.SDK.NET.dll" />
+    <PublishReadyToRunExclude Include="Markdig.dll" />
+    <PublishReadyToRunExclude Include="SkiaSharp.dll" />
+    <PublishReadyToRunExclude Include="CSharpMath.dll" />
+    <PublishReadyToRunExclude Include="CSharpMath.Editor.dll" />
+    <PublishReadyToRunExclude Include="CSharpMath.Rendering.dll" />
+    <PublishReadyToRunExclude Include="CSharpMath.SkiaSharp.dll" />
+  </ItemGroup>
   <ItemGroup>
     <Content Include="Assets/**/*" CopyToOutputDirectory="PreserveNewest" />
-    <Compile Remove="tests/**/*.cs" />
-    <PackageReference Include="Microsoft.WindowsAppSDK" Version="2.7.0" />
+    <Compile Remove="tests/**/*.cs;obj/**/*.cs;bin/**/*.cs" />
+    <Page Remove="tests/**;obj/**;bin/**" />
+    <PackageReference Include="Microsoft.WindowsAppSDK.WinUI" Version="2.7.0" />
+    <PackageReference Include="Microsoft.WindowsAppSDK.DWrite" Version="2.7.0" />
+    <PackageReference Include="Microsoft.WindowsAppSDK.Runtime" Version="2.7.0" />
     <PackageReference Include="Microsoft.Windows.SDK.BuildTools" Version="10.0.26100.4654" />
     <PackageReference Include="WinUIEx" Version="2.9.3" />
     <PackageReference Include="Markdig" Version="1.5.0" />

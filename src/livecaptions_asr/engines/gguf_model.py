@@ -2,6 +2,7 @@
 
 import math
 import struct
+from functools import lru_cache
 from pathlib import Path
 
 from ..domain import ASRError
@@ -22,6 +23,23 @@ _SCALARS = {
 
 
 def inspect_qwen_gguf(path: Path):
+    """Reuse structural inspection while the file's identity and metadata are unchanged."""
+    try:
+        path = path.resolve()
+        stat = path.stat()
+    except OSError as exc:
+        raise ASRError("invalid_model", f"不兼容或不完整的 Qwen GGUF：{exc}") from exc
+    return dict(
+        _cached_inspection(path, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_ino)
+    )
+
+
+@lru_cache(maxsize=16)
+def _cached_inspection(path, size, modified, changed, identity):
+    return _inspect_qwen_gguf(path)
+
+
+def _inspect_qwen_gguf(path: Path):
     try:
         size = path.stat().st_size
         with path.open("rb") as file:
