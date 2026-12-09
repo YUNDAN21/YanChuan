@@ -1,17 +1,18 @@
 import logging
 import threading
-from contextlib import closing
 from time import perf_counter
 from uuid import uuid4
 
+from livecaptions_audio.session import SessionRunner
+
 from livecaptions_asr.domain import ASRError, normalize_language
 from livecaptions_asr.recognizer import Recognizer
-from livecaptions_asr.stream import StreamOptions
 
 from ..archive import AudioArchive
 from ..capture.service import RecordingService
 from ..config import Settings
 from ..endpoints import SegmenterFactory
+from .adapters import CaptionCapture, CaptionRecognizer
 
 logger = logging.getLogger(__name__)
 
@@ -98,16 +99,15 @@ class CaptionSession:
             for name, value in changes.items():
                 setattr(self, name, value)
 
-    def _events(self, capture_id, events):
-        """Adapt library events to UI snapshots and the optional archive sink."""
-        with closing(events):
-            for event in events:
-                self._event(capture_id, event)
+    def _events(self, events):
+        """Adapt library events to HTTP snapshots and the optional archive sink."""
+        for event in events:
+            self._event(event)
 
-    def _event(self, capture_id, event):
+    def _event(self, event):
         if event.sentence is not None:
             group = event.sentence.to_dict()
-            archive = self.recordings.archive(capture_id, group["end_seconds"])
+            archive = self.recordings.archive(self.capture_id, group["end_seconds"])
             if archive:
                 archive.section(group)
             with self.lock:
@@ -124,80 +124,40 @@ class CaptionSession:
                 while len(self.segments) > 300:
                     self.segments.pop(min(self.segments))
 
-    def _run(self):
-        capture_id = None
-        stream = None
-        segmenter = None
-        try:
-            segmenter = self.segmenter_factory()
-            if self.stop_requested.is_set():
-                return
-            self.asr.prepare()
-            if self.stop_requested.is_set():
-                return
-            capture = self.recordings.start(*self.capture_config, save_audio=self.save_audio)
-            capture_id = capture["id"]
-            self.capture_id = capture_id
-            self.capture_started = perf_counter()
-            self._update(state="recording")
+    def _capture_started(self, capture_id):
+        self._update(capture_id=capture_id, capture_started=perf_counter())
+
+    def _capture_status(self, status):
+        self._update(
+            duration=status["duration_seconds"],
+            buffered_blocks=status.get("buffered_blocks", 0),
+        )
+
+    def _state(self, state):
+        self._update(state=state)
+        if state == "recording":
             self.ready.set()
-            stream = self.asr.create_stream(
+
+    def _run(self):
+        capture = CaptionCapture(
+            self.recordings,
+            self.capture_config,
+            self.save_audio,
+            self._capture_started,
+            self._capture_status,
+        )
+        recognizer = CaptionRecognizer(
+            self.asr, self.config, capture, lambda seconds: self._update(processed=seconds)
+        )
+        runner = SessionRunner(recognizer, self.segmenter_factory, lambda: capture)
+        try:
+            runner.run(
                 self.language,
-                segmenter=segmenter,
-                options=StreamOptions(
-                    threshold=self.config.live_energy_threshold,
-                    silence_seconds=self.config.live_silence_seconds,
-                    max_segment_seconds=self.config.live_segment_seconds,
-                    update_seconds=self.config.live_update_seconds,
-                    semantic_seconds=self.config.semantic_max_seconds,
-                ),
+                self.stop_requested,
+                self.cancel_requested,
+                self._events,
+                self._state,
             )
-            cursor = 0.0
-            finished = False
-            while True:
-                if self.stop_requested.is_set() and not finished:
-                    self._update(state="draining")
-                    self.recordings.finish(capture_id)
-                    finished = True
-                status = self.recordings.status(capture_id)
-                finished = finished or status["state"] in {"stopped", "error"}
-                self._update(
-                    duration=status["duration_seconds"],
-                    buffered_blocks=status.get("buffered_blocks", 0),
-                )
-                if status["state"] == "error":
-                    self.recordings.finish(capture_id)
-                    raise ASRError("capture_failed", "录音设备发生错误。")
-                if self.cancel_requested.is_set():
-                    break
-                # Safety margin for callbacks still appending captured frames.
-                end = status["duration_seconds"] - (0 if finished else 0.15)
-                end = min(max(0, int(end * 10) / 10), cursor + 1)
-                if end - cursor >= 0.1 - 1e-6:
-                    samples = self.recordings.window(capture_id, cursor, end).samples
-                    self._events(
-                        capture_id,
-                        stream.feed(
-                            samples,
-                            emit_partial=not finished and status["duration_seconds"] - end < 2,
-                        ),
-                    )
-                    cursor = end
-                    self._update(processed=cursor)
-                if finished and status["duration_seconds"] - cursor < 0.1:
-                    final_end = status["duration_seconds"]
-                    if final_end - cursor > 0.01:
-                        samples = self.recordings.window(capture_id, cursor, final_end).samples
-                        self._events(capture_id, stream.feed(samples, emit_partial=False))
-                    self._update(processed=final_end)
-                    break
-                if status["duration_seconds"] - cursor > 1.5:
-                    continue
-                self.stop_requested.wait(0.15)
-            if self.cancel_requested.is_set():
-                stream.cancel()
-            else:
-                self._events(capture_id, stream.finish())
         except Exception as exc:
             logger.exception("Caption session failed")
             self._update(
@@ -205,16 +165,12 @@ class CaptionSession:
                 error={"code": getattr(exc, "code", "caption_failed"), "message": str(exc)},
             )
         finally:
-            if stream is None and (close := getattr(segmenter, "close", None)):
-                close()
-            if stream is not None and not stream.closed:
-                stream.cancel()
-            if capture_id:
+            if self.capture_id is not None:
                 try:
-                    audio, warnings = self.recordings.stop(capture_id)
+                    audio, warnings = self.recordings.stop(self.capture_id)
                     self._update(audio=audio, warnings=warnings)
                 except Exception as exc:
-                    logger.exception("Failed to finish caption recording")
+                    logger.exception("Failed to release caption recording")
                     self._update(
                         state="error", error={"code": "capture_failed", "message": str(exc)}
                     )

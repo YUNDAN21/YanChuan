@@ -103,3 +103,20 @@ def test_repository_ignore_rules_exclude_local_state_but_keep_public_examples(tm
     ignored = publication.ignored_candidates(tmp_path, private + public)
     assert set(private) <= ignored
     assert not set(public) & ignored
+
+
+def test_secret_staged_then_cleaned_only_in_working_tree_is_reported(tmp_path):
+    secret = "sk-" + "fixture" * 4
+    subprocess.run(["git", "init", "--quiet", str(tmp_path)], check=True)
+    (tmp_path / "settings.py").write_text(f"KEY = '{secret}'\n", "utf-8")
+    (tmp_path / "removed.py").write_text(f"KEY = '{secret}'\n", "utf-8")
+    subprocess.run(["git", "-C", str(tmp_path), "add", "settings.py", "removed.py"], check=True)
+    # Cleaned in the editor but never restaged: the next commit still carries the key.
+    (tmp_path / "settings.py").write_text("KEY = ''\n", "utf-8")
+    (tmp_path / "removed.py").unlink()
+    candidates = publication.git_candidates(tmp_path)
+    result = publication.scan_paths(tmp_path, candidates, staged=publication.staged_blobs(tmp_path))
+    staged = {(item["file"], item.get("source")) for item in result["findings"]}
+    assert ("settings.py", "staged") in staged and ("removed.py", "staged") in staged
+    assert not any(item["category"] == "missing_candidate" for item in result["findings"])
+    assert secret not in json.dumps(result)

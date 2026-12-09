@@ -3,6 +3,7 @@ from pathlib import Path
 from typing import Protocol
 from uuid import uuid4
 
+from livecaptions_audio.session import StoppableCapture
 from livecaptions_audio.wasapi import WasapiRecording, list_devices
 
 from livecaptions_asr.domain import ASRError, AudioData
@@ -43,6 +44,7 @@ class RecordingService:
         self._lock = threading.Lock()
         self._session: Capture | None = None
         self._session_id = None
+        self._finished: tuple[AudioArchive | None, list[str]] | None = None
 
     def devices(self):
         return self.enumerate_devices()
@@ -93,6 +95,12 @@ class RecordingService:
             if self._session_id == session_id:
                 self._find(session_id).heartbeat()
 
+    def request_stop(self, session_id):
+        with self._lock:
+            session = self._find(session_id)
+            if isinstance(session, StoppableCapture):
+                session.request_stop()
+
     def window(self, session_id, start, end):
         with self._lock:
             session = self._find(session_id)
@@ -116,20 +124,29 @@ class RecordingService:
     def finish(self, session_id):
         """Stop hardware while retaining the short buffer for tail recognition."""
         with self._lock:
-            return self._find(session_id).stop()
+            return self._finish(self._find(session_id))[0]
+
+    def _finish(self, session):
+        if self._finished is None:
+            self._finished = session.stop(), session.warnings
+        return self._finished
+
+    def _release(self):
+        self._session = self._session_id = self._finished = None
 
     def stop(self, session_id):
+        """Stop hardware if still running, then release the recording; safe after finish()."""
         with self._lock:
             session = self._find(session_id)
             try:
-                return session.stop(), session.warnings
+                return self._finish(session)
             finally:
-                self._session = self._session_id = None
+                self._release()
 
     def close(self):
         with self._lock:
             if self._session:
                 try:
-                    self._session.stop()
+                    self._finish(self._session)
                 finally:
-                    self._session = self._session_id = None
+                    self._release()

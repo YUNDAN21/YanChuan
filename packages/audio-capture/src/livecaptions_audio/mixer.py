@@ -1,8 +1,8 @@
-import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
-from scipy.signal import resample_poly
+
+from livecaptions_asr.resample import to_16k
 
 
 @dataclass(frozen=True)
@@ -10,6 +10,30 @@ class CapturedBlock:
     offset_seconds: float
     sample_rate: int
     samples: np.ndarray
+    _pcm16k: list = field(default_factory=list, init=False, repr=False, compare=False)
+
+    @property
+    def end_seconds(self):
+        return self.offset_seconds + len(self.samples) / self.sample_rate
+
+    def pcm16k(self) -> np.ndarray:
+        """Resampled once, then shared by every recognition window and the archive."""
+        if not self._pcm16k:
+            value = to_16k(self.samples, self.sample_rate)
+            self._pcm16k.append(np.asarray(value, dtype=np.float32))
+        return self._pcm16k[0]
+
+
+def overlapping(track, start_seconds: float, end_seconds: float) -> list[CapturedBlock]:
+    """Blocks in a track end in capture order, so scan back from the newest and stop early."""
+    selected = []
+    for block in reversed(track):
+        if block.end_seconds <= start_seconds:
+            break
+        if block.offset_seconds < end_seconds:
+            selected.append(block)
+    selected.reverse()
+    return selected
 
 
 def mix_samples(
@@ -35,11 +59,10 @@ def mix_samples(
         for block in track:
             if (
                 block.offset_seconds >= start_seconds + duration_seconds
-                or block.offset_seconds + len(block.samples) / block.sample_rate <= start_seconds
+                or block.end_seconds <= start_seconds
             ):
                 continue
-            factor = math.gcd(block.sample_rate, 16000)
-            samples = resample_poly(block.samples, 16000 // factor, block.sample_rate // factor)
+            samples = block.pcm16k()
             offset = round((block.offset_seconds - start_seconds) * 16000)
             if offset < 0:
                 samples = samples[-offset:]

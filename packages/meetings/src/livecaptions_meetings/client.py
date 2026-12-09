@@ -4,13 +4,19 @@ import json
 import logging
 import math
 import re
+import threading
 from dataclasses import dataclass, field
 from time import monotonic
 from urllib.error import HTTPError, URLError
 from urllib.request import Request
 
 from .errors import SummaryError
-from .http_transport import ProviderHttpError, provider_opener, request_headers
+from .http_transport import (
+    ConnectionTracker,
+    ProviderHttpError,
+    provider_opener,
+    request_headers,
+)
 from .local_agent import LocalAgentClient, LocalAgentSettings
 from .prompts import SUMMARY_SYSTEM_PROMPT, summary_input
 from .protocols import endpoint_url, validate_api_url, wire_protocol
@@ -127,11 +133,15 @@ class HttpSummaryClient:
         """Stateless multi-turn transport; meeting context and scheduling belong to callers."""
         return self._request(self.wire.conversation_body(self.settings, messages))
 
-    def _request(self, body) -> str:
+    def chat_cancellable(self, messages: list[dict[str, str]], cancelled) -> str:
+        """Cancelling closes the connection, so the provider request ends instead of running on."""
+        return self._request(self.wire.conversation_body(self.settings, messages), cancelled)
+
+    def _request(self, body, cancelled=None) -> str:
         started = monotonic()
         logger.info("ai request started protocol=%s", self.settings.protocol)
         try:
-            return self._perform_request(body, started)
+            return self._perform_request(body, started, cancelled)
         except SummaryError as exc:
             logger.warning(
                 "ai request failed protocol=%s error_type=%s elapsed=%.3fs",
@@ -147,24 +157,43 @@ class HttpSummaryClient:
                 monotonic() - started,
             )
 
-    def _perform_request(self, body, started) -> str:
+    def _perform_request(self, body, started, cancelled=None) -> str:
         request = Request(
             endpoint_url(self.settings.base_url, self.wire.endpoint),
             data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
             headers=request_headers(self.wire.headers(self.settings), json_body=True),
         )
+        opener, done = self._opener, threading.Event()
+        if cancelled is not None:
+            if cancelled.is_set():
+                raise InterruptedError()
+            tracker = ConnectionTracker()
+            opener = provider_opener(tracker)
+
+            def watch():
+                # Keep aborting until the request returns: a cancel during connect finds no
+                # socket yet, and the next poll closes it once it exists.
+                while not done.wait(0.1):
+                    if cancelled.is_set():
+                        tracker.abort()
+
+            threading.Thread(target=watch, name="ai-request-cancel", daemon=True).start()
         try:
-            with self._opener.open(request, timeout=self.settings.timeout_seconds) as response:
+            with opener.open(request, timeout=self.settings.timeout_seconds) as response:
                 raw = read_response(response, self.settings.timeout_seconds, started)
                 payload = json.loads(raw)
         except HTTPError as exc:
             error = ProviderHttpError(exc)
             exc.close()
             raise error from None
-        except (URLError, TimeoutError, OSError):
+        except (URLError, TimeoutError, OSError, ValueError, UnicodeError) as exc:
+            if cancelled is not None and cancelled.is_set():
+                raise InterruptedError() from None
+            if isinstance(exc, (ValueError, UnicodeError)):
+                raise SummaryError("总结服务返回了无法解析的响应") from None
             raise SummaryError("AI 服务连接失败或超时，请重试或切换模型。") from None
-        except (ValueError, UnicodeError):
-            raise SummaryError("总结服务返回了无法解析的响应") from None
+        finally:
+            done.set()
         counters = response_diagnostic(payload)
         logger.info(
             "ai response received protocol=%s bytes=%d messages=%d text_blocks=%d "

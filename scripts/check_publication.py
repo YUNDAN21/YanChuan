@@ -79,6 +79,24 @@ def ignored_candidates(root, candidates):
     return set(result.stdout.decode("utf-8").strip("\0").split("\0")) - {""}
 
 
+def staged_blobs(root):
+    """Staged content that differs from the working tree, which is what a commit would carry."""
+    changed = subprocess.run(
+        ["git", "-C", str(root), "diff", "--name-only", "-z"],
+        check=True,
+        capture_output=True,
+    )
+    names = sorted(set(changed.stdout.decode("utf-8").strip("\0").split("\0")) - {""})
+    blobs = {}
+    for name in names:
+        staged = subprocess.run(
+            ["git", "-C", str(root), "show", f":{name}"], check=False, capture_output=True
+        )
+        if staged.returncode == 0:  # not staged at all, e.g. an intent-to-add entry
+            blobs[name] = staged.stdout
+    return blobs
+
+
 def local_secrets(root):
     """Read only application config credentials; values never enter the report."""
     paths = [root / "data/meeting-settings.json"]
@@ -107,15 +125,34 @@ def local_secrets(root):
     return found
 
 
-def scan_paths(root, candidates, *, secrets=(), ignored=()):
+def scan_paths(root, candidates, *, secrets=(), ignored=(), staged=None):
     root = Path(root).resolve()
     findings, total, scanned = [], 0, 0
 
-    def issue(name, category, line=None):
+    def issue(name, category, line=None, source=None):
         value = {"file": name, "category": category}
         if line is not None:
             value["line"] = line
+        if source is not None:
+            value["source"] = source
         findings.append(value)
+
+    def scan_content(name, raw, source=None):
+        if any(secret in raw for secret in secrets):
+            issue(name, "known_local_credential", source=source)
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeError:
+            return
+        for number, line in enumerate(text.splitlines(), 1):
+            for category, pattern in PATTERNS.items():
+                if pattern.search(line):
+                    issue(name, category, number, source)
+
+    # A file staged with a secret and then cleaned only in the working tree still commits it.
+    for name, raw in sorted((staged or {}).items()):
+        if len(raw) <= MAX_SOURCE_BYTES:
+            scan_content(name, raw, "staged")
 
     for name in candidates:
         relative = Path(name)
@@ -135,7 +172,8 @@ def scan_paths(root, candidates, *, secrets=(), ignored=()):
             issue(name, "linked_file")
             continue
         if not path.is_file():
-            issue(name, "missing_candidate")
+            if name not in (staged or {}):  # deleted locally but still staged: scanned above
+                issue(name, "missing_candidate")
             continue
         scanned += 1
         size = path.stat().st_size
@@ -151,17 +189,7 @@ def scan_paths(root, candidates, *, secrets=(), ignored=()):
         if size > MAX_SOURCE_BYTES:
             issue(name, "oversized_source_file")
             continue
-        raw = path.read_bytes()
-        if any(secret in raw for secret in secrets):
-            issue(name, "known_local_credential")
-        try:
-            text = raw.decode("utf-8")
-        except UnicodeError:
-            continue
-        for number, line in enumerate(text.splitlines(), 1):
-            for category, pattern in PATTERNS.items():
-                if pattern.search(line):
-                    issue(name, category, number)
+        scan_content(name, path.read_bytes())
     return {
         "passed": not findings,
         "candidate_files": scanned,
@@ -185,6 +213,7 @@ def main():
         candidates,
         secrets=local_secrets(root),
         ignored=ignored_candidates(root, candidates),
+        staged=staged_blobs(root),
     )
     if args.report:
         destination = args.report.resolve()

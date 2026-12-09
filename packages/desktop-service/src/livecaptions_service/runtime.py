@@ -1,5 +1,7 @@
 """Application-owned shared models and per-session capture/segmentation."""
 
+import logging
+import os
 import sys
 import threading
 from dataclasses import dataclass, replace
@@ -10,6 +12,14 @@ from livecaptions_audio.session import SessionRunner
 from livecaptions_asr.startup import StartupEvent, StartupObserver, StartupTimer
 
 from .models import ModelSettings, asset_by_id, local_asset
+
+logger = logging.getLogger(__name__)
+GPU_THREADS = 4
+
+
+def cpu_threads(count: int | None = None) -> int:
+    """Inference threads for CPU recognition: half the logical processors, 4 to 8."""
+    return max(4, min(8, (count or os.cpu_count() or 4) // 2))
 
 
 @dataclass(frozen=True)
@@ -54,6 +64,7 @@ class DesktopRuntime:
         if device is not None:
             self.model_settings = replace(self.model_settings, device=device)
         self.device = self.model_settings.device
+        self.cpu_threads = cpu_threads()
 
     def configure_models(self, settings):
         with self._model_lock:
@@ -120,6 +131,14 @@ class DesktopRuntime:
                     raise RuntimeError(
                         "识别模型尚未下载，请在“模型管理”中下载或选择兼容 GGUF；旧 safetensors 缓存继续保留"
                     )
+                threads = self.cpu_threads if self.device == "cpu" else GPU_THREADS
+                logger.info(
+                    "recognizer model=%s device=%s threads=%d logical_processors=%s",
+                    asset.id,
+                    self.device,
+                    threads,
+                    os.cpu_count(),
+                )
                 self._recognizer = Recognizer(
                     NativeQwenEngine(
                         NativeQwenOptions(
@@ -129,6 +148,7 @@ class DesktopRuntime:
                             library_path=self.library_path,
                             device=self.device,
                             precision=asset.precision,
+                            threads=threads,
                         ),
                         on_progress=self._report,
                     )
@@ -137,7 +157,7 @@ class DesktopRuntime:
 
     def runner(self, selection: InputSelection) -> SessionRunner:
         with StartupTimer(self._report).phase("capture_import"):
-            from livecaptions_audio import WasapiRecording
+            from livecaptions_audio import PcmSpool, WasapiRecording
         return SessionRunner(
             self.recognizer(),
             self._segmenter,
@@ -147,5 +167,8 @@ class DesktopRuntime:
                 selection.system_id,
                 None,
                 buffer_seconds=90,
+                # Slow (CPU) recognition catches up from a deleted-on-close temporary file
+                # instead of losing audio older than the memory buffer.
+                backlog=PcmSpool(),
             ),
         )

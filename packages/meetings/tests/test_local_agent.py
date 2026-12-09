@@ -203,11 +203,15 @@ def test_agent_failure_returns_safe_message(monkeypatch):
     assert "private" not in str(failure.value)
 
 
-@pytest.mark.skipif(sys.platform != "win32", reason="Windows console attachment")
-def test_agent_pipes_work_without_an_attached_console():
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows console windows")
+def test_agent_and_its_children_never_get_a_console_window():
+    # A CLI's own children (plugin MCP servers, sidecars, hooks) must not pop up windows.
     probe = (
-        "import ctypes, sys\n"
-        "assert ctypes.windll.kernel32.GetConsoleCP() == 0\n"
+        "import ctypes, subprocess, sys\n"
+        "assert ctypes.windll.kernel32.GetConsoleWindow() == 0\n"
+        "child = 'import ctypes; print(ctypes.windll.kernel32.GetConsoleWindow())'\n"
+        "out = subprocess.run([sys.executable, '-c', child], capture_output=True, text=True)\n"
+        "assert out.stdout.strip() == '0', out.stdout\n"
         "sys.stdout.buffer.write(sys.stdin.buffer.read())\n"
         "sys.stderr.write('diagnostic')\n"
     )

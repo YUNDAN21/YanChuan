@@ -55,6 +55,7 @@ class ChatHistory:
 
     def __init__(self, directory: Path):
         self._lock = threading.RLock()
+        self.key = str(Path(directory).resolve())
         self._db = sqlite3.connect(Path(directory) / "meeting.sqlite3", check_same_thread=False)
         self._db.row_factory = sqlite3.Row
         self._db.execute("PRAGMA busy_timeout=5000")
@@ -209,11 +210,13 @@ class _ChatJob:
 class ChatCoordinator:
     """No UI/transport dependencies; cancellation drops late results without blocking ASR."""
 
-    def __init__(self, on_update=None, *, on_preview=None, task_timeout=180):
+    def __init__(self, on_update=None, *, on_preview=None, on_activity=None, task_timeout=180):
         if task_timeout <= 0:
             raise ValueError("问答任务时限须大于零")
         self.on_update = on_update or (lambda value: None)
         self.on_preview = on_preview
+        # Progress text alone; without it, progress falls back to a full on_update.
+        self.on_activity = on_activity
         self.task_timeout = task_timeout
         self._lock = threading.RLock()
         self._active: dict[str, _ChatJob] = {}
@@ -224,10 +227,9 @@ class ChatCoordinator:
 
     def _history(self, directory):
         history = ChatHistory(directory)
-        key = str(Path(directory).resolve())
-        if key not in self._recovered:
+        if history.key not in self._recovered:
             history.recover()
-            self._recovered.add(key)
+            self._recovered.add(history.key)
         return history
 
     def list(self, directory):
@@ -422,39 +424,72 @@ class ChatCoordinator:
                     logger.warning("chat deadline reached request=%s", job.request_id)
                     self._finish(job, "failed", error="模型请求等待超时，请重试或切换模型")
                     return
-                self._publish(
-                    job.meeting_id,
-                    job.history,
-                    activity=f"{job.activity}（已等待 {int(elapsed)} 秒）",
-                    request_id=job.request_id,
-                )
+                self._publish_activity(job, f"{job.activity}（已等待 {int(elapsed)} 秒）")
 
     def _finish(self, job, status, *, text="", error=""):
         if self._active.get(job.meeting_id) is not job:
             return
-        job.finish(status, text=text, error=error)
-        job.finished.set()
-        del self._active[job.meeting_id]
+        saved = True
+        try:
+            job.finish(status, text=text, error=error)
+        except Exception:  # noqa: BLE001 - a failed write must not strand the meeting's chat
+            saved = False
+            # No job owns this meeting any more, so the next access marks the pending row
+            # interrupted; until then the published state shows the request as failed.
+            self._recovered.discard(job.history.key)
+            logger.error("chat result not saved kind=%s request=%s", job.kind, job.request_id)
+        finally:
+            job.finished.set()
+            del self._active[job.meeting_id]
         logger.info(
             "chat task ended kind=%s request=%s status=%s elapsed=%.3fs",
             job.kind,
             job.request_id,
-            status,
+            status if saved else "unsaved",
             monotonic() - job.started,
         )
-        self._publish(job.meeting_id, job.history)
+        self._publish(job.meeting_id, job.history, unsaved=None if saved else job)
 
     def _release(self, job):
         if self._workers.pop(job.request_id, None) is job:
             job.history.close()
 
-    def _publish(self, meeting_id, history, *, activity="", request_id=""):
+    def _publish_activity(self, job, activity):
+        """Progress text only: messages are unchanged, so the history is not read or resent."""
+        if self.on_activity is None:
+            self._publish(job.meeting_id, job.history, activity=activity, request_id=job.request_id)
+            return
         try:
+            self.on_activity(
+                {"meeting_id": job.meeting_id, "request_id": job.request_id, "activity": activity}
+            )
+        except Exception:  # noqa: BLE001 - observers cannot strand a durable request
+            logger.error("Chat activity observer failed")
+
+    def _publish(self, meeting_id, history, *, activity="", request_id="", unsaved=None):
+        try:
+            messages = [asdict(m) for m in history.messages()]
+            context = history.context.snapshot()
+            if unsaved is not None and unsaved.kind == "compression":
+                if context.get("request_id") == unsaved.request_id:
+                    context = {
+                        **context,
+                        "status": "interrupted",
+                        "error": "压缩结果未能保存，原上下文已保留，可重新压缩",
+                    }
+            elif unsaved is not None:
+                for message in messages:
+                    if (
+                        message["request_id"] == unsaved.request_id
+                        and message["role"] == "assistant"
+                        and message["status"] == "pending"
+                    ):
+                        message.update(status="failed", error="回答未能保存到会议记录，请重试")
             self.on_update(
                 {
                     "meeting_id": meeting_id,
-                    "messages": [asdict(m) for m in history.messages()],
-                    "context": history.context.snapshot(),
+                    "messages": messages,
+                    "context": context,
                     "activity": activity,
                     "activity_request_id": request_id,
                 }
@@ -485,9 +520,7 @@ class ChatCoordinator:
             with self._lock:
                 if self._active.get(job.meeting_id) is job:
                     job.activity = text
-                    self._publish(
-                        job.meeting_id, job.history, activity=text, request_id=job.request_id
-                    )
+                    self._publish_activity(job, text)
 
         try:
             if job.cancel.is_set():

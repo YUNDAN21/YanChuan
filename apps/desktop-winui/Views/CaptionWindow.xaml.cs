@@ -214,15 +214,20 @@ public sealed partial class CaptionWindow : Window
                     var key = $"{entry.Key}:{entry.Text}";
                     if (!splitCache.TryGetValue(key, out var lines))
                     {
+                        // Measured widths stay cached here; each request carries only this text's glyphs.
+                        var widths = new Dictionary<string, double>();
                         foreach (var rune in entry.Text.EnumerateRunes())
                         {
                             var character = rune.ToString();
-                            if (glyphWidths.ContainsKey(character)) continue;
-                            measure.Text = character; measure.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
-                            glyphWidths[character] = measure.DesiredSize.Width;
+                            if (!glyphWidths.TryGetValue(character, out var glyph))
+                            {
+                                measure.Text = character; measure.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+                                glyph = glyphWidths[character] = measure.DesiredSize.Width;
+                            }
+                            widths[character] = glyph;
                         }
                         lines = WireJson.Read<List<string>>(await model.Backend.CallAsync("subtitle.split",
-                            new { entry.Text, width, glyph_widths = glyphWidths }));
+                            new { entry.Text, width, glyph_widths = widths }));
                         if (!entry.Pending) splitCache[key] = lines;
                     }
                     int offset = 0;

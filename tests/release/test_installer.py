@@ -67,3 +67,14 @@ def test_installer_branding_and_old_install_upgrade_identity():
     assert 'Delete "$INSTDIR\\LiveCaptions.exe"' in source
     assert "RMDir /r" not in source
     assert "CRCCheck off" in source
+
+
+def test_resumed_build_manifest_still_matches_its_payload(tmp_path):
+    package = payload(tmp_path)  # an earlier run already wrote release-manifest.json
+    # audit_release comes from package_desktop, so its globals are that module's namespace.
+    release_manifest = installer.audit_release.__globals__["release_manifest"]
+    manifest = release_manifest(package, [])
+    assert all(item["path"] != "release-manifest.json" for item in manifest["files"])
+    (package / "release-manifest.json").write_text(json.dumps(manifest), "utf-8")
+    _, audited = installer.verified_payload(package, [])
+    assert {item["path"] for item in audited["files"]} >= {"YanChuan.exe", "release-manifest.json"}

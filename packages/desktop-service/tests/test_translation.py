@@ -1,5 +1,6 @@
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 from livecaptions_meetings import ApiProfile
@@ -82,6 +83,34 @@ def test_slow_translation_never_blocks_asr_and_config_change_drops_old_results(t
         )
     finally:
         release.set()
+        service.close()
+
+
+def test_revised_pending_caption_drops_only_stale_translations(tmp_path):
+    service = DesktopService(tmp_path, translator_factory=lambda _: Translator())
+
+    def caption(key, text, pending=True):
+        return SimpleNamespace(key=key, text=text, start_seconds=0, pending=pending)
+
+    def paired(snapshot):
+        units = {unit["key"]: unit["text"] for unit in snapshot["translation_units"]}
+        return all(units.get(t["key"]) == t["source_text"] for t in snapshot["translations"])
+
+    try:
+        service.mode = "captions"
+        service.configure_captions(CaptionSettings(target_language="ja"))
+        first = caption("pending", "今天开始")
+        service._translate_captions([], first)
+        wait(lambda: bool(service.translations))
+        key = next(iter(service.translations))
+        service._translate_captions([], first)
+        assert key in service.translations, "unchanged pending text lost its translation"
+        service._translate_captions([], caption("pending", "今天开始会议"))
+        assert paired(service.snapshot())
+        service._translate_captions([caption("c1", "今天开始会议。", pending=False)], None)
+        assert key not in service.translations
+        assert paired(service.snapshot())
+    finally:
         service.close()
 
 

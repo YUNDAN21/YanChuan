@@ -91,10 +91,12 @@ def test_real_process_rename_full_copy_and_chat_events(tmp_path):
         assert conversation["messages"][-1]["request_id"] == request["request_id"]
         assert "周五完成验收。" * 2000 not in str(received)
         assert "周五完成验收。" in str(received[-1])
+        # Progress travels in chat.activity, without resending the conversation.
         assert any(
-            "单次请求" in e["payload"].get("activity", "")
+            "单次请求" in e["payload"]["activity"]
+            and set(e["payload"]) == {"meeting_id", "request_id", "activity"}
             for e in events
-            if e["name"] == "chat.updated"
+            if e["name"] == "chat.activity"
         )
         assert len(received) == 1
         assert call(8, "snapshot")["meeting"]["metadata"]["summary_cursor"] == 0

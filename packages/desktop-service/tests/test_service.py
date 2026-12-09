@@ -42,7 +42,7 @@ class Runtime:
         self.prepares += 1
         return self
 
-    def run(self, language, stop, cancel, on_events, on_state, *, on_progress):
+    def run(self, language, stop, cancel, on_events, on_state, *, on_progress, on_warning=None):
         on_state("recording")
         on_events([StreamEvent("partial", segment=Segment(0, 0, 1, "测试", final=False))])
         self.entered.set()
@@ -107,7 +107,8 @@ def test_record_summary_export_reopen_and_caption_mode_reuses_runtime(tmp_path):
     service.stop()
     assert service.wait(5)
     directory = service.store.directory
-    assert len(service.store.summaries()) == 1
+    # The final summary drains after the session is released.
+    wait(lambda: len(service.store.summaries()) == 1 and not service.worker.running)
     assert service.store.metadata["summary_cursor"] == 1
     assert "local-secret" not in (directory / "summaries.md").read_text(encoding="utf-8")
     service.open_meeting(directory)

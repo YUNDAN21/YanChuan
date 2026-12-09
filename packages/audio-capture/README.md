@@ -16,6 +16,12 @@ capture = WasapiRecording("system", None, None, None, buffer_seconds=90)
 
 `livecaptions_audio.session.SessionRunner` 提供可注入的采集至识别会话调度，复用现有 `Capture` 协议、识别器和分段工厂；接受事件、状态和启动进度回调。由无界面的桌面服务调用，无 Qt、HTTP 或具体模型依赖。会话协议/收尾回归位于 `packages/desktop-service/tests/test_session.py`。
 
+## 识别落后
+
+`WasapiRecording(..., backlog=PcmSpool())` 把整段 16 kHz PCM 写入系统临时目录中关闭即删除的文件，`window()` 对滚动缓冲之外的区间从中补读，停止后仍可读取，直到 `close()`。`PcmSpool` 由录音对象持有，不是保存录音，`status()["saved_audio"]` 仍为 false；写入或读取失败时停用自身，不中断采集。传入 `archive` 时由归档承担同样作用。
+
+`SessionRunner` 在会话结束、不再读取采集器后调用可选 `ClosableCapture.close()`。区间仍落在缓冲和临时文件之外时（`capture_backlog`），跳过这段音频并以静音补齐时间轴，经 `on_warning` 提示后继续识别；其他采集错误仍结束会话。日志每分钟记录落后秒数与处理速度，采集结束时记录录音、已识别、落后与跳过秒数。回归位于 `tests/test_backlog.py`、`tests/test_spool.py`。
+
 ## 录音中切换音源
 
 `WasapiRecording.set_source("system" | "microphone" | "both")` 返回 `Future[str]`，完成值为实际生效音源。只在 `start()` 成功后、停止前调用；也可通过 `SessionRunner.set_source()` 转发。可切换采集器实现独立的 `SwitchableCapture` 协议，普通 PCM/文件采集器仍可只实现 `Capture`。

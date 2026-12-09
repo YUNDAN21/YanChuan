@@ -5,6 +5,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 from livecaptions_meetings import ModelCatalogError, ModelCatalogSettings, list_api_models
+from livecaptions_meetings.http_transport import USER_AGENT
 
 
 @contextmanager
@@ -53,7 +54,7 @@ def test_discovery_uses_draft_without_model_and_correct_auth(protocol, suffix):
         assert "draft-secret" not in repr(settings)
         assert list_api_models(settings) == ["a-model", "z-model"]
         path, headers = calls[0]
-        assert headers["user-agent"] == "YanChuan/0.2.0"
+        assert headers["user-agent"] == USER_AGENT
         assert headers["accept"] == "application/json"
         assert path.split("?")[0] == "/gateway/v1/models"
         if protocol == "anthropic":

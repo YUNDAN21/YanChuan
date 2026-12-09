@@ -154,6 +154,12 @@ Git 源码不包含原生 DLL。进行真实识别前，需要准备兼容的 Cr
 
 会议记录以 SQLite 保存，同时生成可阅读的 Markdown 导出。会议标题下方一行右侧的文件夹图标可打开当前会议目录。更多操作见[桌面使用说明](apps/desktop-winui/README.md)。
 
+## 测试
+
+在仓库根目录运行 `powershell -ExecutionPolicy Bypass -File scripts/test_all.ps1`，脚本会汇总各套件的结果和耗时。
+追加 `-SkipClient` 可跳过 C# 客户端测试，追加 `-Only root-core,release` 可只运行指定套件。
+推送或提交针对 `main` 的拉取请求时，GitHub Actions 运行相同脚本。见 [CI 工作流](.github/workflows/ci.yml)。
+
 ## 参与贡献
 
 欢迎提交使用反馈、Bug 报告、功能建议和 Pull Request。

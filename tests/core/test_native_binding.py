@@ -1,6 +1,7 @@
 """Exercise ownership and device guarantees at the ctypes boundary without a GPU."""
 
 import ctypes
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -88,3 +89,23 @@ def test_missing_dll_is_an_actionable_api_error(tmp_path):
     with pytest.raises(ASRError) as error:
         NativeBinding(tmp_path / "missing.dll")
     assert error.value.code == "native_library_missing"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="DLL search folders are a Windows loader feature")
+def test_repeated_loads_register_the_dll_folder_once(tmp_path, monkeypatch):
+    from livecaptions_asr.engines import native_binding
+
+    registrations = []
+    monkeypatch.setattr(native_binding, "_DLL_DIRECTORIES", {})
+    monkeypatch.setattr(
+        native_binding.os,
+        "add_dll_directory",
+        lambda path: registrations.append(path) or SimpleNamespace(path=path),
+    )
+    invalid = tmp_path / "crispasr.dll"
+    invalid.write_bytes(b"not a library")
+    for _ in range(3):
+        with pytest.raises(ASRError) as error:
+            NativeBinding(invalid)
+        assert error.value.code == "native_library_invalid"
+    assert registrations == [str(tmp_path.resolve())]

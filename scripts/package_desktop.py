@@ -26,6 +26,7 @@ PROJECT_MODULES = {
     "livecaptions-service": ("packages/desktop-service/src", "livecaptions_service"),
     "livecaptions-backend": ("apps/desktop-backend/src", "livecaptions_backend"),
 }
+MANIFEST = "release-manifest.json"
 BLOCKED_NAMES = {
     ".env",
     "meeting-settings.json",
@@ -188,6 +189,15 @@ def local_secrets(root):
     return list(set(collect(json.loads(settings.read_text("utf-8")))))
 
 
+def release_manifest(output, secrets):
+    """Audit every file, including a manifest left by an earlier --resume run, but list only
+    the files the manifest describes: never the manifest itself."""
+    report = audit_release(output, secrets, native_only=True)
+    report["files"] = [item for item in report["files"] if item["path"] != MANIFEST]
+    report["bytes"] = sum(item["bytes"] for item in report["files"])
+    return report
+
+
 def audit_release(output, secrets, *, native_only=False):
     """Scan for local credentials, state and weights; list paths and sizes without hashes."""
     files, total = [], 0
@@ -340,14 +350,12 @@ def main():
         "utf-8",
     )
     print("Auditing release paths and scanning every file for local secrets...", flush=True)
-    report = audit_release(output, local_secrets(root), native_only=True)
+    report = release_manifest(output, local_secrets(root))
     report["runtime_distributions"] = len(versions)
     report["dependencies"] = versions
     if report["bytes"] > 1024**3:
         raise ValueError("Unpacked release exceeds 1 GiB")
-    (output / "release-manifest.json").write_text(
-        json.dumps(report, ensure_ascii=False, indent=2), "utf-8"
-    )
+    (output / MANIFEST).write_text(json.dumps(report, ensure_ascii=False, indent=2), "utf-8")
     if args.no_archive:
         print(
             json.dumps(

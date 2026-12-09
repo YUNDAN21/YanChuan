@@ -23,7 +23,7 @@ public static class MeetingListProjection
     public const string Today = "今天", Earlier = "更早";
 
     /// <param name="recording">True only while the current meeting is capturing audio.</param>
-    /// <param name="locked">True while switching meetings is not allowed (recording, summarizing, deleting).</param>
+    /// <param name="locked">True while switching meetings is not allowed (recording, deleting).</param>
     public static List<MeetingGroup> Build(IEnumerable<MeetingItem> meetings, string query, string currentDirectory,
         bool recording, bool locked, DateTimeOffset now)
     {

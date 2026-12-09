@@ -19,6 +19,7 @@ def serve(input_stream, output_stream, root, *, service_factory=None):
 
     outgoing = queue.Queue()
     broken = threading.Event()
+    service = None
 
     def write():
         try:
@@ -30,11 +31,23 @@ def serve(input_stream, output_stream, root, *, service_factory=None):
                 output_stream.flush()
         except (OSError, ValueError):
             broken.set()
+            logging.getLogger(__name__).error("Protocol output closed; stopping capture")
+            # Nobody can see or stop this session any more: end capture instead of recording
+            # unseen, and keep consuming messages so they cannot pile up in memory.
+            if service is not None:
+                try:
+                    service.stop()
+                except Exception:  # noqa: BLE001 - draining below must still run
+                    logging.getLogger(__name__).error("Stopping after output loss failed")
+            while outgoing.get() is not None:
+                pass
 
     writer = threading.Thread(target=write, name="protocol-writer", daemon=True)
     writer.start()
 
     def observe(event):
+        if broken.is_set():
+            return
         outgoing.put(
             {
                 "type": "event",

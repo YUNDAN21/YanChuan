@@ -1,11 +1,16 @@
 """Shared HTTP identity and safe diagnostics for AI providers."""
 
+import http.client
+import socket
 from urllib.error import HTTPError
-from urllib.request import HTTPRedirectHandler, build_opener
+from urllib.request import HTTPHandler, HTTPRedirectHandler, HTTPSHandler, build_opener
 
 from .errors import SummaryError
 
-USER_AGENT = "YanChuan/0.2.0"
+# The desktop app release this backend ships with; tests/release keeps it equal to the
+# <Version> of apps/desktop-winui/LiveCaptions.csproj.
+APPLICATION_VERSION = "0.3.0"
+USER_AGENT = f"YanChuan/{APPLICATION_VERSION}"
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -13,9 +18,74 @@ class _NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def provider_opener():
+class ConnectionTracker:
+    """Remembers a request's connection so another thread can abort it while it blocks."""
+
+    def __init__(self):
+        self.connection = None
+        self.sock = None
+
+    def wrap(self, connection_class):
+        def create(host, **arguments):
+            self.connection = connection_class(host, **arguments)
+            self.connection.tracker = self
+            return self.connection
+
+        return create
+
+    def abort(self):
+        # Shutting the socket down wakes a blocked connect, header wait or body read.
+        # urllib clears ``connection.sock`` once headers arrive, so the socket recorded at
+        # connect time is what the response body is still being read from.
+        for sock in (self.sock, getattr(self.connection, "sock", None)):
+            if sock is not None:
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+
+class _TrackedHTTPConnection(http.client.HTTPConnection):
+    tracker = None
+
+    def connect(self):
+        super().connect()
+        if self.tracker is not None:
+            self.tracker.sock = self.sock
+
+
+class _TrackedHTTPSConnection(http.client.HTTPSConnection):
+    tracker = None
+
+    def connect(self):
+        super().connect()
+        if self.tracker is not None:
+            self.tracker.sock = self.sock
+
+
+class _TrackedHTTPHandler(HTTPHandler):
+    def __init__(self, tracker):
+        super().__init__()
+        self.tracker = tracker
+
+    def http_open(self, req):
+        return self.do_open(self.tracker.wrap(_TrackedHTTPConnection), req)
+
+
+class _TrackedHTTPSHandler(HTTPSHandler):
+    def __init__(self, tracker):
+        super().__init__()
+        self.tracker = tracker
+
+    def https_open(self, req):
+        return self.do_open(self.tracker.wrap(_TrackedHTTPSConnection), req, context=self._context)
+
+
+def provider_opener(tracker=None):
     """Provider credentials stay on the configured endpoint, including on redirects."""
-    return build_opener(_NoRedirect())
+    if tracker is None:
+        return build_opener(_NoRedirect())
+    return build_opener(_NoRedirect(), _TrackedHTTPHandler(tracker), _TrackedHTTPSHandler(tracker))
 
 
 class ProviderHttpError(SummaryError):

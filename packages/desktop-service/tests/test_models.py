@@ -40,6 +40,24 @@ def test_empty_inventory_legacy_cache_and_model_selection(tmp_path):
     manager.close()
 
 
+def test_download_process_start_failure_does_not_stay_busy(tmp_path, monkeypatch):
+    import multiprocessing.context
+
+    def unavailable(process):
+        raise OSError("cannot create process")
+
+    updates = []
+    manager = ModelManager(tmp_path, updates.append)
+    monkeypatch.setattr(multiprocessing.context.SpawnProcess, "start", unavailable)
+    with pytest.raises(OSError):
+        manager.start()
+    assert not manager.busy
+    assert manager.state["state"] == "failed" and updates[-1]["state"] == "failed"
+    manager.configure(ModelSettings("qwen-1.7b", "huggingface"))
+    assert manager.settings.selected_model == "qwen-1.7b"
+    manager.close()
+
+
 def test_endpoint_download_size_schema_failure_and_retry(tmp_path, monkeypatch):
     from livecaptions_service import endpoint_assets
 

@@ -1,4 +1,3 @@
-import math
 from dataclasses import dataclass
 from os import PathLike
 from pathlib import Path
@@ -6,9 +5,9 @@ from typing import BinaryIO
 
 import numpy as np
 import soundfile as sf
-from scipy.signal import resample_poly
 
 from .domain import ASRError, AudioData
+from .resample import to_16k
 
 AudioSource = str | PathLike | BinaryIO
 
@@ -69,8 +68,7 @@ class AudioDecoder:
                     if not np.isfinite(samples).all():
                         raise ASRError("invalid_audio", "音频包含非有限数值。")
                     if rate != 16000:
-                        factor = math.gcd(rate, 16000)
-                        samples = resample_poly(samples, 16000 // factor, rate // factor)
+                        samples = to_16k(samples, rate)
                     boundary = "end" if position + count >= reader.frames else "max_duration"
                     used = count
                     if boundary != "end" and len(samples) >= 32000:

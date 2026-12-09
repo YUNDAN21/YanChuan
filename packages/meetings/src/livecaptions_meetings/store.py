@@ -9,6 +9,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
 
+EXPORT_ERROR = "会议内容已保存，导出文件写入失败；请检查目录权限或磁盘空间后重试导出。"
+
 
 def utc_now():
     return datetime.now(UTC).isoformat()
@@ -111,8 +113,16 @@ class MeetingStore:
                 entry = TranscriptEntry(
                     result.lastrowid, source_key, start_seconds, end_seconds, text
                 )
-            with (self.directory / "transcript.md").open("a", encoding="utf-8") as output:
-                output.write(entry.markdown() + "\n\n")
+            # The committed row is the result; a locked or unwritable export must not stop
+            # transcription. After a failed write the file may lack lines, so rewrite it whole.
+            if self.export_error:
+                self.retry_export()
+            else:
+                try:
+                    with (self.directory / "transcript.md").open("a", encoding="utf-8") as output:
+                        output.write(entry.markdown() + "\n\n")
+                except OSError:
+                    self.export_error = EXPORT_ERROR
         return entry
 
     def entries(self, after=0, through=None):
@@ -125,13 +135,24 @@ class MeetingStore:
 
     def pending_batch(self, through: int, max_chars=12000):
         selected, count = [], 0
-        for entry in self.entries(self.metadata["summary_cursor"], through):
-            if selected and count + len(entry.markdown()) > max_chars:
-                break
-            if len(entry.markdown()) > max_chars:
-                raise ValueError("单条转写超过总结输入预算")
-            selected.append(entry)
-            count += len(entry.markdown())
+        with self._lock:
+            # Rows are read lazily, so a long backlog costs one batch per call, not the whole tail.
+            rows = self._db.execute(
+                "SELECT * FROM transcript WHERE id>? AND id<=? ORDER BY id",
+                (self.metadata["summary_cursor"], through),
+            )
+            try:
+                for row in rows:
+                    entry = TranscriptEntry(**dict(row))
+                    size = len(entry.markdown())
+                    if selected and count + size > max_chars:
+                        break
+                    if size > max_chars:
+                        raise ValueError("单条转写超过总结输入预算")
+                    selected.append(entry)
+                    count += size
+            finally:
+                rows.close()
         return selected
 
     def summaries(self):
@@ -140,6 +161,11 @@ class MeetingStore:
                 MeetingSummary(**dict(row))
                 for row in self._db.execute("SELECT * FROM summary ORDER BY id").fetchall()
             ]
+
+    def last_summary(self):
+        with self._lock:
+            row = self._db.execute("SELECT * FROM summary ORDER BY id DESC LIMIT 1").fetchone()
+            return MeetingSummary(**dict(row)) if row else None
 
     def save_summary(self, entries: list[TranscriptEntry], text: str, model: str):
         if not text.strip() or not entries:
@@ -164,8 +190,11 @@ class MeetingStore:
             )
             self._db.execute("UPDATE meeting SET summary_cursor=?", (entries[-1].id,))
             summary_id = result.lastrowid
-        self.retry_export()
-        return next(summary for summary in self.summaries() if summary.id == summary_id)
+        # The transcript export is already current, so only the summary files change.
+        self._export_summaries()
+        with self._lock:
+            row = self._db.execute("SELECT * FROM summary WHERE id=?", (summary_id,)).fetchone()
+            return MeetingSummary(**dict(row))
 
     def record_summary_error(self, message: str):
         with self._lock, self._db:
@@ -239,19 +268,32 @@ class MeetingStore:
 
     def export(self):
         with self._lock:
-            meta = self.metadata
-            transcript = self.content("transcript")
-            notes = self.content("summaries")
-            for name, text in [
-                ("transcript.md", transcript),
-                ("summaries.md", notes),
-                ("meeting.json", json.dumps(meta, ensure_ascii=False, indent=2)),
-            ]:
-                temporary = self.directory / (name + ".tmp")
-                temporary.write_text(text, encoding="utf-8")
-                temporary.replace(self.directory / name)
+            self._write_exports(("transcript.md", "summaries.md", "meeting.json"))
             self.export_error = ""
             return self.directory
+
+    def _write_exports(self, names):
+        meta = self.metadata
+        render = {
+            "transcript.md": lambda: self.content("transcript"),
+            "summaries.md": lambda: self.content("summaries"),
+            "meeting.json": lambda: json.dumps(meta, ensure_ascii=False, indent=2),
+        }
+        for name in names:
+            temporary = self.directory / (name + ".tmp")
+            temporary.write_text(render[name](), encoding="utf-8")
+            temporary.replace(self.directory / name)
+
+    def _export_summaries(self):
+        with self._lock:
+            if self.export_error:
+                return self.retry_export()
+            try:
+                self._write_exports(("summaries.md", "meeting.json"))
+            except OSError:
+                self.export_error = EXPORT_ERROR
+                return False
+            return True
 
     def retry_export(self):
         """Retry readable files independently of SQLite commits and AI checkpoints."""
@@ -259,9 +301,7 @@ class MeetingStore:
             try:
                 self.export()
             except OSError:
-                self.export_error = (
-                    "会议内容已保存，导出文件写入失败；请检查目录权限或磁盘空间后重试导出。"
-                )
+                self.export_error = EXPORT_ERROR
                 return False
             self.export_error = ""
             return True

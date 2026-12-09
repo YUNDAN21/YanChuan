@@ -10,10 +10,16 @@ import numpy as np
 
 from livecaptions_asr.domain import ASRError, AudioData
 
-from .mixer import CapturedBlock, mix_samples
+from .mixer import CapturedBlock, mix_samples, overlapping
 from .protocols import AudioSink
+from .spool import PcmSpool
 
 logger = logging.getLogger(__name__)
+
+# A recording whose device teardown has not finished still owns the hardware, e.g. after a
+# stop timed out on a slow driver. A new recording refuses to start instead of racing it.
+_OWNERS: list = []
+_OWNERS_LOCK = threading.Lock()
 
 
 def _pyaudio():
@@ -71,6 +77,7 @@ class WasapiRecording:
         *,
         buffer_seconds=90,
         archive: AudioSink | None = None,
+        backlog: PcmSpool | None = None,
         idle_seconds=120,
     ):
         self._validate_source(source)
@@ -85,6 +92,8 @@ class WasapiRecording:
         self.started = 0.0
         self.duration = 0.0
         self.archive = archive
+        # Owned transient copy for reading behind the memory buffer; closed by close().
+        self.backlog = backlog
         self.buffer_seconds = buffer_seconds
         self.idle_seconds = idle_seconds
         self.last_heartbeat = perf_counter()
@@ -100,7 +109,19 @@ class WasapiRecording:
         self.thread = threading.Thread(target=self._run, name="wasapi-capture", daemon=True)
 
     def start(self):
-        self.thread.start()
+        with _OWNERS_LOCK:
+            _OWNERS[:] = [owner for owner in _OWNERS if not owner.done_event.is_set()]
+            if _OWNERS:
+                raise ASRError("capture_busy", "上一段录音的音频设备仍在释放，请稍后再试。")
+            _OWNERS.append(self)
+        try:
+            self.thread.start()
+        except BaseException:
+            # A thread that never ran never touched a device; give the ownership back.
+            with _OWNERS_LOCK:
+                if self in _OWNERS:
+                    _OWNERS.remove(self)
+            raise
         if not self.ready_event.wait(12):
             self.stop_event.set()
             raise ASRError("capture_unavailable", "音频设备启动超时，请检查设备权限或占用状态。")
@@ -143,6 +164,15 @@ class WasapiRecording:
                 raise self.error
             raise ASRError("capture_failed", f"录音失败：{self.error}") from self.error
         return self.archive
+
+    @property
+    def _sink(self) -> AudioSink | None:
+        return self.archive if self.archive is not None else self.backlog
+
+    def close(self):
+        """Release the owned backlog once nothing reads this recording any more."""
+        if self.backlog is not None:
+            self.backlog.close()
 
     @staticmethod
     def _validate_source(source):
@@ -303,7 +333,7 @@ class WasapiRecording:
                 elapsed = perf_counter() - self.started
                 with self._blocks_lock:
                     self._prune_locked(elapsed)
-                if self.archive:
+                if self._sink is not None:
                     self._persist(max(0, int((elapsed - 0.2) * 10) / 10))
                 if self.limit is not None and elapsed >= self.limit:
                     break
@@ -318,7 +348,7 @@ class WasapiRecording:
             for entry in streams.values():
                 entry["stream"].stop_stream()
                 entry["stopped"] = True
-            if self.archive:
+            if self._sink is not None:
                 self._persist(self.duration)
         except Exception as exc:
             logger.exception("WASAPI capture failed")
@@ -339,9 +369,9 @@ class WasapiRecording:
                     pa.terminate()
                 except OSError:
                     logger.exception("Failed to terminate PortAudio")
-            if self.archive:
+            if self._sink is not None:
                 try:
-                    self.archive.finish()
+                    self._sink.finish()
                 except OSError as exc:
                     self.error = self.error or exc
                     logger.exception("Failed to finish audio archive")
@@ -354,24 +384,16 @@ class WasapiRecording:
         )
         earliest = max(0, duration - self.buffer_seconds + 0.1)
         if start < earliest:
-            if self.archive and end <= self.archive.duration + 0.01:
-                return AudioData.from_pcm16k(
-                    self.archive.samples(start, min(end, self.archive.duration))
-                )
-            raise ASRError("capture_backlog", "识别落后超出音频缓冲；请启用保存录音或降低负载。")
+            sink = self._sink
+            if sink is not None and end <= sink.duration + 0.01:
+                return AudioData.from_pcm16k(sink.samples(start, min(end, sink.duration)))
+            raise ASRError("capture_backlog", "识别落后超出音频缓冲，这段音频已无法转写。")
         return AudioData.from_pcm16k(self._samples(start, end))
 
     def _samples(self, start: float, end: float) -> np.ndarray:
+        # Windows sit near the newest audio, so the callback's lock is held only briefly.
         with self._blocks_lock:
-            tracks = [
-                [
-                    block
-                    for block in track
-                    if block.offset_seconds < end
-                    and block.offset_seconds + len(block.samples) / block.sample_rate > start
-                ]
-                for track in self._tracks
-            ]
+            tracks = [overlapping(track, start, end) for track in self._tracks]
         return mix_samples(tracks, end - start, start, active_gain=True)
 
     def _append_block(self, blocks, block):
@@ -407,7 +429,7 @@ class WasapiRecording:
             while self._written < end - 0.00001:
                 stop = min(end, self._written + 1)
                 try:
-                    self.archive.append(self._samples(self._written, stop))
+                    self._sink.append(self._samples(self._written, stop))
                 except OSError as exc:
                     raise ASRError("storage_failed", f"录音写入磁盘失败：{exc}") from exc
                 self._written = stop

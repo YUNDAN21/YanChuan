@@ -1,6 +1,6 @@
 # Python API：识别核心与外层组合
 
-识别库不依赖 FastAPI、网页、WASAPI、归档模块或 `.env`。公开入口是 `livecaptions_asr`，只导入它不会加载模型、打开设备、创建文件或启动后台线程。文件解码使用 NumPy、SciPy 和 SoundFile；Qwen 是可替换的引擎适配器。
+识别库不依赖 FastAPI、网页、WASAPI、归档模块或 `.env`。公开入口是 `livecaptions_asr`，只导入它不会加载模型、打开设备、创建文件或启动后台线程。文件解码使用 NumPy 和 SoundFile，重采样由 `livecaptions_asr.resample` 以 NumPy 实现，与原 SciPy `resample_poly` 的滤波器和对齐方式一致；Qwen 是可替换的引擎适配器。
 
 ## 单行短字幕拆分
 

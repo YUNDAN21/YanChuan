@@ -55,6 +55,8 @@ class TranslationWorker:
         self._queue = deque()
         self._partials = {}
         self._latest = {}
+        # Keys whose latest token is pending, so a batch never scans every confirmed key.
+        self._pending_keys = set()
         self._cache = OrderedDict()
         self._closing = False
         self._generation = 0
@@ -71,18 +73,21 @@ class TranslationWorker:
             self._queue.clear()
             self._partials.clear()
             self._latest.clear()
+            self._pending_keys.clear()
             self._cache.clear()
             self._condition.notify_all()
 
     def reset_pending(self, keys=()):
+        keys = set(keys)
         with self._condition:
             for key in list(self._partials):
                 if key not in keys:
                     self._partials.pop(key, None)
                     self._latest.pop(key, None)
-            for key, value in list(self._latest.items()):
-                if value[2] and key not in keys:
+            for key in self._pending_keys - keys:
+                if (token := self._latest.get(key)) is not None and token[2]:
                     self._latest.pop(key, None)
+            self._pending_keys &= keys
 
     def submit(self, unit: TranslationUnit):
         if not unit.text.strip():
@@ -97,8 +102,10 @@ class TranslationWorker:
             self._latest[unit.key] = token
             job = (unit, token, monotonic())
             if unit.pending:
+                self._pending_keys.add(unit.key)
                 self._partials[unit.key] = job
             else:
+                self._pending_keys.discard(unit.key)
                 if len(self._queue) >= self.queue_limit:
                     dropped, _, _ = self._queue.popleft()
                     skipped = TranslationResult(

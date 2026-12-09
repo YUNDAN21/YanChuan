@@ -6,17 +6,17 @@ from livecaptions_meetings import MeetingStore, SummaryWorker
 def test_committed_summary_is_published_when_export_fails_and_retry_is_local(tmp_path):
     store = MeetingStore.create(tmp_path, "导出重试")
     store.append("one", 0, 1, "完整会议记录")
-    original_export = store.export
+    original_export = store._write_exports
     calls, events = [], []
 
-    def fail():
+    def fail(names):
         raise OSError("private transport secret")
 
     def summarize(*args):
         calls.append(args)
         return "已保存总结"
 
-    store.export = fail
+    store._write_exports = fail
     worker = SummaryWorker(
         store,
         SimpleNamespace(model="fixture", summarize=summarize),
@@ -36,7 +36,7 @@ def test_committed_summary_is_published_when_export_fails_and_retry_is_local(tmp
         assert not worker.request()
         assert "secret" not in store.export_error
         assert not store.retry_export()
-        store.export = original_export
+        store._write_exports = original_export
         assert store.retry_export() and not store.export_error
         assert "已保存总结" in (store.directory / "summaries.md").read_text("utf-8")
         assert len(calls) == 1

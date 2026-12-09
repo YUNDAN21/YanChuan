@@ -61,6 +61,12 @@ class SummaryWorker:
     def running(self):
         return self._thread.is_alive()
 
+    @property
+    def pending(self):
+        """Work is requested or in flight; an idle worker exits promptly once closed."""
+        with self._lock:
+            return self.busy or self._requested > 0 or self._inflight > 0
+
     def request(self):
         with self._lock:
             target = self.store.last_entry
@@ -110,11 +116,11 @@ class SummaryWorker:
                 self._notify("busy", True)
                 try:
                     while batch := self.store.pending_batch(target, self.max_chars):
-                        summaries = self.store.summaries()
+                        previous = self.store.last_summary()
                         text = client.summarize(
                             self.store.metadata["title"],
                             batch,
-                            summaries[-1].text if summaries else "",
+                            previous.text if previous else "",
                         )
                         summary = self.store.save_summary(batch, text, client.model)
                         self.last_error = ""

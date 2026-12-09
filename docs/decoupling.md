@@ -85,6 +85,8 @@ tail = segmenter.flush(current_end_seconds)
 
 非阻塞停止由采集包 `StoppableCapture.request_stop()` 提供，`SessionRunner` 在识别消费之外观察停止/取消信号；WASAPI 固定截止点并在设备线程关闭输入。会议包将 SQLite 总结提交与可重试文件导出分开，`MeetingStore.retry_export()` 不触发模型；服务和前端只转发、显示导出状态。AI 请求头和安全 HTTP 错误分类集中在会议包传输层，模型列表、总结、问答及外层翻译适配器共享实现。
 
+识别落后时的补读由采集包 `PcmSpool`（临时、关闭即删除的 `AudioSink`）和可选 `ClosableCapture.close()` 提供，`SessionRunner` 只按 `window()` 结果决定继续、补读提示或跳过。推理线程数和是否启用临时文件由桌面服务 `runtime.py` 决定，核心识别只接收显式参数。
+
 聊天压缩的 SQLite 状态、分批压缩和消息筛选位于会议包 `chat_context.py`，通过注入的 ChatClient 调用模型；`ChatCoordinator` 统一问答/压缩互斥、取消和会议归属。`MeetingReference` 提供不可变的原文快照及只读目录/搜索/分页 API，`MeetingAgent` 负责模型驱动的查阅循环、整场覆盖、请求预算和引用回查。桌面服务装配客户端与快照，JSONL 仅路由，WinUI 只显示上下文和活动状态。手动时间范围逻辑已移除，原文和摘要导出不改变。
 
 托盘的图标、菜单和窗口恢复由 WinUI `DesktopTray` 管理，关闭/隐藏与正常收尾由独立 `WindowLifetime` 协调；隐藏窗口不会调用后台停止接口。桌面服务仅持久化 `close_to_tray` 偏好，核心识别和采集库不依赖托盘或窗口状态。

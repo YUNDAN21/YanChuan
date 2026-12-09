@@ -1,12 +1,15 @@
 """Device transitions with synthetic callbacks only: no hardware capture or playback."""
 
 import threading
+import time
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
-from livecaptions_audio import WasapiRecording, wasapi
+from livecaptions_audio import PcmSpool, WasapiRecording, wasapi
 from livecaptions_audio.mixer import CapturedBlock, mix_samples
+
+from livecaptions_asr.domain import ASRError
 
 
 class Stream:
@@ -211,6 +214,32 @@ def test_new_callback_does_not_rewrite_before_switch_and_disabled_buffers_expire
         assert len(capture._source_tracks["microphone"]) == 1
     finally:
         capture.stop()
+
+
+def test_backlog_spool_serves_audio_older_than_the_buffer_until_closed(devices, tmp_path):
+    spool = PcmSpool(tmp_path)
+    capture = WasapiRecording("system", None, None, None, buffer_seconds=3, backlog=spool)
+    capture.start()
+    try:
+        for second in range(1, 6):
+            devices.clock = 100 + second
+            devices.latest("system").emit(second / 10, seconds=1.0)
+            deadline = time.monotonic() + 3
+            while spool.duration < second - 0.25:
+                assert time.monotonic() < deadline
+                time.sleep(0.005)
+        assert not capture.status()["saved_audio"]  # a transient spool is not a recording
+        # 0-1 s left the 3 s memory buffer long ago; it is read back from the spool.
+        np.testing.assert_allclose(capture.window(0, 1).samples, 0.1, atol=1e-4)
+    finally:
+        capture.stop()
+    np.testing.assert_allclose(capture.window(1, 2).samples, 0.2, atol=1e-4)
+    np.testing.assert_allclose(capture.window(4, 5).samples, 0.5, atol=1e-4)
+    capture.close()
+    assert not list(tmp_path.iterdir())
+    with pytest.raises(ASRError) as error:
+        capture.window(0, 1)
+    assert error.value.code == "capture_backlog"
 
 
 def test_invalid_or_missing_source_does_not_replace_selected_input(devices):

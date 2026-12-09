@@ -7,8 +7,22 @@ using LiveCaptions.Desktop.Models;
 namespace LiveCaptions.Desktop.Services;
 
 public sealed class BackendClient(string root, string? serviceRoot = null, string? verificationFile = null,
-    string? nativeLibrary = null, string? pythonExecutable = null) : IBackendClient
+    string? nativeLibrary = null, string? pythonExecutable = null, TimeSpan? callTimeout = null) : IBackendClient
 {
+    // Every request returns promptly or runs its work on a backend thread, so a request that
+    // stays silent means the backend is stuck; the UI reports it instead of waiting forever.
+    private static readonly TimeSpan DefaultTimeout = TimeSpan.FromSeconds(60);
+    private static readonly TimeSpan SlowTimeout = TimeSpan.FromMinutes(2);
+    private static readonly TimeSpan ExitGrace = TimeSpan.FromSeconds(60);
+
+    private TimeSpan TimeoutFor(string method) => callTimeout ?? method switch
+    {
+        // Startup imports the runtime; shutdown drains the session; discovery may query a service.
+        "hello" or "shutdown" or "devices.list" or "models.list" or "profiles.models"
+            or "profiles.agent_version" or "profiles.agent_catalog" => SlowTimeout,
+        _ => DefaultTimeout,
+    };
+
     private Process? process;
     private readonly SemaphoreSlim writes = new(1, 1);
     private readonly object connectionGate = new();
@@ -25,11 +39,7 @@ public sealed class BackendClient(string root, string? serviceRoot = null, strin
     {
         if (process is not null && !process.HasExited && connected)
             return WireJson.Read<Hello>(await CallAsync("hello"));
-        if (process is not null && !process.HasExited)
-        {
-            process.StandardInput.Close();
-            await process.WaitForExitAsync();
-        }
+        if (process is not null && !process.HasExited) await EndProcessAsync(process);
         if (reader is not null) await reader;
         if (errors is not null) await errors;
         process?.Dispose();
@@ -80,9 +90,27 @@ public sealed class BackendClient(string root, string? serviceRoot = null, strin
             await writes.WaitAsync();
             try { await target.StandardInput.WriteLineAsync(message); await target.StandardInput.FlushAsync(); }
             finally { writes.Release(); }
-            return await source.Task;
+            var timeout = TimeoutFor(method);
+            try { return await source.Task.WaitAsync(timeout); }
+            catch (TimeoutException)
+            {
+                // A late response finds no pending request and is dropped by the reader.
+                throw new TimeoutException($"后端在 {timeout.TotalSeconds:F0} 秒内没有响应，请稍后重试或重新连接。");
+            }
         }
         catch { pending.TryRemove(id, out _); throw; }
+    }
+
+    private static async Task EndProcessAsync(Process target)
+    {
+        try { target.StandardInput.Close(); } catch (IOException) { }
+        try { await target.WaitForExitAsync().WaitAsync(ExitGrace); }
+        catch (TimeoutException)
+        {
+            // A stuck backend must not keep reconnect or exit waiting; end it and its children.
+            try { target.Kill(entireProcessTree: true); } catch (InvalidOperationException) { }
+            await target.WaitForExitAsync();
+        }
     }
 
     private async Task ReadAsync(Process target)
@@ -123,6 +151,7 @@ public sealed class BackendClient(string root, string? serviceRoot = null, strin
     {
         var path = ApplicationPaths.BackendLogPath(serviceRoot ?? root);
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        RotateLog(path);
         await using var file = new FileStream(path,
             FileMode.Append, FileAccess.Write, FileShare.ReadWrite);
         await using var log = new StreamWriter(file, Encoding.UTF8);
@@ -131,14 +160,27 @@ public sealed class BackendClient(string root, string? serviceRoot = null, strin
         { await log.WriteLineAsync(line); await log.FlushAsync(); }
     }
 
+    // Each backend start appends to one log; keep the current file and one older generation.
+    internal const long LogLimitBytes = 5 * 1024 * 1024;
+
+    internal static void RotateLog(string path)
+    {
+        try
+        {
+            if (File.Exists(path) && new FileInfo(path).Length > LogLimitBytes)
+                File.Move(path, path + ".1", overwrite: true);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
+    }
+
     public async ValueTask DisposeAsync()
     {
         closing = true;
         if (process is { HasExited: false })
         {
-            try { if (connected) await CallAsync("shutdown"); } catch (IOException) { }
-            process.StandardInput.Close();
-            await process.WaitForExitAsync();
+            try { if (connected) await CallAsync("shutdown"); }
+            catch (Exception error) when (error is IOException or TimeoutException) { }
+            await EndProcessAsync(process);
         }
         if (reader is not null) await reader;
         if (errors is not null) await errors;

@@ -2,26 +2,17 @@
 
 import logging
 import threading
-from dataclasses import asdict, replace
+from dataclasses import asdict
 from pathlib import Path
+from time import monotonic
 from uuid import uuid4
 
 from livecaptions_meetings import (
-    AGENT_PROMPT,
-    COMPACTION_PROMPT,
-    ApiProfile,
-    ApiProfileLibrary,
     ChatCoordinator,
     LocalAgentSettings,
-    MeetingAgent,
     MeetingStore,
     ModelCatalogSettings,
-    PromptTemplate,
-    PromptTemplateLibrary,
-    SummaryWorker,
-    chat_context_usage,
     create_summary_client,
-    default_prompt_templates,
     delete_meeting,
     list_api_models,
     list_meetings,
@@ -29,12 +20,13 @@ from livecaptions_meetings import (
     local_agent_version,
     meeting_for_deletion,
 )
-from livecaptions_meetings.chat import build_chat_messages, chat_question
-from livecaptions_translation import TranslationUnit, TranslationWorker
 
-from livecaptions_asr import SubtitleSplitter
 from livecaptions_asr.results import StreamEvent
 
+from ._chat import ChatMixin
+from ._settings import SettingsMixin
+from ._summaries import SummaryMixin
+from ._translation import CaptionTranslationMixin
 from .appearance import AppearanceSettings
 from .config import MeetingSettings
 from .events import ServiceEvent
@@ -47,8 +39,10 @@ from .translation import ApiTranslator, CaptionSettings
 
 logger = logging.getLogger(__name__)
 
+SHUTDOWN_SUMMARY_SECONDS = 3
 
-class DesktopService:
+
+class DesktopService(SettingsMixin, ChatMixin, SummaryMixin, CaptionTranslationMixin):
     def __init__(
         self,
         root: Path,
@@ -73,8 +67,11 @@ class DesktopService:
         self.chat = ChatCoordinator(
             lambda payload: self._emit("chat.updated", payload),
             on_preview=lambda payload: self._emit("chat.preview", payload),
+            on_activity=lambda payload: self._emit("chat.activity", payload),
         )
         self.store = self.worker = None
+        # Meetings no longer shown whose summaries are still draining: directory -> (worker, store).
+        self._background = {}
         self.history = CaptionHistory()
         self._lock = threading.RLock()
         self._commands = threading.RLock()
@@ -90,12 +87,14 @@ class DesktopService:
         self.state = "idle"
         self.active = False
         self._closing = False
+        self._closed = False
         self.summary_state = ""
         self.caption_settings_path = self.root / "data/caption-settings.json"
         self.caption_settings = CaptionSettings.load(self.caption_settings_path)
         self.translator_factory = translator_factory or ApiTranslator
         self.translation_worker = None
         self.translation_units = {}
+        self._pending_unit_keys = set()
         self.translations = {}
         self.translation_state = ""
         self._translation_fingerprint = None
@@ -168,16 +167,6 @@ class DesktopService:
             if profile.api_key:
                 message = message.replace(profile.api_key, "[redacted]")
         return message
-
-    def configuration(self):
-        """Local configuration, including credentials, for a trusted settings editor only."""
-        with self._lock:
-            return {
-                **asdict(self.settings),
-                "appearance": self.appearance.mode,
-                "close_to_tray": self.appearance.close_to_tray,
-                "captions": asdict(self.caption_settings),
-            }
 
     def snapshot(self):
         with self._lock:
@@ -284,43 +273,6 @@ class DesktopService:
 
         return list_devices()
 
-    def _retire(self):
-        if self.active or (self.worker and self.worker.busy):
-            raise RuntimeError("请先结束当前任务或等待本次总结完成")
-        if self.worker and self.worker.running:
-            self.worker.close(drain=False)
-            self.worker.wait()
-        if self.store:
-            self.store.close()
-        self.store = self.worker = None
-
-    def _summary_update(self, kind, value):
-        if kind == "error":
-            self.summary_state = self._error(value)
-        elif kind == "summary":
-            self.summary_state = "总结已保存"
-        elif kind == "busy" and value:
-            self.summary_state = "正在总结…"
-        self._emit("summary." + kind, asdict(value) if kind == "summary" else value)
-
-    def _ensure_worker(self, *, automatic=False):
-        with self._commands:
-            return self._create_worker(automatic=automatic)
-
-    def _create_worker(self, *, automatic=False):
-        if self.worker and self.worker.running:
-            return self.worker
-        client = self.client_factory(self.settings.summary_settings())
-        self.worker = SummaryWorker(
-            self.store,
-            client,
-            interval_seconds=self.settings.interval_minutes * 60,
-            automatic=automatic,
-            on_update=self._summary_update,
-        )
-        self.worker.start()
-        return self.worker
-
     def start(self, mode="meeting", *, title="", selection=None, file=None):
         if mode not in {"meeting", "captions", "file"}:
             raise ValueError("不支持的任务类型")
@@ -347,6 +299,7 @@ class DesktopService:
                 self._emit("meeting.loaded", self._meeting())
             self.history = CaptionHistory()
             self.translation_units.clear()
+            self._pending_unit_keys.clear()
             self.translations.clear()
             self.translation_state = ""
             self._emit("captions.reset", None)
@@ -367,6 +320,7 @@ class DesktopService:
 
     def _ingest(self, batch):
         with self._lock:
+            export_error = self.store.export_error if self.store else ""
             for event in batch:
                 if self.store and event.sentence is not None:
                     item = event.sentence
@@ -378,157 +332,9 @@ class DesktopService:
                     )
                     if entry:
                         self._emit("transcript", asdict(entry))
+            if self.store and self.store.export_error != export_error:
+                self._emit("summary.export", self.store.export_error)
             self._project_captions(batch)
-
-    def _project_captions(self, batch):
-        with self._lock:
-            before = len(self.history.confirmed)
-            for event in batch:
-                self.history.apply(event)
-                if event.segment and event.segment.language not in {"unknown", "auto"}:
-                    self._source_language = event.segment.language
-            pending = self.history.pending
-            self._emit(
-                "captions",
-                {
-                    "confirmed": [asdict(item) for item in self.history.confirmed[before:]],
-                    "pending": asdict(pending) if pending else None,
-                },
-            )
-            if self.mode in {"captions", "meeting", "file"}:
-                self._translate_captions(self.history.confirmed[before:], pending)
-
-    def _translation_update(self, result):
-        with self._lock:
-            if (
-                not self.translation_worker
-                or result.generation != self.translation_worker.generation
-            ):
-                return
-            unit = self.translation_units.get(result.key)
-            if unit is None or unit.text != result.source_text:
-                return
-            if result.target_language != self.caption_settings.target_language:
-                return
-            result = replace(result, error=self._error(result.error))
-            self.translations[result.key] = result
-            self.translation_state = result.error or ""
-            self._emit("translation", asdict(result))
-
-    def _sync_translation(self):
-        settings = self.caption_settings
-        profile_id = settings.api_profile_id or self.settings.selected_api_profile
-        profile = next((p for p in self.settings.api_profiles if p.id == profile_id), None)
-        fingerprint = (
-            settings.enabled,
-            settings.display_mode != "original",
-            settings.target_language,
-            profile,
-        )
-        if fingerprint == self._translation_fingerprint:
-            return
-        self._translation_fingerprint = fingerprint
-        self._translation_available = False
-        self.translations.clear()
-        if self.translation_worker:
-            self.translation_worker.configure(
-                self.translation_worker.translator, settings.target_language
-            )
-        self._emit("translation.reset", None)
-        if not settings.enabled or settings.display_mode == "original":
-            self.translation_state = ""
-            return
-        if profile is not None and profile.connection != "http":
-            self.translation_state = "请为字幕翻译选择 HTTP API 配置"
-            self._emit("translation.status", self.translation_state)
-            return
-        try:
-            if profile is None:
-                raise ValueError("翻译 API 配置不存在，请选择其他服务")
-            translator = self.translator_factory(profile)
-            if self.translation_worker is None:
-                self.translation_worker = TranslationWorker(
-                    translator, settings.target_language, on_update=self._translation_update
-                )
-            else:
-                self.translation_worker.configure(translator, settings.target_language)
-            self.translation_state = ""
-            self._translation_available = True
-        except ValueError:
-            self.translation_state = "请在 API 配置中设置翻译模型和密钥"
-            self._emit("translation.status", self.translation_state)
-
-    def _translate_captions(self, confirmed, pending):
-        self._sync_translation()
-        removed = [key for key, unit in self.translation_units.items() if unit.pending]
-        for key in removed:
-            self.translation_units.pop(key, None)
-        units = []
-        for entry in list(confirmed) + ([pending] if pending else []):
-            for cue in SubtitleSplitter(32).split(entry.text):
-                unit = TranslationUnit(
-                    f"{entry.key}:{cue.start}",
-                    cue.text.strip(),
-                    entry.start_seconds,
-                    self._source_language,
-                    entry.pending,
-                )
-                self.translation_units[unit.key] = unit
-                units.append(unit)
-        self._emit("translation.units", {"units": [asdict(u) for u in units], "removed": removed})
-        if self.translation_worker:
-            self.translation_worker.reset_pending([u.key for u in units if u.pending])
-            if (
-                self.caption_settings.enabled
-                and self.caption_settings.display_mode != "original"
-                and self._translation_available
-                and (self.mode == "captions" or self._captions_watched)
-            ):
-                for unit in units:
-                    self.translation_worker.submit(unit)
-
-    def configure_captions(self, settings):
-        settings = (
-            settings if isinstance(settings, CaptionSettings) else CaptionSettings(**settings)
-        )
-        if settings.enabled and settings.display_mode != "original":
-            profile_id = settings.api_profile_id or self.settings.selected_api_profile
-            profile = next((p for p in self.settings.api_profiles if p.id == profile_id), None)
-            if profile is None:
-                raise ValueError("翻译 API 配置不存在")
-            if profile.connection != "http":
-                raise ValueError("请为字幕翻译选择 HTTP API 配置")
-            self.translator_factory(profile)
-        with self._commands, self._lock:
-            settings.save(self.caption_settings_path)
-            self.caption_settings = settings
-            self._sync_translation()
-            self._emit("configuration", self.configuration())
-            if (
-                self.translation_worker
-                and settings.enabled
-                and settings.display_mode != "original"
-                and (self.mode == "captions" or self._captions_watched)
-            ):
-                for unit in list(self.translation_units.values())[-8:]:
-                    self.translation_worker.submit(unit)
-
-    def watch_captions(self, enabled):
-        """Subscribe the floating view; meeting capture alone never requests translations."""
-        if not isinstance(enabled, bool):
-            raise TypeError("字幕窗口状态须为布尔值")
-        with self._commands, self._lock:
-            self._captions_watched = enabled
-            if not enabled and self.mode != "captions" and self.translation_worker:
-                self.translation_worker.configure(
-                    self.translation_worker.translator, self.caption_settings.target_language
-                )
-            if enabled:
-                self._sync_translation()
-                if self.translation_worker and self._translation_available:
-                    for unit in list(self.translation_units.values())[-8:]:
-                        self.translation_worker.submit(unit)
-            return enabled
 
     def _run(self, selection, file):
         trace = StartupTrace(
@@ -537,6 +343,14 @@ class DesktopService:
         )
         self.runtime.on_progress = trace.emit
         error = None
+        started = monotonic()
+        # Diagnostics only: modes, devices, durations and error codes, never meeting text.
+        logger.info(
+            "session started mode=%s source=%s language=%s",
+            self.mode,
+            "file" if file is not None else selection.source,
+            selection.language,
+        )
 
         def ready(state):
             if state == "recording":
@@ -562,6 +376,8 @@ class DesktopService:
                     self._ingest,
                     ready,
                     on_progress=trace.emit,
+                    # Non-fatal: recording continues after skipping audio it could not keep up with.
+                    on_warning=lambda message: self._emit("error", message),
                 )
             else:
                 recognizer = self.runtime.recognizer()
@@ -610,9 +426,27 @@ class DesktopService:
         except Exception as exc:  # noqa: BLE001 - isolate model/device adapter failures
             if getattr(exc, "code", None) != "cancelled":
                 error = self._error(exc)
+                logger.warning(
+                    "session failed mode=%s code=%s type=%s after=%.1fs message=%s",
+                    self.mode,
+                    getattr(exc, "code", "unknown"),
+                    type(exc).__name__,
+                    monotonic() - started,
+                    error,
+                )
                 self._emit("error", error)
         finally:
             trace.finish("failed" if error else "completed")
+            try:
+                logger.info(
+                    "session ended mode=%s result=%s after=%.1fs entries=%d",
+                    self.mode,
+                    "error" if error else ("cancelled" if self._cancel.is_set() else "completed"),
+                    monotonic() - started,
+                    self.store.last_entry if self.store else 0,
+                )
+            except Exception:
+                logger.exception("session end diagnostics failed")
             try:
                 if self.store:
                     self.store.set_status("error" if error else "ended", ended=True)
@@ -620,10 +454,9 @@ class DesktopService:
                     # Explicitly disabled automatic mode must remain manual at the end.
                     if self.worker or self.settings.automatic_summary:
                         try:
-                            worker = self._ensure_worker()
-                            self._state("summarizing")
-                            worker.close(drain=self.settings.automatic_summary)
-                            worker.wait()
+                            # The final summary drains on its own thread. The session is released
+                            # now, so a slow model never holds up the next meeting or exit.
+                            self._ensure_worker().close(drain=self.settings.automatic_summary)
                         except ValueError as exc:
                             self._summary_update("error", str(exc))
             except Exception as exc:  # noqa: BLE001 - always release session ownership
@@ -645,8 +478,11 @@ class DesktopService:
         runner = self._runner
         if runner is not None and (request_stop := getattr(runner, "request_stop", None)):
             request_stop()
-        if self.active:
-            self._state("draining")
+        # Check and transition under the lock that ends a session, so a session that has just
+        # ended is never reported as draining again.
+        with self._lock:
+            if self.active and self.state not in {"draining", "ended", "error"}:
+                self._state("draining")
 
     def wait(self, timeout=None):
         if self._thread:
@@ -661,10 +497,21 @@ class DesktopService:
             raise ValueError("会议记录不存在")
         with self._commands:
             self._retire()
-            self.store = MeetingStore(directory)
-            self.store.retry_export()
-            self._emit("meeting.loaded", self._meeting())
-            return self._meeting()
+            resumed = self._resume_background(str(directory))
+            # A resumed summary reports progress under this lock, so holding it until the
+            # snapshot is published keeps a newer summary event from arriving before it.
+            with self._lock:
+                if resumed:
+                    self.worker, self.store = resumed
+                else:
+                    self.store = MeetingStore(directory)
+                self.store.retry_export()
+                # One read serves both the event and the response; both are only serialized.
+                meeting = self._meeting()
+                self._emit("meeting.loaded", meeting)
+                if resumed and resumed[0].pending:
+                    self._emit("summary.busy", True)
+            return meeting
 
     def delete_meeting(self, directory):
         with self._commands:
@@ -673,6 +520,9 @@ class DesktopService:
             current = bool(
                 self.store and self.store.directory.resolve() == Path(metadata["directory"])
             )
+            if current and self.worker and self.worker.running and self.worker.pending:
+                raise RuntimeError("该会议正在总结，请等总结完成后再删除")
+            self._release_background(str(Path(metadata["directory"]).resolve()))
             if current:
                 self._retire()
             self.chat.forget(metadata["id"], metadata["directory"])
@@ -691,12 +541,6 @@ class DesktopService:
             self._emit("meeting.deleted", {**deleted, "current": current})
             return {**deleted, "current": current}
 
-    def summarize_now(self):
-        with self._commands:
-            if self.store is None:
-                return False
-            return self._ensure_worker().request()
-
     def rename_meeting(self, title):
         with self._commands:
             if self.store is None:
@@ -712,243 +556,30 @@ class DesktopService:
                 raise ValueError("请先打开会议")
             return {"text": self.store.content(kind)}
 
-    def export_meeting(self):
-        """Retry disk exports without another summary request or checkpoint change."""
-        with self._commands:
-            if self.store is None:
-                raise ValueError("请先打开会议")
-            success = self.store.retry_export()
-            self._emit("summary.export", self.store.export_error)
-            return {"success": success, "error": self.store.export_error}
-
-    def chat_messages(self):
-        with self._commands:
-            if self.store is None:
-                return {"meeting_id": None, "messages": []}
-            return self.chat.snapshot(self.store.directory, self.store.metadata["id"])
-
-    def _chat_client(self, prompt=AGENT_PROMPT):
-        selected = self.settings.chat_api_profile or self.settings.selected_api_profile
-        profile = next((p for p in self.settings.api_profiles if p.id == selected), None)
-        if profile is None:
-            raise ValueError("聊天 API 已被删除，请重新选择")
-        settings = replace(
-            replace(profile, model=self.settings.chat_model or profile.model).summary_settings(
-                prompt
-            ),
-            reasoning_effort=self.settings.chat_reasoning_effort,
-        )
-        return selected, self.chat_client_factory(settings)
-
-    def send_chat(self, question):
-        with self._commands:
-            if self.store is None:
-                raise ValueError("请先打开或开始会议")
-            selected, client = self._chat_client()
-            reference = self.store.reference_snapshot()
-            agent = MeetingAgent(
-                reference, client, context_tokens=self.settings.chat_context_tokens
-            )
-            result = self.chat.send(
-                self.store.directory,
-                {
-                    "meeting_id": reference.meeting_id,
-                    "through_entry": reference.through_entry,
-                    "content": reference.overview(),
-                },
-                question,
-                client,
-                context_tokens=self.settings.chat_context_tokens,
-                answer_stream=agent.answer,
-                system_prompt=AGENT_PROMPT,
-                tool_tokens=2048,
-                input_usage=agent.input_usage,
-            )
-            if self.settings.chat_api_profile is None:
-                self._save_settings(replace(self.settings, chat_api_profile=selected))
-            return result
-
-    def chat_usage(self, question=""):
-        with self._commands:
-            meeting_id = self.store.metadata["id"] if self.store else None
-            reference = self.store.reference_snapshot() if self.store else None
-            context = reference.overview() if reference else ""
-            history = self.chat.list(self.store.directory) if self.store else []
-            memory = self.chat.context(self.store.directory) if self.store else None
-            usage = chat_context_usage(
-                context,
-                history,
-                question,
-                context_tokens=self.settings.chat_context_tokens,
-                memory=memory,
-                system_prompt=AGENT_PROMPT,
-                tool_tokens=2048,
-            )
-            if reference:
-                messages = build_chat_messages(
-                    context, history, chat_question(history, question), memory=memory
-                )
-                plan = MeetingAgent(
-                    reference, None, context_tokens=self.settings.chat_context_tokens
-                ).input_usage(messages)
-                if not plan["retrieval_mode"]:
-                    usage["meeting_tokens"] += plan["estimated_tokens"] - usage["estimated_tokens"]
-                usage.update(plan)
-                usage["total_tokens"] = (
-                    usage["estimated_tokens"] + usage["reserved_tokens"] + usage["tool_tokens"]
-                )
-                usage["over_budget"] = usage["total_tokens"] > usage["context_tokens"]
-            return {
-                "meeting_id": meeting_id,
-                "source_tokens": reference.source_tokens if reference else 0,
-                "retrieval_mode": True,
-                **usage,
-            }
-
-    def _require_chat_meeting(self, meeting_id):
-        if self.store is None or self.store.metadata["id"] != meeting_id:
-            raise ValueError("当前会议已切换，请重新打开上下文设置")
-
-    def compress_chat(self, meeting_id):
-        with self._commands:
-            self._require_chat_meeting(meeting_id)
-            selected, client = self._chat_client(COMPACTION_PROMPT)
-            result = self.chat.compress(
-                self.store.directory,
-                meeting_id,
-                client,
-                context_tokens=self.settings.chat_context_tokens,
-            )
-            if self.settings.chat_api_profile is None:
-                self._save_settings(replace(self.settings, chat_api_profile=selected))
-            return result
-
-    def configure_chat_context(self, meeting_id, *, reset=False):
-        with self._commands:
-            self._require_chat_meeting(meeting_id)
-            return self.chat.configure_context(
-                self.store.directory,
-                meeting_id,
-                reset=reset,
-            )
-
-    def cancel_chat(self, request_id=None):
-        with self._commands:
-            return bool(self.store and self.chat.cancel(self.store.metadata["id"], request_id))
-
-    def configure_chat(
-        self, api_profile_id=None, context_tokens=None, *, model=None, reasoning_effort=None
-    ):
-        with self._commands:
-            current = self.settings.chat_api_profile or self.settings.selected_api_profile
-            api_profile_id = api_profile_id or current
-            if not any(p.id == api_profile_id for p in self.settings.api_profiles):
-                raise ValueError("请选择已有的聊天 API 配置")
-            changes = {"chat_api_profile": api_profile_id}
-            if context_tokens is not None:
-                changes["chat_context_tokens"] = context_tokens
-            if model is not None:
-                if not isinstance(model, str):
-                    raise ValueError("问答模型名称无效")
-                changes["chat_model"] = model.strip()
-            elif api_profile_id != current:
-                changes["chat_model"] = ""
-            if reasoning_effort is not None:
-                changes["chat_reasoning_effort"] = reasoning_effort
-            self._save_settings(replace(self.settings, **changes))
-
-    def _save_settings(self, settings, *, require_summary=False):
-        client = None
-        if require_summary or (self.worker and self.worker.running):
-            client = self.client_factory(settings.summary_settings())
-        settings.save(self.settings_path)
-        self.settings = settings
-        if client and self.worker:
-            self.worker.set_client(client)
-        self._emit("configuration", self.configuration())
-        with self._lock:
-            self._sync_translation()
-
-    def configure_schedule(self, minutes, automatic):
-        if isinstance(minutes, bool) or int(minutes) != minutes:
-            raise ValueError("总结间隔须为整数分钟")
-        with self._commands:
-            self._save_settings(
-                replace(
-                    self.settings, interval_minutes=int(minutes), automatic_summary=bool(automatic)
-                )
-            )
-            if self.worker and self.worker.running:
-                self.worker.configure(minutes * 60, automatic and self.active)
-            elif automatic and self.active and self.store:
-                self._ensure_worker(automatic=True)
-
-    def set_api_profiles(self, profiles, selected_id):
-        library = ApiProfileLibrary(
-            [item if isinstance(item, ApiProfile) else ApiProfile(**item) for item in profiles],
-            selected_id,
-        )
-        with self._commands:
-            self._save_settings(
-                replace(
-                    self.settings, api_profiles=library.profiles, selected_api_profile=selected_id
-                ),
-                require_summary=True,
-            )
-
-    def select_api_profile(self, profile_id):
-        self.set_api_profiles(self.settings.api_profiles, profile_id)
-
-    def set_templates(self, templates, selected_id):
-        library = PromptTemplateLibrary(
-            [
-                item if isinstance(item, PromptTemplate) else PromptTemplate(**item)
-                for item in templates
-            ],
-            selected_id,
-        )
-        with self._commands:
-            self._save_settings(
-                replace(
-                    self.settings,
-                    prompt_templates=library.templates,
-                    selected_prompt_template=selected_id,
-                )
-            )
-
-    def default_templates(self):
-        return [asdict(item) for item in default_prompt_templates()]
-
-    def set_appearance(self, mode):
-        with self._lock:
-            appearance = replace(self.appearance, mode=mode)
-            appearance.save(self.appearance_path)
-            self.appearance = appearance
-            self._emit("appearance", mode)
-
-    def configure_window(self, close_to_tray):
-        """Persist a presentation preference; never changes recording lifecycle."""
-        with self._lock:
-            appearance = replace(self.appearance, close_to_tray=close_to_tray)
-            appearance.save(self.appearance_path)
-            self.appearance = appearance
-            self._emit("configuration", self.configuration())
-
     def close(self):
+        # The protocol's shutdown and the process exit both close; only the first one waits.
         with self._commands:
+            if self._closed:
+                return
             self._closing = True
         self.stop()
         self.models.close()
         self.chat.close()
         self.wait()
-        # Never hold the service lock while joining a worker that publishes events.
-        if self.worker and self.worker.running:
-            self.worker.close(drain=False)
-            self.worker.wait()
-        if self.translation_worker:
-            self.translation_worker.close()
         with self._commands:
             self._retire()
+        with self._lock:
+            draining = [worker for worker, _ in self._background.values()]
+        # Exit waits only briefly. A summary still waiting on its model is abandoned without
+        # moving its checkpoint, so it resumes from the same place next time.
+        deadline = monotonic() + SHUTDOWN_SUMMARY_SECONDS
+        for worker in draining:
+            worker.close(drain=False)
+        for worker in draining:
+            worker.wait(max(0.0, deadline - monotonic()))
+        if self.translation_worker:
+            self.translation_worker.close()
         close_runtime = getattr(self.runtime, "close", None)
         if close_runtime is not None:
             close_runtime()
+        self._closed = True

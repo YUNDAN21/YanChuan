@@ -70,7 +70,13 @@ def main():
             "silent": True,
             "device_opened": False,
             "sessions": 2,
-            "captions": snapshot["captions"],
+            # Counts and timing only: --file may be a real meeting, so its words stay out.
+            "captions": {
+                "count": len(snapshot["captions"]),
+                "characters": sum(len(item["text"]) for item in snapshot["captions"]),
+                "first_start_seconds": min(item["start_seconds"] for item in snapshot["captions"]),
+                "last_start_seconds": max(item["start_seconds"] for item in snapshot["captions"]),
+            },
             "model": status,
             "event_count": len(events),
         }

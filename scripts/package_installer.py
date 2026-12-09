@@ -6,7 +6,7 @@ import re
 import subprocess
 from pathlib import Path
 
-from package_desktop import audit_release, local_secrets
+from package_desktop import MANIFEST, audit_release, local_secrets
 
 
 def nsis_string(value):
@@ -18,7 +18,7 @@ def nsis_string(value):
 
 def verified_payload(package, secrets):
     package = package.resolve()
-    manifest = json.loads((package / "release-manifest.json").read_text("utf-8"))
+    manifest = json.loads((package / MANIFEST).read_text("utf-8"))
     marker = json.loads((package / "yanchuan.runtime.json").read_text("utf-8"))
     if marker.get("native_runtime") != "backend/native/crispasr.dll":
         raise ValueError("Installer requires the native Vulkan release")
@@ -29,9 +29,7 @@ def verified_payload(package, secrets):
     expected = {
         item["path"]: {"path": item["path"], "bytes": item["bytes"]} for item in manifest["files"]
     }
-    actual = {
-        item["path"]: item for item in audited["files"] if item["path"] != "release-manifest.json"
-    }
+    actual = {item["path"]: item for item in audited["files"] if item["path"] != MANIFEST}
     if actual != expected:
         raise ValueError("Payload differs from its release manifest")
     return marker, audited

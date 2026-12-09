@@ -70,7 +70,7 @@
 
 ## 事件与生命周期
 
-- `state`：idle / preparing / recording / draining / summarizing / ended / error，附带 mode 和 active。同一时刻只有一个转写任务。
+- `state`：idle / preparing / recording / draining / ended / error，附带 mode 和 active。同一时刻只有一个转写任务。转写结束即释放会话，最后一段总结在后台继续，进度以 `summary.busy` 报告；此时可开始新会议或打开其他会议，未完成的总结只写入所属会议，重新打开该会议时继续报告进度。总结进行中的会议不能删除。退出时最多等待数秒，未完成的总结不推进检查点，下次从原处继续。识别速度低于实时时，内存中的 90 秒采集缓冲之外的音频从临时文件补读：录音期间整段 16 kHz PCM（约 115 MB/小时）写入系统临时目录，以关闭即删除方式打开，会话结束或进程退出时移除，不属于保存录音。停止后 `draining` 会继续识别完剩余部分。临时文件不可写时，录音同样不会中止：跳过已丢失的音频（以静音补齐，后续时间戳不变），发出一条 `error` 提示后继续转写。CPU 推理线程为逻辑处理器数的一半（4–8），GPU 为 4。
 - `session.source`：`source` 为实际音源，`requested_source` 为待切换音源（无请求时 null），`switching` 为切换状态，失败时附 `error`。按事件所属 session_id 应用，完成事件可能早于请求响应。快照中以 `audio_source` 提供同样的状态字段。
 - `progress`：核心启动阶段、状态及秒数；`file.progress`：已处理秒数与块数。
 - `meeting.loaded`：元数据、目录、完整转写和总结；`transcript`：新增确认记录。
@@ -90,6 +90,15 @@
 
 会议与文件任务持续投影字幕短行；开启悬浮字幕订阅后才提交对应翻译，关闭订阅会作废尚未完成的结果。独立字幕任务按字幕偏好直接翻译。前端重连后重新订阅，双语模式在新译文等待期间显示新原文；仅译文模式不回退显示原文。
 
+后端日志（`data/desktop-backend/stderr.log`）为每次转写记录以下诊断行，均不含转写正文：
+
+- `recognizer model=… device=… threads=… logical_processors=…`：加载识别模型时。
+- `session started mode=… source=… language=…`、`session ended mode=… result=completed|cancelled|error after=…s entries=…`：会话开始与结束。
+- `session failed mode=… code=… type=… after=…s message=…`：会话失败；消息与界面提示相同，已去除 API 密钥。
+- `recognition lag=…s speed=…x`：每分钟一次，speed 低于 1.0 表示跟不上实时。
+- `recognition fell behind the capture buffer at=…s skipped=…s`：发生跳过时。
+- `capture ended audio=…s recognized=…s lag=…s skipped=…s`：采集结束时。
+
 ## 聊天历史压缩与会议查阅
 
 点击问答输入框的上下文圆环，可查看固定上下文、聊天历史和原文规模，执行“保存并压缩”，查看聊天摘要或恢复完整历史。手动会议时间范围设置及接口已删除。
@@ -104,7 +113,7 @@
 
 该循环使用跨协议 JSON 文字动作契约，复用 Chat Completions / Responses / Anthropic 的现有消息传输，不要求服务支持某家的原生工具调用格式；模型须按提示输出结构化 JSON。解析失败有明确错误，不把工具指令当回答显示。只允许会议只读工具，无文件路径、Shell 或外部网络工具。
 
-`chat.updated` 除消息和 context 外，还包含 activity、activity_request_id，显示搜索、读取、遍历进度及回查状态。前端只为当前会议的待处理请求更新状态。`chat.cancel` 同时停止当前查阅的后续模型请求，丢弃正在等待的迟到结果；切换会议后结果仍归属原会议。
+`chat.updated` 除消息和 context 外，还包含 activity、activity_request_id。请求进行中的搜索、读取、遍历进度、回查状态和已等待秒数改由 `chat.activity` 发送，只含 `meeting_id`、`request_id` 和 `activity`，不重发聊天记录。前端只为当前会议的待处理请求更新状态。`chat.cancel` 同时停止当前查阅的后续模型请求，丢弃正在等待的迟到结果；切换会议后结果仍归属原会议。
 
 `chat.usage` 返回 meeting_tokens（索引）、history_tokens、question_tokens、source_tokens（完整本地原文规模）、tool_tokens（查阅预留）、retrieval_mode、can_compress、compressed 等。完整原文不计入固定上下文，每次实际模型请求另做输入预算检查。容量仍按 token 估算，默认预留回答 4096、查阅 2048；超限提示压缩聊天历史或提高模型容量。
 
@@ -186,6 +195,6 @@ SQLite `chat_message` 表按需创建，不改已有转写和总结。消息包�
 WinUI 的“API 配置”中点击“获取模型列表”，随后在模型框选择或输入关键词筛选；仍可手动填写模型 ID。修改地址、密钥、协议或切换配置会清空旧列表，并忽略旧请求的迟到结果。获取失败/列表为空时显示原因，已填写的模型保留；仅“保存并使用”持久化草稿。
 会议问答的用量接口会按实际策略返回 `retrieval_mode`：`false` 表示完整会议原文与聊天历史能在配置容量及回答预留内一次提交；`true` 表示需要按需查阅。没有独立的会议时长或 32k 原文门槛。`chat.send` 返回的 `estimated_tokens` 与同一问题的 `chat.usage` 一致；`tool_tokens` 在完整提交时为 0。
 
-问答/历史压缩默认 180 秒任务时限，期间 `chat.updated` 带当前阶段与已等待秒数；超时保存失败状态，可以重新发送，原记录和总结检查点保留。API 日志位于应用数据目录的 `data/desktop-backend/stderr.log`，新增请求阶段、耗时、正文块计数及 token 数字，不包含请求或响应正文。
+问答/历史压缩默认 180 秒任务时限，期间 `chat.activity` 带当前阶段与已等待秒数；超时保存失败状态，可以重新发送，原记录和总结检查点保留。API 日志位于应用数据目录的 `data/desktop-backend/stderr.log`，新增请求阶段、耗时、正文块计数及 token 数字，不包含请求或响应正文。
 
 本地 Agent 的诊断日志使用同一请求 ID 串起问答阶段、CLI 类型、首次正文耗时、总耗时、增量数、退出码及失败类别。言川只记录诊断字段，CLI stderr 用于本地归类错误。

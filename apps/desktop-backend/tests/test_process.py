@@ -104,6 +104,38 @@ def test_chat_configuration_partial_updates_roundtrip(tmp_path):
     assert configuration["chat_context_tokens"] == 8192
 
 
+def test_lost_output_stops_capture_without_waiting_for_input(tmp_path):
+    stopped = threading.Event()
+
+    class Service(DesktopService):
+        def stop(self, **kwargs):
+            stopped.set()
+            super().stop(**kwargs)
+
+    class Closed:
+        def write(self, text):
+            raise OSError("pipe closed")
+
+        def flush(self):
+            pass
+
+    class Input:
+        def __iter__(self):
+            yield '{"id":1,"method":"snapshot"}\n'
+            assert stopped.wait(3), "capture kept running with nobody reading its output"
+            yield '{"id":2,"method":"snapshot"}\n'
+            raise AssertionError("requests continued after the output channel closed")
+
+    done = threading.Event()
+
+    def run():
+        serve(Input(), Closed(), tmp_path, service_factory=Service)
+        done.set()
+
+    threading.Thread(target=run, daemon=True).start()
+    assert done.wait(10)
+
+
 def test_eof_closes_library_and_invalid_input_survives(tmp_path):
     instances = []
 

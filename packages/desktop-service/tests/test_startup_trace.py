@@ -3,11 +3,25 @@ import threading
 
 import numpy as np
 from livecaptions_audio.session import SessionRunner
-from livecaptions_service.startup_trace import StartupTrace
+from livecaptions_service.startup_trace import StartupTrace, rotate_log
 
 from livecaptions_asr import AudioData, EnergySegmenter, Recognizer
 from livecaptions_asr.domain import EngineStatus, Recognition
 from livecaptions_asr.startup import StartupEvent
+
+
+def test_oversized_log_keeps_one_older_generation(tmp_path):
+    path = tmp_path / "startup.jsonl"
+    rotate_log(path, limit=10)  # a missing log is fine
+    path.write_text("x" * 11, "utf-8")
+    rotate_log(path, limit=10)
+    assert not path.exists() and (tmp_path / "startup.jsonl.1").read_text("utf-8") == "x" * 11
+    path.write_text("y" * 5, "utf-8")
+    rotate_log(path, limit=10)
+    assert path.read_text("utf-8") == "y" * 5
+    path.write_text("z" * 20, "utf-8")
+    rotate_log(path, limit=10)
+    assert (tmp_path / "startup.jsonl.1").read_text("utf-8") == "z" * 20
 
 
 def test_trace_appends_attempts_and_finishes_at_recording_once(tmp_path):

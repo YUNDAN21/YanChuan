@@ -4,6 +4,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 from livecaptions_meetings import ApiProfile
+from livecaptions_meetings.http_transport import USER_AGENT
 from livecaptions_service.translation import ApiTranslator
 
 
@@ -62,7 +63,7 @@ def test_translation_uses_existing_wire_protocol_without_meeting_prompt(protocol
         )
         assert translator.translate("こんにちは。", "Japanese", "en") == "Hello."
         path, headers, body = requests[0]
-        assert headers["User-Agent"] == "YanChuan/0.2.0"
+        assert headers["User-Agent"] == USER_AGENT
         assert headers["Accept"] == "application/json"
         assert path.endswith(
             {

@@ -216,11 +216,22 @@ class ModelManager:
             )
             self._process = process
             self.state = {"state": "downloading", "message": "正在准备下载"}
-            process.start()
-            self._thread = threading.Thread(
-                target=self._observe, args=(process, output), daemon=True
-            )
-            self._thread.start()
+            try:
+                process.start()
+                self._thread = threading.Thread(
+                    target=self._observe, args=(process, output), daemon=True
+                )
+                self._thread.start()
+            except Exception:
+                # Without a running observer nothing would ever leave "downloading".
+                self._process = None
+                if process.is_alive():
+                    process.terminate()
+                    process.join(timeout=2)
+                output.close()
+                self.state = {"state": "failed", "message": "下载进程未能启动，可重试"}
+                self.on_update(dict(self.state))
+                raise
             return dict(self.state)
 
     def _observe(self, process, output):

@@ -107,6 +107,7 @@ public sealed record ChatContextState(
         : Summary.Length > 0 ? "早期聊天已压缩，原记录保留" : "";
 }
 public sealed record ChatPreview(string MeetingId, string RequestId, string Text, long Revision);
+public sealed record ChatActivityUpdate(string MeetingId, string RequestId, string Activity);
 public sealed record ChatConversation(string? MeetingId, List<ChatMessage> Messages, ChatContextState? Context = null, string Activity = "", string ActivityRequestId = "", ChatPreview? Preview = null);
 public sealed record ChatContextUsage(string? MeetingId, long EstimatedTokens, long ReservedTokens,
     long TotalTokens, long ContextTokens, bool OverBudget, long MeetingTokens = 0,

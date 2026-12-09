@@ -4,6 +4,7 @@ import json
 from itertools import chain
 
 from .agent_process import AgentProcessError
+from .http_transport import APPLICATION_VERSION
 
 CODEX_APP_SERVER = [
     "app-server",
@@ -124,7 +125,7 @@ class _CodexRpc:
 
 def initialize_codex(pipe):
     rpc = _CodexRpc(pipe)
-    rpc.call("initialize", {"clientInfo": {"name": "yanchuan", "version": "0.2.0"}})
+    rpc.call("initialize", {"clientInfo": {"name": "yanchuan", "version": APPLICATION_VERSION}})
     rpc.notify("initialized")
     return rpc
 

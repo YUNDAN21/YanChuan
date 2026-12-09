@@ -7,7 +7,7 @@ import pytest
 from livecaptions_meetings import ModelCatalogSettings, SummarySettings, list_api_models
 from livecaptions_meetings.chat import ChatCoordinator
 from livecaptions_meetings.client import create_summary_client
-from livecaptions_meetings.http_transport import ProviderHttpError
+from livecaptions_meetings.http_transport import USER_AGENT, ProviderHttpError
 from livecaptions_meetings.model_catalog import ModelCatalogError
 from livecaptions_meetings.store import MeetingStore
 
@@ -22,6 +22,9 @@ def provider(status, content_type):
 
         def do_GET(self):
             requests.append(dict(self.headers))
+            # Read the body first: on Windows, closing with unread request bytes sends a reset
+            # that can reach the client before the response and turn it into a network error.
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
             # A fixture gateway rejects unidentified Python clients.
             identity_ok = self.headers.get("User-Agent", "").startswith("YanChuan/")
             self.send_response(status if identity_ok else 403)
@@ -63,7 +66,7 @@ def test_safe_http_classification_for_all_operations(operation, status, content_
                 client.chat([{"role": "user", "content": "fixture"}])
         assert "private-key" not in str(caught.value)
         assert len(requests) == 1
-        assert requests[0]["User-Agent"] == "YanChuan/0.2.0"
+        assert requests[0]["User-Agent"] == USER_AGENT
         assert requests[0]["Authorization"] == "Bearer private-key"
 
 

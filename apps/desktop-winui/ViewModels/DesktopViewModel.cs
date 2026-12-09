@@ -103,7 +103,10 @@ public sealed class DesktopViewModel : INotifyPropertyChanged
 
     public async Task OpenAsync(MeetingItem item)
     {
-        LoadMeeting(WireJson.Read<MeetingData>(await Backend.CallAsync("meetings.open", new { item.Directory })));
+        var meeting = WireJson.Read<MeetingData>(await Backend.CallAsync("meetings.open", new { item.Directory }));
+        // The backend sends meeting.loaded before this response, so the meeting is normally on
+        // screen already; loading it again would rebuild every list and refetch the chat.
+        if (meeting.Metadata.Id != MeetingId || meeting.Directory != Directory) LoadMeeting(meeting);
     }
 
     public async Task SetSourceAsync(string source)
@@ -240,6 +243,12 @@ public sealed class DesktopViewModel : INotifyPropertyChanged
                 break;
             case "meeting.deleted": ApplyDeletion(WireJson.Read<DeletedMeeting>(value.Payload)); break;
             case "chat.updated": LoadChat(WireJson.Read<ChatConversation>(value.Payload)); break;
+            case "chat.activity":
+                // Progress text only; the message list is unchanged and not resent.
+                var activity = WireJson.Read<ChatActivityUpdate>(value.Payload);
+                if (activity.MeetingId == MeetingId && AwaitingAnswer(activity.RequestId))
+                    ChatActivity = activity.Activity;
+                break;
             case "chat.preview":
                 if (ApplyChatPreview(WireJson.Read<ChatPreview>(value.Payload)))
                     Changed?.Invoke("chat.preview");
@@ -272,7 +281,10 @@ public sealed class DesktopViewModel : INotifyPropertyChanged
             case "translation.reset": Translations.Clear(); TranslationStatus = ""; break;
             case "translation.status": TranslationStatus = value.Payload.GetString() ?? ""; break;
             case "summary.summary":
-                Summaries.Add(WireJson.Read<SummaryEntry>(value.Payload)); SummaryStatus = "总结已保存"; break;
+                // A snapshot loaded just before may already hold this summary.
+                var summary = WireJson.Read<SummaryEntry>(value.Payload);
+                if (Summaries.All(item => item.Id != summary.Id)) Summaries.Add(summary);
+                SummaryStatus = "总结已保存"; break;
             case "summary.busy": SummaryBusy = value.Payload.GetBoolean();
                 if (SummaryBusy) SummaryStatus = "正在总结…"; break;
             case "summary.error": SummaryStatus = value.Payload.GetString() ?? "总结失败"; break;
@@ -356,7 +368,7 @@ public sealed class DesktopViewModel : INotifyPropertyChanged
     private static string StateLabel(string state) => state switch
     {
         "idle" => "就绪 · 本地识别，自动保存", "preparing" => "正在准备识别模型…",
-        "recording" => "正在转写", "draining" => "正在收齐尾句…", "summarizing" => "正在整理最后一段…",
+        "recording" => "正在转写", "draining" => "正在收齐尾句…",
         "ended" => "本次转写已结束", "error" => "转写已停止，请查看提示", _ => state,
     };
 

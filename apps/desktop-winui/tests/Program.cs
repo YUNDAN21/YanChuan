@@ -33,12 +33,21 @@ ThemeCache.Write(themeCache, "blue");
 Check(ThemeCache.Read(themeCache) == "light", "Invalid theme reached the cache");
 File.WriteAllText(themeCache, "garbage");
 Check(ThemeCache.Read(themeCache) is null, "Corrupt theme cache was trusted");
+var backendLog = Path.Combine(bundle, "stderr.log");
+File.WriteAllBytes(backendLog, new byte[BackendClient.LogLimitBytes + 1]);
+BackendClient.RotateLog(backendLog);
+Check(!File.Exists(backendLog) && new FileInfo(backendLog + ".1").Length == BackendClient.LogLimitBytes + 1,
+    "Oversized backend log was not rotated");
+File.WriteAllText(backendLog, "small");
+BackendClient.RotateLog(backendLog);
+Check(File.ReadAllText(backendLog) == "small", "A small backend log was rotated");
 Check(Path.GetFullPath(brandingRoot).StartsWith(Path.GetFullPath(Path.GetTempPath()), StringComparison.OrdinalIgnoreCase),
     "Temporary branding fixture escaped its workspace");
 Directory.Delete(brandingRoot, recursive: true);
 MarkdownChecks.Run(Path.Combine(Path.GetTempPath(), "livecaptions-markdown-checks"));
 await SourceSwitchChecks.RunAsync();
 MeetingListChecks.Run();
+await OpenMeetingChecks.RunAsync();
 await WindowLifetimeChecks.RunAsync();
 var contextUsage = new ChatContextUsage("m", 4000, 4096, 8096, 8192, false);
 Check(contextUsage.Percent > 98 && contextUsage.Percent < 99, "Context ring ratio omitted output reserve");
@@ -289,6 +298,14 @@ await using (var client = new BackendClient(root, temporary))
     var reconnect = await client.ConnectAsync();
     Check(!reconnect.Snapshot.Active, "Reconnect must not auto-record");
 }
+// A silent backend fails the request instead of waiting forever, and disposal still ends it.
+var timedOut = new BackendClient(root, temporary, callTimeout: TimeSpan.FromMilliseconds(1));
+try
+{
+    try { await timedOut.ConnectAsync(); throw new Exception("Expected a request timeout"); }
+    catch (TimeoutException error) { Check(error.Message.Contains("没有响应"), "Timeout message missing"); }
+}
+finally { await timedOut.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(90)); }
 Console.WriteLine("PASS: real C# / Python process, correlation, UTF8, draft isolation, events, semantic layout, restart and reconnect");
 
 sealed class MeetingBackend : IBackendClient

@@ -4,9 +4,70 @@ import threading
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
+from livecaptions_audio import wasapi
 from livecaptions_audio.session import SessionRunner
 
-from livecaptions_asr.domain import AudioData
+from livecaptions_asr.domain import ASRError, AudioData
+
+
+def test_timed_out_stop_is_not_retried_during_cleanup():
+    calls, stop = [], threading.Event()
+
+    class Capture:
+        def start(self):
+            stop.set()
+
+        def heartbeat(self):
+            pass
+
+        def status(self):
+            return {"state": "recording", "duration_seconds": 0}
+
+        def request_stop(self):
+            pass
+
+        def stop(self):
+            calls.append(1)
+            raise ASRError("capture_unavailable", "音频设备结束超时。")
+
+    stream = SimpleNamespace(closed=False, cancel=lambda: None)
+    runner = SessionRunner(
+        SimpleNamespace(prepare=lambda: None, create_stream=lambda **kw: stream),
+        lambda: None,
+        Capture,
+    )
+    with pytest.raises(ASRError):
+        runner.run("auto", stop, threading.Event(), lambda _: None, lambda _: None)
+    assert calls == [1]
+
+
+def test_thread_start_failure_does_not_keep_the_device_busy(monkeypatch):
+    monkeypatch.setattr(wasapi, "_OWNERS", [])
+    failed = wasapi.WasapiRecording("system", None, None, None)
+
+    def unavailable():
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(failed.thread, "start", unavailable)
+    with pytest.raises(RuntimeError):
+        failed.start()
+    assert wasapi._OWNERS == []
+
+
+def test_new_recording_waits_for_unfinished_device_teardown(monkeypatch):
+    monkeypatch.setattr(wasapi, "_OWNERS", [])
+    stuck = wasapi.WasapiRecording("system", None, None, None)
+    wasapi._OWNERS.append(stuck)
+    fresh = wasapi.WasapiRecording("system", None, None, None)
+    with pytest.raises(ASRError) as error:
+        fresh.start()
+    assert error.value.code == "capture_busy"
+    assert not fresh.thread.is_alive()
+    stuck.done_event.set()
+    with wasapi._OWNERS_LOCK:
+        wasapi._OWNERS[:] = [o for o in wasapi._OWNERS if not o.done_event.is_set()]
+    assert wasapi._OWNERS == []
 
 
 def test_stop_signals_device_while_inference_is_blocked():

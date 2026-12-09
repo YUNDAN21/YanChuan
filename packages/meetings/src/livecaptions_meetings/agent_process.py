@@ -154,9 +154,11 @@ def agent_process(command, label, *, timeout, cancelled=None):
         raise InterruptedError()
     startup = {}
     if os.name == "nt":
-        # Keep Windows from allocating a console host for a pipe-only CLI.
+        # Give the CLI a console without a window. Its own children (plugin MCP servers and
+        # sidecars, hooks) inherit it; with no console at all, each of them opened a visible
+        # console window of its own.
         startup = {
-            "creationflags": subprocess.DETACHED_PROCESS,
+            "creationflags": subprocess.CREATE_NO_WINDOW,
             "startupinfo": subprocess.STARTUPINFO(
                 dwFlags=subprocess.STARTF_USESHOWWINDOW, wShowWindow=subprocess.SW_HIDE
             ),

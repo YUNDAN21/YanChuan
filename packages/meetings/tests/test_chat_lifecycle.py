@@ -1,9 +1,93 @@
+import sqlite3
 import threading
 
 import pytest
 from livecaptions_meetings import ChatCoordinator, MeetingStore
+from livecaptions_meetings.chat import ChatHistory
+from livecaptions_meetings.chat_context import ChatContextStore
 from test_chat import Client, wait
 from test_chat_compression import Compressor, seed
+
+
+def test_progress_updates_carry_activity_without_resending_history(tmp_path):
+    store = MeetingStore.create(tmp_path, "进度")
+    updates, activities, release = [], [], threading.Event()
+    coordinator = ChatCoordinator(on_update=updates.append, on_activity=activities.append)
+
+    def answer(messages, cancel, progress):
+        progress("正在搜索会议原文…")
+        assert release.wait(3)
+        return "回答"
+
+    try:
+        request = coordinator.send(
+            store.directory, store.context_snapshot(), "问题", Client(), answer=answer
+        )
+        wait(lambda: bool(activities))
+        assert activities[0] == {
+            "meeting_id": store.metadata["id"],
+            "request_id": request["request_id"],
+            "activity": "正在搜索会议原文…",
+        }
+        published = len(updates)
+        release.set()
+        wait(lambda: not coordinator._workers)
+        # Progress never resent the history; only the start and the final state did.
+        assert published == 1
+        assert [m["status"] for m in updates[-1]["messages"]] == ["completed", "completed"]
+    finally:
+        release.set()
+        coordinator.close()
+        store.close()
+
+
+@pytest.mark.parametrize("kind", ["answer", "compression"])
+def test_unsaved_result_releases_meeting_and_recovers_pending_row(tmp_path, monkeypatch, kind):
+    store = MeetingStore.create(tmp_path, "写库失败")
+    updates = []
+    coordinator = ChatCoordinator(on_update=updates.append)
+    owner = ChatContextStore if kind == "compression" else ChatHistory
+    original, failures = owner.finish, []
+
+    def fail_once(self, *args, **kwargs):
+        if not failures:
+            failures.append(args[0])
+            raise sqlite3.OperationalError("disk I/O error")
+        return original(self, *args, **kwargs)
+
+    if kind == "compression":
+        seed(store.directory)
+
+    def submit():
+        if kind == "compression":
+            return coordinator.compress(store.directory, store.metadata["id"], Compressor())
+        return coordinator.send(store.directory, store.context_snapshot(), "问题", Client())
+
+    def state():
+        if kind == "compression":
+            return coordinator.context(store.directory)["status"]
+        return coordinator.list(store.directory)[-1].status
+
+    monkeypatch.setattr(owner, "finish", fail_once)
+    try:
+        request = submit()
+        wait(lambda: not coordinator._workers)
+        assert failures == [request["request_id"]]
+        assert store.metadata["id"] not in coordinator._active
+        published = updates[-1]
+        if kind == "compression":
+            assert published["context"]["status"] == "interrupted"
+        else:
+            assistant = [m for m in published["messages"] if m["role"] == "assistant"][-1]
+            assert assistant["status"] == "failed" and assistant["error"]
+        # The next access recovers the orphaned row instead of leaving the meeting busy.
+        assert state() == "interrupted"
+        submit()
+        wait(lambda: not coordinator._workers)
+        assert state() == "completed"
+    finally:
+        coordinator.close()
+        store.close()
 
 
 @pytest.mark.parametrize("kind", ["answer", "compression"])

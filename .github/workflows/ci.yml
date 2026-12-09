@@ -1,0 +1,40 @@
+name: Windows CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: '0.12.16'
+      - name: Sync Python projects
+        shell: powershell
+        run: |
+          # audio-capture has a lockfile and no dev group. Its suite uses desktop-service's pytest.
+          $projects = @('.', 'packages/meetings', 'packages/desktop-service', 'packages/translation', 'packages/audio-capture', 'apps/desktop-backend', 'apps/asr-test')
+          foreach ($project in $projects) {
+            if (-not (Test-Path -LiteralPath (Join-Path $project 'uv.lock') -PathType Leaf)) {
+              throw "Missing uv.lock for $project"
+            }
+            uv sync --locked --project $project --python 3.12
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.x'
+      - name: Run test suites
+        shell: powershell
+        # All suites run. Model and device tests use fixtures or stubs, and download tests use loopback.
+        run: powershell -ExecutionPolicy Bypass -File scripts/test_all.ps1

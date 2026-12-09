@@ -34,11 +34,24 @@ STAGE_LABELS = {
 }
 
 
+LOG_LIMIT_BYTES = 2 * 1024 * 1024
+
+
+def rotate_log(path: Path, limit=LOG_LIMIT_BYTES):
+    """Keep the current log and one older generation instead of growing forever."""
+    try:
+        if path.stat().st_size > limit:
+            path.replace(path.with_name(path.name + ".1"))
+    except OSError:
+        pass
+
+
 class StartupTrace:
     """One ID per start attempt. Total ends at device-ready, before transcription."""
 
     def __init__(self, path: Path, observer: StartupObserver):
         self.path, self.observer = path, observer
+        rotate_log(path)
         self.id = uuid4().hex
         self.started = perf_counter()
         self.finished = False

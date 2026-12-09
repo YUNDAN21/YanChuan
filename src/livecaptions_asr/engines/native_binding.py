@@ -8,6 +8,18 @@ from pathlib import Path
 from ..domain import ASRError
 
 _OPEN_LOCK = threading.Lock()  # upstream GPU preference is process-global
+# ctypes never unloads a DLL and GGML may load backends from the folder later, so each folder
+# stays registered for the process lifetime; one registration per folder keeps model switches
+# and failed loads from accumulating duplicates.
+_DLL_DIRECTORIES = {}
+_DLL_DIRECTORY_LOCK = threading.Lock()
+
+
+def _register_dll_directory(directory):
+    with _DLL_DIRECTORY_LOCK:
+        if directory not in _DLL_DIRECTORIES:
+            _DLL_DIRECTORIES[directory] = os.add_dll_directory(directory)
+        return _DLL_DIRECTORIES[directory]
 
 
 class OpenParams(C.Structure):
@@ -26,12 +38,11 @@ class OpenParams(C.Structure):
 
 class NativeBinding:
     def __init__(self, path: Path):
-        self._directory = None
         if not path.is_file():
             raise ASRError("native_library_missing", "找不到原生识别运行库。")
         try:
             if os.name == "nt":
-                self._directory = os.add_dll_directory(str(path.resolve().parent))
+                _register_dll_directory(str(path.resolve().parent))
             self.lib = C.CDLL(str(path.resolve()))
             self.base = C.CDLL(str(path.resolve().with_name("ggml-base.dll")))
             self.registry = C.CDLL(str(path.resolve().with_name("ggml.dll")))

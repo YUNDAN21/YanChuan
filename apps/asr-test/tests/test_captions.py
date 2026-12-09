@@ -63,6 +63,7 @@ class ManualCapture:
         self.opened = False
         self.samples = np.full(160000, 0.1, dtype=np.float32)
         self.archive = None
+        self.stop_signaled = threading.Event()
 
     def start(self):
         self.state = "recording"
@@ -83,8 +84,12 @@ class ManualCapture:
     def heartbeat(self):
         pass
 
-    def stop(self):
+    def request_stop(self):
         self.state = "stopped"
+        self.stop_signaled.set()
+
+    def stop(self):
+        self.request_stop()
         self.flush_to(self.available)
         if self.archive:
             self.archive.finish()
@@ -115,6 +120,18 @@ class FakeASR:
             None,
             Timing(inference_seconds=0.01),
         )
+
+
+class BlockingASR(FakeASR):
+    def __init__(self):
+        super().__init__()
+        self.entered = threading.Event()
+        self.release = threading.Event()
+
+    def recognize(self, audio, language, context):
+        self.entered.set()
+        assert self.release.wait(5)
+        return super().recognize(audio, language, context)
 
 
 def make_service(tmp_path, asr=None, *, segmenter_factory=None):
@@ -221,6 +238,59 @@ def test_partial_is_visible_before_stop_and_tail_replaces_it(tmp_path):
         assert result["revision"] > partial["revision"]
         assert result["audio_available"] and not recordings.active()
     finally:
+        service.close()
+
+
+def test_stop_signals_device_during_inference_and_drains_tail(tmp_path):
+    asr = BlockingASR()
+    service, recordings, capture = make_service(tmp_path, asr)
+    try:
+        session = service.find(service.start("system", None, None, save_audio=True)["id"])
+        assert asr.entered.wait(5)
+        capture.available = 2.05
+
+        service.stop(session.id)
+        assert capture.stop_signaled.wait(1), "Device stop must not wait for inference"
+        assert capture.state == "stopped" and not session.done.is_set()
+        asr.release.set()
+
+        assert session.done.wait(5)
+        result = session.snapshot()
+        assert result["state"] == "stopped" and not recordings.active()
+        assert result["processed_seconds"] == result["duration_seconds"] == 2.05
+        assert result["segments"][-1]["final"]
+        assert result["segments"][-1]["end_seconds"] == 2.05
+        assert result["semantic_sections"][-1]["end_seconds"] == 2.05
+        assert session.audio.closed and session.audio.frames == 32800
+        assert (session.audio.directory / "sentence-000000.wav").is_file()
+    finally:
+        asr.release.set()
+        service.close()
+
+
+def test_cancel_signals_device_during_inference_and_keeps_saved_audio(tmp_path):
+    asr = BlockingASR()
+    service, recordings, capture = make_service(tmp_path, asr)
+    try:
+        session = service.find(service.start("system", None, None, save_audio=True)["id"])
+        assert asr.entered.wait(5)
+        capture.available = 2.05
+
+        service.stop(session.id, cancel=True)
+        assert capture.stop_signaled.wait(1), "Device cancel must not wait for inference"
+        assert capture.state == "stopped" and not session.done.is_set()
+        asr.release.set()
+
+        assert session.done.wait(5)
+        result = session.snapshot()
+        assert result["state"] == "stopped" and not recordings.active()
+        assert asr.calls == 1
+        assert result["processed_seconds"] < result["duration_seconds"] == 2.05
+        assert all(not segment["final"] for segment in result["segments"])
+        assert result["semantic_sections"] == []
+        assert session.audio.closed and session.audio.frames == 32800
+    finally:
+        asr.release.set()
         service.close()
 
 
