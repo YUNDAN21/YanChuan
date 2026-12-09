@@ -16,6 +16,9 @@ members = [
     "crates/lc-capture",
     "crates/lc-capture-wasapi",
     "crates/lc-tools",
+    "crates/lc-meetings",
+    "crates/lc-service",
+    "crates/lc-backend",
 ]
 
 [workspace.package]
@@ -38,6 +41,8 @@ lc-asr-segment = { path = "crates/lc-asr-segment" }
 lc-asr-pipeline = { path = "crates/lc-asr-pipeline" }
 lc-capture = { path = "crates/lc-capture" }
 lc-capture-wasapi = { path = "crates/lc-capture-wasapi" }
+lc-meetings = { path = "crates/lc-meetings" }
+lc-service = { path = "crates/lc-service" }
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-31"] }
 rustfft = "6.4.1"
 claxon = "0.4.3"
@@ -57,7 +62,11 @@ windows = { version = "=0.62.2", features = [
 ] }
 windows-sys = { version = "=0.61.2", features = [
     "Win32_Foundation",
+    "Win32_Networking_WinHttp",
+    "Win32_Security",
     "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_IO",
     "Win32_System_Diagnostics_Debug",
     "Win32_System_LibraryLoader",
     "Win32_System_ProcessStatus",
@@ -68,6 +77,9 @@ serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision
 thiserror = "2"
 parking_lot = "*"
 crossbeam-channel = "*"
+rusqlite = { version = "=0.43.0", features = ["bundled"] }
+uuid = { version = "1", features = ["v4"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

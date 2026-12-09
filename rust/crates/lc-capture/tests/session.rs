@@ -9,7 +9,7 @@ use std::time::Duration;
 use crossbeam_channel::{Receiver, Sender, bounded};
 use lc_asr_core::{
     AsrError, AudioData, EventStream, LiveRecognizer, Result, Segment, Sentence, StartupObserver,
-    StartupState, StreamEvent, StreamEventKind, WindowSegmenter,
+    StartupState, StartupTimer, StreamEvent, StreamEventKind, WindowSegmenter,
 };
 use lc_capture::{
     Capture, CaptureState, CaptureStatus, ClosableCapture, SessionCallbacks, SessionRunner,
@@ -764,4 +764,63 @@ fn active_capture_without_switching_reports_unsupported_source_change() {
             }),
         )
         .unwrap();
+}
+
+#[test]
+fn test_startup_observer_is_forwarded_to_both_factories_for_each_run() {
+    let capture = Arc::new(CaptureDouble::new(0.0, true));
+    let segmenter_closed = Arc::new(AtomicBool::new(false));
+    let capture_factory = capture.clone();
+    let runner = SessionRunner::new_with_startup_observer(
+        Arc::new(RecognizerDouble::new(&capture)),
+        move |observer| {
+            StartupTimer::new(observer).emit("segmenter_factory", StartupState::Reused, 0.0);
+            Ok(Box::new(FakeSegmenter {
+                closed: segmenter_closed.clone(),
+            }))
+        },
+        move |observer| {
+            StartupTimer::new(observer).emit("capture_factory", StartupState::Reused, 0.0);
+            Ok(capture_factory.clone())
+        },
+    );
+    for _ in 0..2 {
+        let trace = Mutex::new(Vec::new());
+        let observer = |event| trace.lock().push(event);
+        let mut events = |_| {};
+        let mut state = |_| {};
+        let mut callbacks = SessionCallbacks::new(&mut events, &mut state);
+        callbacks.on_progress = Some(&observer);
+        runner
+            .run(
+                "auto",
+                &StopSignal::default(),
+                &StopSignal::default(),
+                callbacks,
+            )
+            .unwrap();
+
+        let trace = trace.into_inner();
+        for (stage, factory) in [
+            ("segmentation_prepare", "segmenter_factory"),
+            ("stream_setup", "capture_factory"),
+        ] {
+            let started = trace
+                .iter()
+                .position(|event| event.stage == stage && event.state == StartupState::Started)
+                .unwrap();
+            let observed = trace
+                .iter()
+                .position(|event| event.stage == factory)
+                .unwrap();
+            let completed = trace
+                .iter()
+                .position(|event| event.stage == stage && event.state == StartupState::Completed)
+                .unwrap();
+            assert!(
+                started < observed && observed < completed,
+                "{stage}: {trace:?}"
+            );
+        }
+    }
 }

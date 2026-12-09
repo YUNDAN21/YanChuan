@@ -1,0 +1,25 @@
+[package]
+name = "lc-backend"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "yanchuan-backend"
+path = "src/main.rs"
+
+[dependencies]
+lc-service.workspace = true
+lc-meetings.workspace = true
+lc-asr-core.workspace = true
+lc-capture.workspace = true
+lc-pycompat.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
+parking_lot.workspace = true
+crossbeam-channel.workspace = true
+windows-sys.workspace = true

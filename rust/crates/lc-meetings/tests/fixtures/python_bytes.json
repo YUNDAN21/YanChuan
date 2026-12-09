@@ -1,0 +1,8 @@
+{
+  "metadata": "{\r\n  \"id\": \"0123456789abcdef0123456789abcdef\",\r\n  \"title\": \"合成会议\",\r\n  \"started_at\": \"2026-12-10T01:23:45.123456+00:00\",\r\n  \"ended_at\": null,\r\n  \"status\": \"preparing\",\r\n  \"summary_cursor\": 0\r\n}",
+  "transcript": "{\"id\": 1, \"source_key\": \"sentence:1\", \"start_seconds\": 0.0, \"end_seconds\": 1.0, \"text\": \"合成原文\"}",
+  "summary": "{\"id\": 1, \"first_entry\": 1, \"last_entry\": 1, \"start_seconds\": 0.0, \"end_seconds\": 1.0, \"text\": \"合成总结\", \"model\": \"example\", \"created_at\": \"2026-12-10T01:23:45.123456+00:00\"}",
+  "summary_error": "{\"id\": 1, \"message\": \"合成错误\", \"created_at\": \"2026-12-10T01:23:45.123456+00:00\"}",
+  "profile": "{\"id\": \"default\", \"name\": \"默认 API\", \"base_url\": \"http://127.0.0.1:1234/v1\", \"model\": \"\", \"api_key\": \"\", \"protocol\": \"chat_completions\", \"connection\": \"http\", \"executable\": \"\"}",
+  "template": "{\"id\": \"general\", \"name\": \"通用整理\", \"prompt\": \"整理\\n保留数字\"}"
+}

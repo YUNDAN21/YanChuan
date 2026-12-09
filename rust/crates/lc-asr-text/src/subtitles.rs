@@ -1,4 +1,5 @@
-use lc_asr_core::{AsrError, Result};
+use lc_asr_core::asr_serde::{Deserialize, Serialize};
+use lc_asr_core::{AsrError, Result, Serializable};
 use lc_pycompat::{is_space, is_word_char, strip};
 
 use crate::matches_ignorecase;
@@ -42,13 +43,16 @@ const OPENERS: &str = "“‘「『（《【([{";
 const ENDING: &str = "。！？!?；;\n";
 const CLAUSE: &str = "，、,:：";
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(crate = "lc_asr_core::asr_serde")]
 pub struct SubtitleCue {
     pub start: usize,
     pub end: usize,
     pub text: String,
     pub boundary: String,
 }
+
+impl Serializable for SubtitleCue {}
 
 pub struct SubtitleSplitter {
     max_units: usize,

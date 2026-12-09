@@ -1,0 +1,4 @@
+{"type": "event", "seq": 1, "session_id": null, "name": "progress", "payload": {"stage": "stream_setup", "state": "completed", "seconds": 1.0}}
+{"type": "response", "id": ["会话", true, {"value": 123456789012345678901234567890}], "result": null}
+{"type": "response", "id": null, "error": {"code": "invalid_request", "message": "无效请求"}}
+{"type": "response", "id": null, "result": {"closed": true}}

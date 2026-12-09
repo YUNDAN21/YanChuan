@@ -34,14 +34,14 @@ impl AudioHost for WasapiHost {
             (eCapture, DeviceKind::Microphone),
             (eRender, DeviceKind::System),
         ] {
-            let default = default_id(&enumerator, flow)?;
+            let default = default_id(&enumerator, flow);
             // SAFETY: This thread has a COM apartment and owns the enumerator and collection.
             let endpoints = unsafe { enumerator.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE) }
                 .map_err(|error| device_error("枚举活动音频端点", error))?;
             // SAFETY: The collection remains valid for this iteration.
             let count = unsafe { endpoints.GetCount() }
                 .map_err(|error| device_error("读取音频端点数量", error))?;
-            for index in 0..count {
+            devices.extend(collect_devices(count, |index| {
                 // SAFETY: The index is within the endpoint collection obtained above.
                 let endpoint = unsafe { endpoints.Item(index) }
                     .map_err(|error| device_error("读取音频端点", error))?;
@@ -51,15 +51,15 @@ impl AudioHost for WasapiHost {
                 let mix = mix_format(&client)?;
                 // SAFETY: The task allocation contains a WAVEFORMATEX header.
                 let format = unsafe { *mix.as_ptr() };
-                devices.push(Device {
+                Ok(Device {
                     default: default.as_deref() == Some(id.as_str()),
                     id,
                     name,
                     kind,
                     sample_rate: format.nSamplesPerSec,
                     channels: format.nChannels,
-                });
-            }
+                })
+            }));
         }
         Ok(devices)
     }
@@ -87,6 +87,16 @@ impl AudioHost for WasapiHost {
         }
         Ok(Box::new(Input::open(device.clone(), channels, callback)?))
     }
+}
+
+fn collect_devices(
+    count: u32,
+    query: impl FnMut(u32) -> io::Result<Device>,
+) -> impl Iterator<Item = Device> {
+    (0..count)
+        .map(query)
+        .filter_map(Result::ok)
+        .filter(|device| device.channels > 0 && device.sample_rate > 0)
 }
 
 pub(crate) struct Apartment;
@@ -121,13 +131,11 @@ pub(crate) fn enumerator() -> io::Result<IMMDeviceEnumerator> {
         .map_err(|error| device_error("创建设备枚举器", error))
 }
 
-fn default_id(enumerator: &IMMDeviceEnumerator, flow: EDataFlow) -> io::Result<Option<String>> {
+fn default_id(enumerator: &IMMDeviceEnumerator, flow: EDataFlow) -> Option<String> {
     // SAFETY: The enumerator is live and flow is a capture or render direction.
-    match unsafe { enumerator.GetDefaultAudioEndpoint(flow, eConsole) } {
-        Ok(endpoint) => endpoint_id(&endpoint).map(Some),
-        Err(error) if error.code() == ERROR_NOT_FOUND.to_hresult() => Ok(None),
-        Err(error) => Err(device_error("获取默认音频端点", error)),
-    }
+    unsafe { enumerator.GetDefaultAudioEndpoint(flow, eConsole) }
+        .ok()
+        .and_then(|endpoint| endpoint_id(&endpoint).ok())
 }
 
 fn endpoint_id(endpoint: &IMMDevice) -> io::Result<String> {
@@ -232,6 +240,17 @@ pub(crate) fn device_error(operation: &str, error: Error) -> io::Error {
         kind,
         format!("{operation}失败：{message} (0x{:08X})", code.0 as u32),
     )
+}
+
+pub(crate) fn input_error(device: &Device, error: io::Error) -> io::Error {
+    if error.kind() != io::ErrorKind::NotConnected {
+        return error;
+    }
+    let label = match device.kind {
+        DeviceKind::Microphone => "麦克风",
+        DeviceKind::System => "系统声音",
+    };
+    io::Error::new(error.kind(), format!("{label}「{}」：{error}", device.name))
 }
 
 #[cfg(test)]

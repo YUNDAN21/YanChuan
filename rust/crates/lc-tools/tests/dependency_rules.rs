@@ -43,6 +43,62 @@ fn allowed(package: &str) -> Option<Dependencies> {
             &["parking_lot", "crossbeam-channel"],
         ),
         "lc-capture-wasapi" => (&["lc-capture", "lc-asr-core"], &["windows"]),
+        "lc-meetings" => (
+            &["lc-pycompat"],
+            &[
+                "rusqlite",
+                "serde",
+                "serde_json",
+                "thiserror",
+                "parking_lot",
+                "uuid",
+                "chrono",
+                "windows-sys",
+            ],
+        ),
+        "lc-service" => (
+            &[
+                "lc-asr-core",
+                "lc-asr-text",
+                "lc-asr-audio-file",
+                "lc-asr-native",
+                "lc-ort",
+                "lc-vad-silero",
+                "lc-endpoint-smart-turn",
+                "lc-asr-segment",
+                "lc-asr-pipeline",
+                "lc-capture",
+                "lc-capture-wasapi",
+                "lc-meetings",
+                "lc-pycompat",
+            ],
+            &[
+                "serde",
+                "serde_json",
+                "thiserror",
+                "parking_lot",
+                "crossbeam-channel",
+                "uuid",
+                "chrono",
+                "windows-sys",
+            ],
+        ),
+        "lc-backend" => (
+            &[
+                "lc-service",
+                "lc-meetings",
+                "lc-asr-core",
+                "lc-capture",
+                "lc-pycompat",
+            ],
+            &[
+                "serde",
+                "serde_json",
+                "parking_lot",
+                "crossbeam-channel",
+                "windows-sys",
+            ],
+        ),
         "lc-tools" => (&[], &["serde_json", "windows-sys"]),
         _ => return None,
     };
@@ -57,14 +113,25 @@ const MODELS: &[&str] = &[
     "lc-whisper-features",
     "lc-endpoint-smart-turn",
 ];
+const DESKTOP: &[&str] = &["lc-meetings", "lc-service", "lc-backend"];
 const POLICIES: &[&str] = &["lc-asr-segment", "lc-asr-pipeline", "lc-capture"];
 
-fn forbidden(source: &str, target: &str) -> bool {
+fn forbidden(source: &str, target: &str, direct: bool) -> bool {
     (DETECTORS.contains(&source) && DETECTORS.contains(&target))
         || (POLICIES.contains(&source) && MODELS.contains(&target))
         || (MODELS.contains(&source) && POLICIES.contains(&target))
         || (source.starts_with("lc-asr-")
             && (target.starts_with("lc-capture") || target == "lc-tools"))
+        || (source == "lc-meetings"
+            && (target.starts_with("lc-asr-")
+                || target.starts_with("lc-capture")
+                || MODELS.contains(&target)
+                || matches!(target, "lc-service" | "lc-backend")))
+        || ((source.starts_with("lc-asr-") || source.starts_with("lc-capture"))
+            && DESKTOP.contains(&target))
+        // Service owns model composition. Only the direct backend edge is forbidden.
+        || (direct && source == "lc-backend"
+            && (MODELS.contains(&target) || target == "lc-capture-wasapi"))
 }
 
 type InternalGraph<'a> = BTreeMap<&'a str, BTreeSet<&'a str>>;
@@ -75,11 +142,11 @@ fn check_transitive_edges(graph: &InternalGraph<'_>, findings: &mut BTreeSet<Str
         let mut pending: Vec<_> = direct.iter().map(|&target| vec![source, target]).collect();
         while let Some(path) = pending.pop() {
             let target = *path.last().unwrap();
+            if forbidden(source, target, path.len() == 2) {
+                findings.insert(format!("forbidden dependency path {}", path.join(" -> ")));
+            }
             if !visited.insert(target) {
                 continue;
-            }
-            if forbidden(source, target) {
-                findings.insert(format!("forbidden dependency path {}", path.join(" -> ")));
             }
             for &next in &graph[target] {
                 let mut path = path.clone();
@@ -121,7 +188,7 @@ fn normal_dependencies_follow_workspace_contract() {
         .iter()
         .map(|&id| (packages[id]["name"].as_str().unwrap(), id))
         .collect();
-    assert_eq!(names.len(), 15, "workspace crate inventory");
+    assert_eq!(names.len(), 18, "workspace crate inventory");
 
     let mut findings = BTreeSet::new();
     let mut graph: InternalGraph<'_> = names.keys().map(|&name| (name, BTreeSet::new())).collect();

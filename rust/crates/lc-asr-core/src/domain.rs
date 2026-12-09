@@ -150,7 +150,11 @@ pub enum EngineState {
     Error,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+// Shared by the text crate's wire types without adding a direct dependency there.
+#[doc(hidden)]
+pub use serde as asr_serde;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EngineStatus {
     pub model_id: String,
     pub backend: String,
@@ -164,6 +168,8 @@ pub struct EngineStatus {
     pub runtime_version: Option<String>,
     pub device_name: Option<String>,
 }
+
+impl crate::Serializable for EngineStatus {}
 
 impl EngineStatus {
     pub fn new(model_id: impl Into<String>) -> Self {

@@ -7,6 +7,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use lc_capture::{AudioInput, CallbackControl, Device, DeviceKind, InputCallback, InputEvent};
+use windows::Win32::Foundation::E_INVALIDARG;
 use windows::Win32::Media::Audio::{
     AUDCLNT_E_UNSUPPORTED_FORMAT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
     AUDCLNT_STREAMFLAGS_LOOPBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, IAudioCaptureClient,
@@ -14,9 +15,9 @@ use windows::Win32::Media::Audio::{
 };
 use windows::Win32::Media::KernelStreaming::WAVE_FORMAT_EXTENSIBLE;
 use windows::Win32::Media::Multimedia::WAVE_FORMAT_IEEE_FLOAT;
-use windows::core::PCWSTR;
+use windows::core::{HRESULT, PCWSTR};
 
-use crate::device::{Apartment, activate, device_error, enumerator, mix_format};
+use crate::device::{Apartment, activate, device_error, enumerator, input_error, mix_format};
 use crate::packet::{CallbackBuffer, PacketFlags, PacketFormat};
 
 const BUFFER_DURATION_100NS: i64 = 1_000_000;
@@ -31,17 +32,30 @@ enum Command {
 
 pub(crate) struct Input {
     commands: Sender<Command>,
-    worker: Option<JoinHandle<()>>,
+    worker: Option<JoinHandle<io::Result<()>>>,
 }
 
 impl Input {
     pub(crate) fn open(device: Device, channels: u16, callback: InputCallback) -> io::Result<Self> {
+        Self::spawn(callback, move || {
+            Capture::open(&device, channels).map_err(|error| input_error(&device, error))
+        })
+    }
+
+    fn spawn<D: CaptureDriver>(
+        callback: InputCallback,
+        open: impl FnOnce() -> io::Result<Capture<D>> + Send + 'static,
+    ) -> io::Result<Self> {
         let (commands, receive) = mpsc::channel();
         let (ready, opened) = mpsc::channel();
         let worker = thread::Builder::new()
             .name("wasapi-input".into())
             .spawn(move || {
-                worker(device, channels, &callback, &receive, &ready);
+                // The callback and all other captures must also drop inside this boundary.
+                contain_panic(
+                    move || worker(open, &callback, &receive, &ready),
+                    WORKER_PANIC,
+                )
             })?;
         let mut input = Self {
             commands,
@@ -63,7 +77,9 @@ impl Input {
 
     fn join(&mut self) -> io::Result<()> {
         if let Some(worker) = self.worker.take() {
-            worker.join().map_err(|_| worker_panic())?;
+            worker
+                .join()
+                .map_err(|_| io::Error::other(WORKER_PANIC))??;
         }
         Ok(())
     }
@@ -98,60 +114,95 @@ fn closed_input() -> io::Error {
     io::Error::new(io::ErrorKind::NotConnected, "音频输入流已关闭。")
 }
 
-fn worker_panic() -> io::Error {
-    io::Error::other("WASAPI 音频采集线程异常。")
-}
+const WORKER_PANIC: &str = "WASAPI 音频采集线程异常。";
 
-fn dispatch(callback: &InputCallback, event: InputEvent<'_>) -> io::Result<CallbackControl> {
-    catch_unwind(AssertUnwindSafe(|| callback(event)))
-        .map_err(|_| io::Error::other("音频采集回调异常。"))
-}
-
-fn worker(
-    device: Device,
-    channels: u16,
-    callback: &InputCallback,
-    commands: &Receiver<Command>,
-    ready: &Reply,
-) {
-    let mut opened = false;
-    let result = catch_unwind(AssertUnwindSafe(|| {
-        let _apartment =
-            Apartment::mta().map_err(|error| device_error("初始化采集线程 COM", error))?;
-        let mut capture = Capture::open(&device, channels)?;
-        if ready.send(Ok(())).is_err() {
-            return Ok(());
-        }
-        opened = true;
-        let active = catch_unwind(AssertUnwindSafe(|| capture.run(commands, callback)));
-        if let Err(error) = active.unwrap_or_else(|_| Err(worker_panic())) {
-            // Report invalidation before the driver is asked to stop and release the stream.
-            let _ = dispatch(callback, InputEvent::Error(error));
-        }
-        Ok(())
-    }));
-    if let Err(error) = result.unwrap_or_else(|_| Err(worker_panic())) {
-        if opened {
-            let _ = dispatch(callback, InputEvent::Error(error));
-        } else {
-            let _ = ready.send(Err(error));
+fn contain_panic<T>(run: impl FnOnce() -> io::Result<T>, message: &'static str) -> io::Result<T> {
+    match catch_unwind(AssertUnwindSafe(run)) {
+        Ok(result) => result,
+        Err(payload) => {
+            // A custom panic payload may itself panic during destruction.
+            if let Err(payload) = catch_unwind(AssertUnwindSafe(|| drop(payload))) {
+                std::mem::forget(payload);
+            }
+            Err(io::Error::other(message))
         }
     }
 }
 
-struct Capture {
-    // Release the service interface before releasing its associated IAudioClient.
-    reader: IAudioCaptureClient,
-    client: IAudioClient,
-    format: PacketFormat,
+fn dispatch(callback: &InputCallback, event: InputEvent<'_>) -> io::Result<CallbackControl> {
+    contain_panic(|| Ok(callback(event)), "音频采集回调异常。")
+}
+
+fn report_capture_error(callback: &InputCallback, error: io::Error) -> io::Error {
+    // The caller may already be stopping and ignoring callbacks. Return the same error on join.
+    let event_error = io::Error::new(error.kind(), error.to_string());
+    let _ = dispatch(callback, InputEvent::Error(event_error));
+    error
+}
+
+fn worker<D: CaptureDriver>(
+    open: impl FnOnce() -> io::Result<Capture<D>>,
+    callback: &InputCallback,
+    commands: &Receiver<Command>,
+    ready: &Reply,
+) -> io::Result<()> {
+    let mut opened = false;
+    let result = contain_panic(
+        || {
+            let mut capture = open()?;
+            if ready.send(Ok(())).is_err() {
+                return Ok(Ok(()));
+            }
+            opened = true;
+            // Report invalidation before the driver is asked to stop and release the stream.
+            let active = contain_panic(|| capture.run(commands, callback), WORKER_PANIC)
+                .map_err(|error| report_capture_error(callback, error));
+            Ok(active)
+        },
+        WORKER_PANIC,
+    );
+    match result {
+        Ok(active) => active,
+        Err(error) if opened => Err(report_capture_error(callback, error)),
+        Err(error) => {
+            let _ = ready.send(Err(error));
+            Ok(())
+        }
+    }
+}
+
+trait CaptureDriver {
+    fn start(&mut self) -> io::Result<()>;
+    fn stop(&mut self) -> io::Result<()>;
+    fn reset(&mut self) -> io::Result<()>;
+    fn read_packet(&mut self, pcm: &mut Vec<f32>) -> io::Result<Option<PacketFlags>>;
+}
+
+struct Capture<D: CaptureDriver> {
+    driver: D,
     interval: Duration,
     pcm: Vec<f32>,
     blocks: CallbackBuffer,
     running: bool,
 }
 
-impl Capture {
+struct WasapiStream {
+    // Release the service and client before uninitializing COM on the worker.
+    reader: IAudioCaptureClient,
+    client: IAudioClient,
+    format: PacketFormat,
+    device: Device,
+    _apartment: Apartment,
+}
+
+fn retry_mix_format(code: HRESULT, kind: DeviceKind) -> bool {
+    code == AUDCLNT_E_UNSUPPORTED_FORMAT || (kind == DeviceKind::System && code == E_INVALIDARG)
+}
+
+impl Capture<WasapiStream> {
     fn open(device: &Device, channels: u16) -> io::Result<Self> {
+        let apartment =
+            Apartment::mta().map_err(|error| device_error("初始化采集线程 COM", error))?;
         let enumerator = enumerator()?;
         let id: Vec<_> = device.id.encode_utf16().chain([0]).collect();
         // SAFETY: The ID is NUL-terminated and remains valid for this call.
@@ -202,7 +253,7 @@ impl Capture {
         };
         let format = match opened {
             Ok(()) => PacketFormat::new(requested, None, channels)?,
-            Err(error) if error.code() == AUDCLNT_E_UNSUPPORTED_FORMAT => {
+            Err(error) if retry_mix_format(error.code(), device.kind) => {
                 let subtype = if u32::from(native.wFormatTag) == WAVE_FORMAT_EXTENSIBLE
                     && usize::from(native.cbSize)
                         >= size_of::<WAVEFORMATEXTENSIBLE>() - size_of::<WAVEFORMATEX>()
@@ -239,16 +290,22 @@ impl Capture {
         let reader = unsafe { client.GetService() }
             .map_err(|error| device_error("获取音频采集服务", error))?;
         Ok(Self {
-            reader,
-            client,
-            format,
+            driver: WasapiStream {
+                reader,
+                client,
+                format,
+                device: device.clone(),
+                _apartment: apartment,
+            },
             interval: Duration::from_micros((period / 20).max(1_000) as u64),
             pcm: Vec::new(),
             blocks: CallbackBuffer::new(channels),
             running: false,
         })
     }
+}
 
+impl<D: CaptureDriver> Capture<D> {
     fn run(&mut self, commands: &Receiver<Command>, callback: &InputCallback) -> io::Result<()> {
         loop {
             let command = if !self.running {
@@ -261,7 +318,7 @@ impl Capture {
                     Ok(command) => command,
                     Err(TryRecvError::Disconnected) => return Ok(()),
                     Err(TryRecvError::Empty) => {
-                        if let Some(flags) = self.read_packet()? {
+                        if let Some(flags) = self.driver.read_packet(&mut self.pcm)? {
                             if self
                                 .blocks
                                 .push(&self.pcm, flags.callback_flags(), |event| {
@@ -269,7 +326,7 @@ impl Capture {
                                 })?
                                 == CallbackControl::Stop
                             {
-                                return Ok(());
+                                self.stop()?;
                             }
                             continue;
                         }
@@ -306,9 +363,7 @@ impl Capture {
 
     fn start(&mut self) -> io::Result<()> {
         if !self.running {
-            // SAFETY: The initialized client is accessed only by this worker thread.
-            unsafe { self.client.Start() }
-                .map_err(|error| device_error("启动音频输入流", error))?;
+            self.driver.start()?;
             self.running = true;
         }
         Ok(())
@@ -316,21 +371,41 @@ impl Capture {
 
     fn stop(&mut self) -> io::Result<()> {
         if self.running {
-            // SAFETY: No packet is held and all client operations run on this worker.
-            unsafe { self.client.Stop() }.map_err(|error| device_error("停止音频输入流", error))?;
+            self.driver.stop()?;
             self.running = false;
             self.blocks.clear();
-            // SAFETY: The stream is now stopped. Reset discards unread packets before restart.
-            unsafe { self.client.Reset() }
-                .map_err(|error| device_error("重置音频输入流", error))?;
+            self.driver.reset()?;
         }
         Ok(())
     }
+}
 
-    fn read_packet(&mut self) -> io::Result<Option<PacketFlags>> {
+impl WasapiStream {
+    fn error(&self, operation: &str, error: windows::core::Error) -> io::Error {
+        input_error(&self.device, device_error(operation, error))
+    }
+}
+
+impl CaptureDriver for WasapiStream {
+    fn start(&mut self) -> io::Result<()> {
+        // SAFETY: The initialized client is accessed only by this worker thread.
+        unsafe { self.client.Start() }.map_err(|error| self.error("启动音频输入流", error))
+    }
+
+    fn stop(&mut self) -> io::Result<()> {
+        // SAFETY: No packet is held and all client operations run on this worker.
+        unsafe { self.client.Stop() }.map_err(|error| self.error("停止音频输入流", error))
+    }
+
+    fn reset(&mut self) -> io::Result<()> {
+        // SAFETY: The stream is now stopped. Reset discards unread packets before restart.
+        unsafe { self.client.Reset() }.map_err(|error| self.error("重置音频输入流", error))
+    }
+
+    fn read_packet(&mut self, pcm: &mut Vec<f32>) -> io::Result<Option<PacketFlags>> {
         // SAFETY: The running stream and capture service are owned by this thread.
         let next = unsafe { self.reader.GetNextPacketSize() }
-            .map_err(|error| device_error("查询录音缓冲", error))?;
+            .map_err(|error| self.error("查询录音缓冲", error))?;
         if next == 0 {
             return Ok(None);
         }
@@ -343,7 +418,7 @@ impl Capture {
             self.reader
                 .GetBuffer(&mut data, &mut frames, &mut flags, None, None)
         }
-        .map_err(|error| device_error("读取录音缓冲", error))?;
+        .map_err(|error| self.error("读取录音缓冲", error))?;
         if frames == 0 {
             return Ok(None);
         }
@@ -368,17 +443,18 @@ impl Capture {
             // The non-silent pointer and size were checked above.
             Some(unsafe { std::slice::from_raw_parts(data, size) })
         };
-        self.format.decode(bytes, frames, &mut self.pcm);
-        packet.release()?;
+        self.format.decode(bytes, frames, pcm);
+        packet
+            .release()
+            .map_err(|error| self.error("释放录音缓冲", error))?;
         Ok(Some(flags))
     }
 }
 
-impl Drop for Capture {
+impl<D: CaptureDriver> Drop for Capture<D> {
     fn drop(&mut self) {
         if self.running {
-            // SAFETY: Any acquired packet has been released before this client is dropped.
-            let _ = unsafe { self.client.Stop() };
+            let _ = self.driver.stop();
         }
     }
 }
@@ -389,11 +465,10 @@ struct Packet<'a> {
 }
 
 impl Packet<'_> {
-    fn release(mut self) -> io::Result<()> {
+    fn release(mut self) -> windows::core::Result<()> {
         let frames = std::mem::take(&mut self.frames);
         // SAFETY: This packet belongs to this capture client and was acquired on this thread.
         unsafe { self.reader.ReleaseBuffer(frames) }
-            .map_err(|error| device_error("释放录音缓冲", error))
     }
 }
 

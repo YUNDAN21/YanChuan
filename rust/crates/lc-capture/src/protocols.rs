@@ -110,21 +110,38 @@ impl RequestState {
     }
 }
 
-#[derive(Debug)]
+type SourceCallback = Box<dyn FnOnce(Result<String>) + Send>;
+
+struct PendingSource {
+    state: RequestState,
+    callback: Option<SourceCallback>,
+}
+
 struct Request {
-    state: Mutex<RequestState>,
+    pending: Mutex<PendingSource>,
     changed: Condvar,
 }
 
-#[derive(Debug)]
 pub struct SourceChange(Arc<Request>);
+
+impl std::fmt::Debug for SourceChange {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_tuple("SourceChange")
+            .field(&self.0.pending.lock().state)
+            .finish()
+    }
+}
 
 pub(crate) struct SourceCompletion(Arc<Request>);
 
 impl SourceChange {
     pub(crate) fn pending() -> (Self, SourceCompletion) {
         let request = Arc::new(Request {
-            state: Mutex::new(RequestState::Queued),
+            pending: Mutex::new(PendingSource {
+                state: RequestState::Queued,
+                callback: None,
+            }),
             changed: Condvar::new(),
         });
         (Self(request.clone()), SourceCompletion(request))
@@ -138,11 +155,17 @@ impl SourceChange {
 
     /// Cancel a request that has not started opening devices yet.
     pub fn cancel(&self) -> bool {
-        let mut state = self.0.state.lock();
-        match *state {
+        let mut pending = self.0.pending.lock();
+        match pending.state {
             RequestState::Queued => {
-                *state = RequestState::Cancelled;
+                pending.state = RequestState::Cancelled;
                 self.0.changed.notify_all();
+                let callback = pending.callback.take();
+                let result = pending.state.result().expect("request cancelled");
+                drop(pending);
+                if let Some(callback) = callback {
+                    callback(result);
+                }
                 true
             }
             RequestState::Cancelled => true,
@@ -150,29 +173,41 @@ impl SourceChange {
         }
     }
 
+    /// Deliver exactly one outcome outside the request lock. An already resolved
+    /// outcome is delivered on the caller's thread before this method returns.
+    pub fn on_complete(self, callback: impl FnOnce(Result<String>) + Send + 'static) {
+        let mut pending = self.0.pending.lock();
+        if let Some(result) = pending.state.result() {
+            drop(pending);
+            callback(result);
+        } else {
+            pending.callback = Some(Box::new(callback));
+        }
+    }
+
     pub fn wait(&self) -> Result<String> {
-        let mut state = self.0.state.lock();
+        let mut pending = self.0.pending.lock();
         self.0
             .changed
-            .wait_while(&mut state, |state| !state.resolved());
-        state.result().expect("request resolved")
+            .wait_while(&mut pending, |pending| !pending.state.resolved());
+        pending.state.result().expect("request resolved")
     }
 
     /// A timeout leaves the request active and lets the caller wait again.
     pub fn wait_timeout(&self, timeout: Duration) -> Option<Result<String>> {
-        let mut state = self.0.state.lock();
+        let mut pending = self.0.pending.lock();
         self.0
             .changed
-            .wait_while_for(&mut state, |state| !state.resolved(), timeout);
-        state.result()
+            .wait_while_for(&mut pending, |pending| !pending.state.resolved(), timeout);
+        pending.state.result()
     }
 }
 
 impl SourceCompletion {
     pub(crate) fn begin(&self) -> bool {
-        let mut state = self.0.state.lock();
-        if matches!(*state, RequestState::Queued) {
-            *state = RequestState::Running;
+        let mut pending = self.0.pending.lock();
+        if matches!(pending.state, RequestState::Queued) {
+            pending.state = RequestState::Running;
             true
         } else {
             false
@@ -180,22 +215,107 @@ impl SourceCompletion {
     }
 
     pub(crate) fn complete(self, result: Result<String>) {
-        *self.0.state.lock() = RequestState::Completed(result);
+        self.resolve(result);
+    }
+
+    fn resolve(&self, result: Result<String>) {
+        let mut pending = self.0.pending.lock();
+        if pending.state.resolved() {
+            return;
+        }
+        pending.state = RequestState::Completed(result.clone());
         self.0.changed.notify_all();
+        let callback = pending.callback.take();
+        drop(pending);
+        if let Some(callback) = callback {
+            // Observer code must not interrupt the capture owner's cleanup.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback(result)));
+        }
     }
 }
 
 impl Drop for SourceCompletion {
     fn drop(&mut self) {
-        let mut state = self.0.state.lock();
-        if !state.resolved() {
-            *state =
-                RequestState::Completed(Err(AsrError::new("capture_unavailable", "录音已结束")));
-            self.0.changed.notify_all();
-        }
+        self.resolve(Err(AsrError::new("capture_unavailable", "录音已结束")));
     }
 }
 
 pub(crate) fn no_capture() -> AsrError {
     AsrError::new("capture_unavailable", "当前没有正在采集的音频")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn observe_unlocked(change: SourceChange) -> Arc<Mutex<Vec<Result<String>>>> {
+        let outcomes = Arc::new(Mutex::new(Vec::new()));
+        let captured = outcomes.clone();
+        let request = change.0.clone();
+        change.on_complete(move |result| {
+            {
+                let pending = request
+                    .pending
+                    .try_lock()
+                    .expect("callback must run outside the request lock");
+                assert_eq!(pending.state.result().as_ref(), Some(&result));
+            }
+            captured.lock().push(result);
+        });
+        outcomes
+    }
+
+    #[test]
+    fn source_callback_runs_immediately_for_a_completed_request() {
+        let outcomes = observe_unlocked(SourceChange::completed(Ok("both".into())));
+        assert_eq!(*outcomes.lock(), [Ok("both".into())]);
+    }
+
+    #[test]
+    fn source_callback_runs_once_on_completion() {
+        let (change, owner) = SourceChange::pending();
+        let outcomes = observe_unlocked(change);
+        assert!(outcomes.lock().is_empty());
+        assert!(owner.begin());
+        owner.complete(Ok("microphone".into()));
+        assert_eq!(*outcomes.lock(), [Ok("microphone".into())]);
+    }
+
+    #[test]
+    fn source_callback_runs_once_on_cancellation_before_owner_exit() {
+        let (change, owner) = SourceChange::pending();
+        let cancel = SourceChange(change.0.clone());
+        let outcomes = observe_unlocked(change);
+        assert!(cancel.cancel());
+        assert!(cancel.cancel());
+        assert!(!owner.begin());
+        owner.complete(Ok("system".into()));
+        let cancelled = Err(AsrError::new("cancelled", "已取消切换音源。"));
+        assert_eq!(outcomes.lock().as_slice(), std::slice::from_ref(&cancelled));
+        assert_eq!(cancel.wait(), cancelled);
+    }
+
+    #[test]
+    fn source_callback_runs_once_when_owner_exits() {
+        let (change, owner) = SourceChange::pending();
+        let outcomes = observe_unlocked(change);
+        assert!(owner.begin());
+        drop(owner);
+        assert_eq!(
+            *outcomes.lock(),
+            [Err(AsrError::new("capture_unavailable", "录音已结束"))]
+        );
+    }
+
+    #[test]
+    fn source_callback_can_register_while_owner_completes() {
+        let (change, owner) = SourceChange::pending();
+        let (send, received) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(move || owner.complete(Ok("system".into())));
+            change.on_complete(move |result| send.send(result).unwrap());
+        });
+        let results: Vec<_> = received.into_iter().collect();
+        assert_eq!(results, [Ok("system".into())]);
+    }
 }

@@ -7,7 +7,8 @@ using LiveCaptions.Desktop.Models;
 namespace LiveCaptions.Desktop.Services;
 
 public sealed class BackendClient(string root, string? serviceRoot = null, string? verificationFile = null,
-    string? nativeLibrary = null, string? pythonExecutable = null, TimeSpan? callTimeout = null) : IBackendClient
+    string? nativeLibrary = null, string? pythonExecutable = null, TimeSpan? callTimeout = null,
+    string? backend = null) : IBackendClient
 {
     // Every request returns promptly or runs its work on a backend thread, so a request that
     // stays silent means the backend is stuck; the UI reports it instead of waiting forever.
@@ -44,26 +45,8 @@ public sealed class BackendClient(string root, string? serviceRoot = null, strin
         if (errors is not null) await errors;
         process?.Dispose();
         closing = false;
-        var python = pythonExecutable ?? Path.Combine(root, "backend", "python", "python.exe");
-        if (pythonExecutable is null && !File.Exists(python))
-            python = Path.Combine(root, "apps", "desktop-backend", ".venv", "Scripts", "python.exe");
-        if (!File.Exists(python)) throw new FileNotFoundException("请先运行启动脚本安装后端依赖。", python);
-        var start = new ProcessStartInfo(python)
-        {
-            WorkingDirectory = root, UseShellExecute = false, CreateNoWindow = true,
-            RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,
-            StandardInputEncoding = new UTF8Encoding(false),
-            StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8,
-        };
-        start.ArgumentList.Add("-u"); start.ArgumentList.Add("-m");
-        start.ArgumentList.Add("livecaptions_backend"); start.ArgumentList.Add("--root");
-        start.ArgumentList.Add(serviceRoot ?? root);
-        if (verificationFile is not null)
-        { start.ArgumentList.Add("--verify-pcm"); start.ArgumentList.Add(verificationFile); }
-        if (nativeLibrary is not null)
-        { start.ArgumentList.Add("--native-library"); start.ArgumentList.Add(nativeLibrary); }
-        start.Environment["PYTHONUTF8"] = "1";
-        start.Environment["PYTHONDONTWRITEBYTECODE"] = "1";
+        var start = CreateStartInfo(root, serviceRoot, verificationFile, nativeLibrary, pythonExecutable,
+            backend, Environment.GetEnvironmentVariable("YANCHUAN_BACKEND"));
         process = Process.Start(start) ?? throw new IOException("无法启动后端进程");
         lock (connectionGate) connected = true;
         reader = ReadAsync(process);
@@ -72,6 +55,39 @@ public sealed class BackendClient(string root, string? serviceRoot = null, strin
         if (hello.Protocol != 1) throw new InvalidDataException("后端协议版本不匹配");
         StartupMetrics.Record("backend_ready");
         return hello;
+    }
+
+    internal static ProcessStartInfo CreateStartInfo(string root, string? serviceRoot = null,
+        string? verificationFile = null, string? nativeLibrary = null, string? pythonExecutable = null,
+        string? backend = null, string? environmentBackend = null)
+    {
+        var (executable, isPython) = ApplicationPaths.ResolveBackend(root, backend, environmentBackend, pythonExecutable);
+        if (!File.Exists(executable))
+        {
+            var message = isPython ? "请先运行启动脚本安装后端依赖。" : "找不到后端可执行文件。";
+            throw new FileNotFoundException($"{message}路径：{executable}", executable);
+        }
+        var start = new ProcessStartInfo(executable)
+        {
+            WorkingDirectory = root, UseShellExecute = false, CreateNoWindow = true,
+            RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,
+            StandardInputEncoding = new UTF8Encoding(false),
+            StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8,
+        };
+        if (isPython)
+        {
+            start.ArgumentList.Add("-u"); start.ArgumentList.Add("-m");
+            start.ArgumentList.Add("livecaptions_backend");
+            start.Environment["PYTHONUTF8"] = "1";
+            start.Environment["PYTHONDONTWRITEBYTECODE"] = "1";
+        }
+        start.ArgumentList.Add("--root");
+        start.ArgumentList.Add(serviceRoot ?? root);
+        if (verificationFile is not null)
+        { start.ArgumentList.Add("--verify-pcm"); start.ArgumentList.Add(verificationFile); }
+        if (nativeLibrary is not null)
+        { start.ArgumentList.Add("--native-library"); start.ArgumentList.Add(nativeLibrary); }
+        return start;
     }
 
     public async Task<JsonElement> CallAsync(string method, object? parameters = null)

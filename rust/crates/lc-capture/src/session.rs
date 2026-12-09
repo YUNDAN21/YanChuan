@@ -108,11 +108,13 @@ impl<'a> SessionCallbacks<'a> {
     }
 }
 
+type StartupFactory<T> = dyn for<'a> Fn(Option<&'a StartupObserver<'a>>) -> Result<T> + Send + Sync;
+
 /// Run one recognition consumer at a time. Control methods can be called from other threads.
 pub struct SessionRunner {
     recognizer: Arc<dyn LiveRecognizer>,
-    segmenter_factory: Box<dyn Fn() -> Result<Box<dyn WindowSegmenter>> + Send + Sync>,
-    capture_factory: Box<dyn Fn() -> Result<Arc<dyn Capture>> + Send + Sync>,
+    segmenter_factory: Box<StartupFactory<Box<dyn WindowSegmenter>>>,
+    capture_factory: Box<StartupFactory<Arc<dyn Capture>>>,
     capture: Mutex<Option<Arc<dyn Capture>>>,
 }
 
@@ -121,6 +123,27 @@ impl SessionRunner {
         recognizer: Arc<dyn LiveRecognizer>,
         segmenter_factory: impl Fn() -> Result<Box<dyn WindowSegmenter>> + Send + Sync + 'static,
         capture_factory: impl Fn() -> Result<Arc<dyn Capture>> + Send + Sync + 'static,
+    ) -> Self {
+        Self::new_with_startup_observer(
+            recognizer,
+            move |_| segmenter_factory(),
+            move |_| capture_factory(),
+        )
+    }
+
+    /// Pass the current run's startup observer to both preparation factories.
+    pub fn new_with_startup_observer(
+        recognizer: Arc<dyn LiveRecognizer>,
+        segmenter_factory: impl for<'a> Fn(
+            Option<&'a StartupObserver<'a>>,
+        ) -> Result<Box<dyn WindowSegmenter>>
+        + Send
+        + Sync
+        + 'static,
+        capture_factory: impl for<'a> Fn(Option<&'a StartupObserver<'a>>) -> Result<Arc<dyn Capture>>
+        + Send
+        + Sync
+        + 'static,
     ) -> Self {
         Self {
             recognizer,
@@ -165,8 +188,9 @@ impl SessionRunner {
 
             let result = catch_unwind(AssertUnwindSafe(|| -> Result<()> {
                 (callbacks.on_state)(SessionState::Preparing);
-                segmenter =
-                    Some(timer.phase("segmentation_prepare", || (self.segmenter_factory)())?);
+                segmenter = Some(timer.phase("segmentation_prepare", || {
+                    (self.segmenter_factory)(callbacks.on_progress)
+                })?);
                 if stop.is_set() || cancel.is_set() {
                     return Ok(());
                 }
@@ -179,7 +203,7 @@ impl SessionRunner {
                         self.recognizer
                             .create_stream(Some(language), segmenter.take().unwrap())?,
                     );
-                    capture = Some((self.capture_factory)()?);
+                    capture = Some((self.capture_factory)(callbacks.on_progress)?);
                     Ok(())
                 })?;
                 if stop.is_set() || cancel.is_set() {
