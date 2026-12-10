@@ -1,4 +1,5 @@
 mod args;
+mod fleurs;
 mod matrix;
 mod measure;
 mod runtime;
@@ -39,6 +40,10 @@ fn run() -> CliResult<bool> {
         } => matrix::run(&settings, &filter, &out, m2_budget),
         args::Action::Measure { case } => {
             measure::run(&settings, case)?;
+            Ok(true)
+        }
+        args::Action::Fleurs { corpus, out } => {
+            fleurs::run(&settings, corpus.as_deref(), &out)?;
             Ok(true)
         }
     }

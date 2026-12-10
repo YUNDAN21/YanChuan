@@ -10,11 +10,12 @@ const HELP: &str = "lc transcribe <file> [--language auto|zh|ja|en] [--mode stre
 lc dump --case C1..C6 --mode M1..M5 --language auto|zh|ja|en [--input file] [--packet N] --out <jsonl>
 lc matrix --out-dir <directory> [--filter <name fragment>] [--m2-budget-seconds N]
 lc measure --case C1|C4
+lc fleurs --out-dir <directory> [--corpus <corpus.json>]
 
 Common options:
   --models <directory>      Defaults to LC_MODELS
   --native-dir <directory>  Defaults to LC_NATIVE_DIR
-  --ort-dll <absolute path>  Defaults to LC_ORT_DLL
+  --ort-dll <absolute path>  Defaults to LC_ORT_DLL (unused by fleurs)
   --device cpu|vulkan|VulkanN  (default: cpu)
   --threads N  (matrix uses 4)
 
@@ -50,6 +51,10 @@ pub enum Action {
     Measure {
         case: &'static str,
     },
+    Fleurs {
+        corpus: Option<PathBuf>,
+        out: PathBuf,
+    },
 }
 
 pub fn parse() -> CliResult<Option<(Settings, Action)>> {
@@ -80,16 +85,21 @@ pub fn parse() -> CliResult<Option<(Settings, Action)>> {
         None if device == "cpu" => cpu_threads(),
         None => 4,
     };
+    let ort_dll = if command == "fleurs" {
+        options.take("--ort-dll").map(PathBuf::from)
+    } else {
+        Some(options.path_env("--ort-dll", "LC_ORT_DLL")?)
+    };
+    if ort_dll.as_ref().is_some_and(|path| !path.is_absolute()) {
+        return Err("--ort-dll requires an absolute path".into());
+    }
     let settings = Settings {
         models: options.path_env("--models", "LC_MODELS")?,
         native_dir: options.path_env("--native-dir", "LC_NATIVE_DIR")?,
-        ort_dll: options.path_env("--ort-dll", "LC_ORT_DLL")?,
+        ort_dll: ort_dll.unwrap_or_default(),
         threads,
         device,
     };
-    if !settings.ort_dll.is_absolute() {
-        return Err("--ort-dll requires an absolute path".into());
-    }
     let action = match command.to_str() {
         Some("transcribe") => Action::Transcribe {
             input: options
@@ -145,6 +155,10 @@ pub fn parse() -> CliResult<Option<(Settings, Action)>> {
             }
             Action::Measure { case }
         }
+        Some("fleurs") => Action::Fleurs {
+            corpus: options.take("--corpus").map(PathBuf::from),
+            out: options.path("--out-dir")?,
+        },
         _ => return Err(format!("unknown command {:?}; use lc --help", command).into()),
     };
     if let Some((unknown, _)) = options.flags.first_key_value() {

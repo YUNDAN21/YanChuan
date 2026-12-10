@@ -137,7 +137,7 @@ fn slashes(path: &Path) -> String {
         .join("/")
 }
 
-fn root() -> CliResult<PathBuf> {
+pub(crate) fn root() -> CliResult<PathBuf> {
     if let Some(path) = env::var_os("LC_REPO") {
         return Ok(PathBuf::from(path).canonicalize()?);
     }
