@@ -138,7 +138,10 @@ export function applyEvent(old: DesktopSnapshot, event: BackendEventEnvelope, no
       if (!next.meeting || !next.active || next.mode === 'captions') return next;
       return { ...next, meeting: { ...next.meeting, entries: [...next.meeting.entries.filter(item => item.id !== p.id), p] } };
     }
-    case 'captions': { const p = event.data.payload; return { ...next, captions: [...next.captions, ...p.confirmed], pending: p.pending }; }
+    case 'captions': {
+      const p = event.data.payload;
+      return { ...next, captions: p.confirmed.length ? [...next.captions, ...p.confirmed] : next.captions, pending: p.pending };
+    }
     case 'captions.reset': return { ...next, session_id: session === undefined ? old.session_id : session, captions: [], pending: null, translation_units: [], translations: [], translation_state: '' };
     case 'translation.units': { const p = event.data.payload; return { ...next, translation_units: [...next.translation_units.filter(item => !p.removed.includes(item.key) && !p.units.some(unit => unit.key === item.key)), ...p.units] }; }
     case 'translation': {

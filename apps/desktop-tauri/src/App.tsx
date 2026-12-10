@@ -29,6 +29,33 @@ function Brand() { return <span className="brand-mark" aria-hidden="true"><b /><
 function Empty({ glyph, title, children }: { glyph: string; title: string; children?: React.ReactNode }) {
   return <div className="empty"><Icon glyph={glyph} /><strong>{title}</strong><p>{children}</p></div>;
 }
+function useElapsedClock(started?: number) {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    if (started === undefined) return;
+    const tick = () => setNow(Date.now());
+    tick();
+    const timer = setInterval(tick, 1000);
+    return () => clearInterval(timer);
+  }, [started]);
+  return now;
+}
+function WindowTitle({ view, preparation, onError }: {
+  view: MainView; preparation?: { text: string; started: number }; onError: (error: unknown) => void;
+}) {
+  const now = useElapsedClock(preparation?.started);
+  const { detail, windowTitle } = describeView(view, preparation, now);
+  useEffect(() => {
+    document.title = windowTitle;
+    if (isTauri) void getCurrentWindow().setTitle(windowTitle).catch(onError);
+  }, [windowTitle, onError]);
+  return <span>{detail}</span>;
+}
+function RecordingPill({ startedAt }: { startedAt?: string }) {
+  const started = startedAt ? Date.parse(startedAt) : undefined;
+  const now = useElapsedClock(started);
+  return <span className="recording-pill"><b className="dot live" />录制中 {time(started === undefined ? 0 : (now - started) / 1000)}</span>;
+}
 export function Main({ startup, desktop, initialView = 'meeting' }: {
   startup: StartupInfo; desktop?: DesktopState; initialView?: MainView;
 }) {
@@ -43,8 +70,7 @@ export function Main({ startup, desktop, initialView = 'meeting' }: {
   const [tab, setTab] = useState('transcript'), [search, setSearch] = useState('');
   const [deleting, setDeleting] = useState<MeetingItem | null>(null), [menu, setMenu] = useState<string | null>(null);
   const [renaming, setRenaming] = useState(false), [title, setTitle] = useState(''), [pendingTitle, setPendingTitle] = useState('');
-  const [clock, setClock] = useState(Date.now());
-  const { title: viewTitle, detail: titleDetail, windowTitle, backLabel, settingsSelected } = describeView(view, model.preparation, clock);
+  const { title: viewTitle, backLabel, settingsSelected } = describeView(view);
   const [following, setFollowing] = useState(true), [maximized, setMaximized] = useState(false);
   const transcriptScroll = useRef<HTMLDivElement>(null), summaryScroll = useRef<HTMLDivElement>(null);
   const followTranscript = useRef(true), followSummary = useRef(true), verification = useRef(false);
@@ -67,10 +93,6 @@ export function Main({ startup, desktop, initialView = 'meeting' }: {
     update(); const stop = current.onResized(update);
     return () => { void stop.then(unlisten => unlisten()); };
   }, [state]);
-  useEffect(() => {
-    document.title = windowTitle;
-    if (isTauri) void getCurrentWindow().setTitle(windowTitle).catch(state.fail);
-  }, [windowTitle, state]);
   useEffect(() => listenForCaptionClose(() => { void run(captions_close); }), []);
   useEffect(() => {
     if (view === 'chat' && model.connected) void state.refreshChat().catch(state.fail);
@@ -134,30 +156,28 @@ export function Main({ startup, desktop, initialView = 'meeting' }: {
     document.documentElement.dataset.theme = mode;
     void set_theme({ mode }).catch(state.fail);
   }, [model.configuration.appearance, state]);
+  const { appearance, captions: captionSettings, api_profiles: profiles } = model.configuration;
+  const { active, connected, mode, status, session_id, audio_source, captions, pending,
+    translation_units, translations, translation_state, selectedDevices } = model;
+  const phase = model.state, backendError = model.error;
   useEffect(() => {
-    const { appearance, captions, api_profiles } = model.configuration;
     const value = {
-      state: model.state, active: model.active, connected: model.connected, mode: model.mode,
-      status: model.status, error: model.error, session_id: model.session_id, audio_source: model.audio_source,
-      captions: model.captions, pending: model.pending, translation_units: model.translation_units,
-      translations: model.translations, translation_state: model.translation_state,
+      state: phase, active, connected, mode, status, error: backendError, session_id, audio_source,
+      captions, pending, translation_units, translations, translation_state,
       configuration: {
         appearance,
-        captions: { enabled: captions.enabled, display_mode: captions.display_mode,
-          target_language: captions.target_language, api_profile_id: captions.api_profile_id },
+        captions: { enabled: captionSettings.enabled, display_mode: captionSettings.display_mode,
+          target_language: captionSettings.target_language, api_profile_id: captionSettings.api_profile_id },
       },
-      translationProfiles: api_profiles.filter(profile => !['codex', 'agy'].includes(profile.connection))
+      translationProfiles: profiles.filter(profile => !['codex', 'agy'].includes(profile.connection))
         .map(({ id, name }) => ({ id, name })),
-      selection: { source, language, ...model.selectedDevices },
+      selection: { source, language, ...selectedDevices },
     };
     void captions_state({ value }).catch(state.fail);
-  }, [model, source, language, state]);
+  }, [phase, active, connected, mode, status, backendError, session_id, audio_source, captions, pending,
+    translation_units, translations, translation_state, appearance, captionSettings, profiles, selectedDevices,
+    source, language, state]);
   useEffect(() => { if (model.active && model.audio_source.source) setSource(model.audio_source.requested_source ?? model.audio_source.source); }, [model.audio_source.source, model.audio_source.requested_source, model.active]);
-  useEffect(() => {
-    if (!recording && !model.preparation) return;
-    setClock(Date.now());
-    const timer = setInterval(() => setClock(Date.now()), 1000); return () => clearInterval(timer);
-  }, [recording, model.preparation]);
   useEffect(() => {
     if (followTranscript.current && transcriptScroll.current) transcriptScroll.current.scrollTop = transcriptScroll.current.scrollHeight;
   }, [entries.length, meeting?.metadata.id, view, tab]);
@@ -177,7 +197,7 @@ export function Main({ startup, desktop, initialView = 'meeting' }: {
   const startLabel = !model.active ? '开始录制' : model.mode === 'captions' ? '字幕运行中' : model.mode === 'file' ? '停止转写' : '结束会议';
   return <div className="shell" onClick={() => menu && setMenu(null)}>
     <div className="titlebar">
-      <div className="brand" onMouseDown={event => { if (event.button === 0) void (event.detail === 2 ? windowAction('toggleMaximize') : dragWindow()).catch(state.fail); }}><Brand /><strong>言川</strong><span>{titleDetail}</span></div>
+      <div className="brand" onMouseDown={event => { if (event.button === 0) void (event.detail === 2 ? windowAction('toggleMaximize') : dragWindow()).catch(state.fail); }}><Brand /><strong>言川</strong><WindowTitle view={view} preparation={model.preparation} onError={state.fail} /></div>
       <div className="window-buttons"><button className="ui-button" aria-label="最小化" title="最小化" onClick={() => void windowAction('minimize').catch(state.fail)}><Icon glyph="" /></button><button className="ui-button" aria-label={maximized ? '还原' : '最大化'} title={maximized ? '还原' : '最大化'} onClick={() => void windowAction('toggleMaximize').catch(state.fail)}><Icon glyph={maximized ? '' : ''} /></button><button className="ui-button window-close" aria-label="关闭" title="关闭" onClick={() => void windowAction('close').catch(state.fail)}><Icon glyph="" /></button></div>
     </div>
     <aside className="shell-sidebar">
@@ -197,7 +217,7 @@ export function Main({ startup, desktop, initialView = 'meeting' }: {
       <div className="heading">
         {backLabel && <IconButton className="back" label={backLabel} glyph="" onClick={navigation.back} />}
         <div className="title-area">{renaming && view === 'meeting' ? <input className="ui-input title-edit" autoFocus aria-label="会议名称" placeholder="会议名称" value={title} onFocus={event => event.target.select()} onChange={event => setTitle(event.target.value)} onBlur={() => void rename()} onKeyDown={event => { if (event.key === 'Enter') void rename(); if (event.key === 'Escape') { renameCommit.current = true; setRenaming(false); queueMicrotask(() => { renameCommit.current = false; }); } }} /> : <h1 className="shell-heading"><span>{view === 'meeting' ? meeting?.metadata.title || pendingTitle || '新会议' : viewTitle}</span>{view === 'meeting' && <button className="ui-button" title="重命名会议" disabled={!model.connected || busy} onClick={beginRename}><Icon glyph="" /></button>}</h1>}
-          {(view === 'chat' || view === 'meeting') && <p className="meta">{recording && view === 'meeting' && <span className="recording-pill"><b className="dot live" />录制中 {time((clock - new Date(meeting?.metadata.started_at ?? clock).getTime()) / 1000)}</span>}{view === 'chat' ? meeting ? meeting.metadata.title + ' · 回答时按需查阅完整原文' : '打开或开始一场会议后即可提问' : meta}</p>}
+          {(view === 'chat' || view === 'meeting') && <p className="meta">{recording && view === 'meeting' && <RecordingPill startedAt={meeting?.metadata.started_at} />}{view === 'chat' ? meeting ? meeting.metadata.title + ' · 回答时按需查阅完整原文' : '打开或开始一场会议后即可提问' : meta}</p>}
         </div>
         {view === 'meeting' && <button className="ui-button" title="就这场会议提问，回答时按需查阅完整原文" onClick={() => showView('chat')}><Icon glyph="" />会议问答</button>}
         {view === 'meeting' && <SummarySchedule configuration={model.configuration} connected={model.connected} busy={busy} />}

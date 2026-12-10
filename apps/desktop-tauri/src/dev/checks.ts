@@ -5,7 +5,7 @@ import Caption from '../Caption';
 import { HistoryMeetingActions } from '../features/notes-export';
 import { applyEvent, initial, loadChat, loadHello, loadMeeting } from '../model';
 import type { BackendMethod, BackendParams, BackendResult } from '../protocol/client';
-import type { BackendEventEnvelope, BackendEventName, BackendPayloads } from '../protocol/events';
+import type { BackendEventEnvelope, BackendEventName, BackendPayloads, BackendSubscription } from '../protocol/events';
 import type { AudioSourceState, CaptionState, ChatConversation, ChatMessage, Configuration, DeviceInfo, Hello, MeetingData, MeetingItem, Snapshot, StartupInfo, SummaryEntry } from '../protocol/types';
 import { subscribeEvent } from '../state/events';
 import { createViewState, describeView, type MainView } from '../state/view';
@@ -373,9 +373,43 @@ export async function runChecks() {
   results.push('异常与未处理拒绝的诊断字段只含类型及本地代码位置');
 
   results.push(...await checkBrowserMock());
+  results.push(await checkMeetingProfile());
 
   for (const module of Object.values(featureChecks)) results.push(...await module.runChecks());
   return results;
+}
+
+async function checkMeetingProfile() {
+  const channel = new BroadcastChannel('t5b-check-' + crypto.randomUUID());
+  const mock = createBrowserMock(new URLSearchParams('empty&profile'), channel);
+  const profile = mock.profile!;
+  const call: DesktopClient['backend_call'] = (method, ...params) =>
+    mock.invoke('backend_call', { method, params: params[0] ?? {} });
+  const state = new DesktopState('light', {
+    listen: mock.listen,
+    backend_call: call,
+    backend_subscribe: () => mock.invoke<BackendSubscription>('backend_subscribe', {}),
+    backend_connect: () => mock.invoke<Hello>('backend_connect', {}),
+  });
+  try {
+    await state.start();
+    await call('session.start', { mode: 'meeting', title: '', file: null, selection: { source: 'both', language: 'auto' } });
+    check(!!state.value.preparation, '模拟会话未进入准备读秒');
+    profile.beginRecording();
+    check(state.value.active && !state.value.preparation, '录制开始后仍残留准备读秒');
+    const captionsBefore = state.value.captions;
+    profile.pushCaption(1);
+    check(state.value.captions === captionsBefore, '待定字幕更新复制了整段确认字幕历史');
+    profile.pushCaption(4);
+    check(state.value.captions.length === 1 && state.value.meeting?.entries.length === 1, '确认字幕或语义原文未投影');
+    await call('session.stop');
+    check(!state.value.active && !state.value.preparation && state.value.finishedSession === state.value.session_id &&
+      state.value.state === 'ended' && !state.value.pending, '会议结束后仍残留录制、准备或待定字幕状态');
+    const { backend } = profile.counts();
+    check(backend['session.start'] === 1 && backend['session.stop'] === 1 && !backend.snapshot &&
+      !backend['devices.list'] && !backend['chat.usage'] && !backend['subtitle.split'], '主会议视图的字幕流触发了额外后台请求');
+    return '性能夹具覆盖准备、录制、结束及主窗口流式事件请求边界';
+  } finally { state.dispose(); channel.close(); }
 }
 
 async function checkBrowserMock() {

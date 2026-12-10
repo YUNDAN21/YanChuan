@@ -15,6 +15,9 @@ type MockEvent = { [K in BackendEventName]: { name: K; payload: BackendPayloads[
 export function createBrowserMock(query: URLSearchParams, channel: Pick<BroadcastChannel, 'onmessage' | 'postMessage'>) {
   const listeners = new Map<string, Set<(value: any) => void>>();
   const isCaption = query.has('captions');
+  const profiling = query.has('profile') && !isCaption;
+  const requests = new Map<string, number>();
+  const commands = new Map<string, number>();
   const clone = <T,>(value: T): T => structuredClone(value);
   let seq = 0, backendSeq = 0, deviceReads = 0, watching = query.has('watch');
   const today = new Date(); today.setHours(10, 30, 0, 0);
@@ -102,6 +105,7 @@ export function createBrowserMock(query: URLSearchParams, channel: Pick<Broadcas
     exportError: query.has('export-error') ? '会议内容已保存，导出文件写入失败；请检查目录权限或磁盘空间后重试导出。' : '',
   });
   async function backend(method: BackendMethod, params: Fixture) {
+    if (profiling) requests.set(method, (requests.get(method) ?? 0) + 1);
     if (method === 'devices.list' && query.has('devices-drop') && deviceReads++ > 0) return [];
     if (method === 'chat.send' && query.has('chat-send-error')) {
       await new Promise(resolve => setTimeout(resolve, 700));
@@ -140,18 +144,25 @@ export function createBrowserMock(query: URLSearchParams, channel: Pick<Broadcas
       }
       case 'appearance.set': configuration.appearance = params.mode; event('appearance', params.mode); return params.mode;
       case 'session.start':
-        snapshot.active = true; snapshot.mode = params.mode; snapshot.state = 'recording'; snapshot.session_id = 'preview-session-' + (seq + 1);
+        snapshot.active = true; snapshot.mode = params.mode; snapshot.state = profiling ? 'preparing' : 'recording'; snapshot.session_id = 'preview-session-' + (seq + 1);
         if (params.mode !== 'captions') {
           snapshot.meeting = { ...clone(meeting), directory: 'TAURI_UI_PREVIEW_FIXTURE/new-' + seq, metadata: { ...meeting.metadata, id: 'preview-new-' + seq, title: params.title || '新会议', started_at: new Date().toISOString(), ended_at: null, summary_cursor: 0 }, entries: [], summaries: [] };
           snapshot.summary_busy = false; snapshot.summary_state = initial.summary_state;
           meetings.unshift(snapshot.meeting); event('meeting.loaded', snapshot.meeting);
         }
         snapshot.audio_source = { source: params.selection.source, switching: false };
-        event('state', { state: 'recording', mode: params.mode, active: true }); event('captions.reset', null);
-        snapshot.captions = []; snapshot.pending = { key: 'pending-preview', text: '这是开发预览字幕，不会打开音频设备。', start_seconds: 0, pending: true };
+        event('state', { state: snapshot.state, mode: params.mode, active: true }); event('captions.reset', null);
+        snapshot.captions = []; snapshot.pending = profiling ? null : { key: 'pending-preview', text: '这是开发预览字幕，不会打开音频设备。', start_seconds: 0, pending: true };
         snapshot.translation_units = []; snapshot.translations = [];
+        if (profiling) event('progress', { stage: 'engine_load', state: 'started', seconds: 0 });
         event('captions', { confirmed: [], pending: snapshot.pending }); return { session_id: snapshot.session_id };
-      case 'session.stop': snapshot.active = false; snapshot.state = 'ended'; snapshot.pending = null; event('state', { state: 'ended', mode: snapshot.mode, active: false }); event('finished', null); return true;
+      case 'session.stop':
+        if (profiling && snapshot.meeting) {
+          snapshot.meeting.metadata.ended_at = new Date().toISOString();
+          snapshot.meeting.metadata.status = 'ended';
+        }
+        snapshot.active = false; snapshot.state = 'ended'; snapshot.pending = null;
+        event('state', { state: 'ended', mode: snapshot.mode, active: false }); event('finished', null); return true;
       case 'session.source': snapshot.audio_source = { source: params.source, switching: false }; event('session.source', snapshot.audio_source); return clone(snapshot.audio_source);
       case 'subtitle.split': {
         // Approximate fixture wrapping only; production delegates all splitting to the backend.
@@ -165,6 +176,7 @@ export function createBrowserMock(query: URLSearchParams, channel: Pick<Broadcas
     }
   }
   async function invoke<T>(command: string, args: Fixture): Promise<T> {
+    if (profiling && command !== 'backend_call') commands.set(command, (commands.get(command) ?? 0) + 1);
     let result: unknown = null;
     switch (command) {
       case 'startup_info': result = { theme: configuration.appearance, verify_startup: query.has('verify-startup'), verify_exit: query.has('verify-exit'), verify_pcm: null, version: '0.1.0' }; break;
@@ -209,7 +221,32 @@ export function createBrowserMock(query: URLSearchParams, channel: Pick<Broadcas
     }
     return result as T;
   }
-  return { invoke, listen };
+  const profile = profiling ? {
+    counts: () => ({ backend: Object.fromEntries(requests), commands: Object.fromEntries(commands) }),
+    beginRecording() {
+      if (snapshot.state !== 'preparing') throw new Error('Expected preparing mock meeting');
+      event('progress', { stage: 'engine_load', state: 'completed', seconds: 2 });
+      snapshot.state = 'recording';
+      event('state', { state: 'recording', mode: 'meeting', active: true });
+    },
+    pushCaption(index: number) {
+      if (snapshot.state !== 'recording' || !snapshot.meeting) throw new Error('Expected recording mock meeting');
+      const seconds = index / 2;
+      const id = snapshot.meeting.entries.length + 1;
+      const key = 'profile-' + id;
+      const text = '这是无声性能测量用的合成会议字幕，第 ' + id + ' 段。';
+      const confirmed = index % 4 === 0 ? [{ key, text, start_seconds: seconds - 1.5 }] : [];
+      if (confirmed.length) {
+        const entry = { id, source_key: key, text, start_seconds: seconds - 1.5, end_seconds: seconds };
+        snapshot.meeting.entries.push(entry);
+        snapshot.captions.push(...confirmed);
+        event('transcript', entry);
+      }
+      snapshot.pending = { key: 'profile-pending', text: '模拟待定字幕 ' + index, start_seconds: seconds, pending: true };
+      event('captions', { confirmed, pending: snapshot.pending });
+    },
+  } : undefined;
+  return { invoke, listen, profile };
 }
 
 let browserMock: ReturnType<typeof createBrowserMock> | undefined;
@@ -218,3 +255,4 @@ function currentMock() {
 }
 export const invoke: ReturnType<typeof createBrowserMock>['invoke'] = (command, args) => currentMock().invoke(command, args);
 export const listen: ReturnType<typeof createBrowserMock>['listen'] = (name, handler) => currentMock().listen(name, handler);
+export const profilePreview = () => currentMock().profile;

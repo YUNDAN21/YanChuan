@@ -472,7 +472,9 @@ fn captions_set_watch(
 fn publish_caption(app: &tauri::AppHandle, state: &AppState) -> Value {
     let mut current = state.caption.lock().unwrap();
     current["watching"] = json!(*state.watching.lock().unwrap());
-    let _ = app.emit_to("captions", "caption-state", current.clone());
+    if state.caption_visible.load(Ordering::SeqCst) {
+        let _ = app.emit_to("captions", "caption-state", &*current);
+    }
     current.clone()
 }
 #[tauri::command]
@@ -483,19 +485,25 @@ fn captions_state(
     value: Option<Value>,
 ) -> Result<Value, String> {
     require_app_window(window.label())?;
-    if let Some(value) = value {
+    if let Some(mut value) = value {
         require_main(window.label())?;
         if !value.is_object() {
             return Err("字幕状态必须是对象".into());
         }
-        if let Some(status) = value["status"].as_str()
+        let mut current = state.caption.lock().unwrap();
+        value["watching"] = json!(*state.watching.lock().unwrap());
+        if value["status"] != current["status"]
+            && let Some(status) = value["status"].as_str()
             && let Some(tray) = app.tray_by_id("main-tray")
         {
             let text: String = format!("言川 · {status}").chars().take(120).collect();
             let _ = tray.set_tooltip(Some(text));
         }
-        *state.caption.lock().unwrap() = value;
-        return Ok(publish_caption(&app, &state));
+        *current = value;
+        if state.caption_visible.load(Ordering::SeqCst) {
+            let _ = app.emit_to("captions", "caption-state", &*current);
+        }
+        return Ok(current.clone());
     }
     let mut current = state.caption.lock().unwrap().clone();
     current["watching"] = json!(*state.watching.lock().unwrap());
