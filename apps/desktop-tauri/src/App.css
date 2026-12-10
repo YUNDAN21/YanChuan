@@ -142,8 +142,10 @@ button:where(.ui-button):hover { background: var(--hover); }
 .katex-display { text-align: left; margin: 0; }
 .katex-display > .katex { text-align: left; }
 .ui-modal-backdrop { position: fixed; inset: 0; background: #0005; display: grid; place-items: center; z-index: 20; }
-.ui-modal { width: min(460px, calc(100vw - 48px)); background: var(--base); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 12px 40px #0004; max-height: calc(100dvh - 24px); overflow: auto; }
+.ui-modal { width: min(460px, calc(100vw - 48px)); background: var(--base); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 12px 40px #0004; max-height: calc(100dvh - 24px); display: flex; flex-direction: column; overflow: clip; }
+.ui-modal-title, .ui-modal-footer { flex: none; }
 .ui-modal-title { margin: 24px 24px 12px; font-size: 20px; font-weight: 600; }
+.ui-modal-body { min-height: 0; overflow: auto; overscroll-behavior: contain; }
 .ui-modal-description { margin: 0 24px 24px; line-height: 1.75; }
 .ui-modal-footer { display: flex; gap: 8px; padding: 20px 24px; border-top: 1px solid var(--line); background: var(--layer); }
 .delete-modal .ui-modal-footer > button { flex: 1; }

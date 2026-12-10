@@ -1,0 +1,309 @@
+"""Assemble an audited Windows x64 Tauri portable release and ZIP."""
+
+import argparse
+import json
+import re
+import shutil
+import struct
+import zipfile
+from datetime import UTC, datetime
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from package_desktop import MANIFEST, NATIVE_FILES, copy_file, release_manifest
+from package_desktop_rust import MARKER, validate_release_paths, write_manifest
+from package_installer_rust import RUST_BACKEND, scan_payload_credentials
+from rust_release_assets import (
+    ORT_DLLS,
+    VC_CRT_DLLS,
+    copy_ort_runtime,
+    copy_vc_runtime,
+    write_rust_licenses,
+)
+
+ROOT = Path(__file__).resolve().parents[1]
+T4 = ROOT / "work/tauri/t4"
+PACKAGE = T4 / "dist/YanChuan-tauri"
+FRONTEND = "YanChuan.exe"
+STAMP = "YanChuan.build.json"
+TAURI = ROOT / "apps/desktop-tauri"
+NATIVE = "backend/native"
+NATIVE_MANIFEST = f"{NATIVE}/runtime-manifest.json"
+DLLS = {
+    *(f"backend/{name}" for name in (*ORT_DLLS, *VC_CRT_DLLS)),
+    *(f"{NATIVE}/{name}" for name in NATIVE_FILES if name.endswith(".dll")),
+}
+PAYLOAD_FILES = {
+    FRONTEND,
+    STAMP,
+    MARKER,
+    RUST_BACKEND,
+    "Assets/AppIcon.ico",
+    "THIRD-PARTY-RUST.json",
+    "THIRD-PARTY-RUST-NOTICES.txt",
+    "THIRD-PARTY-UI-NOTICES.txt",
+    "使用说明.txt",
+    "backend/ONNXRUNTIME-LICENSE",
+    "backend/ONNXRUNTIME-ThirdPartyNotices.txt",
+    "backend/VC-REDIST.txt",
+    *(f"{NATIVE}/{name}" for name in NATIVE_FILES),
+    NATIVE_MANIFEST,
+    *DLLS,
+}
+ASSET = re.compile(r"/assets/[\w.-]+\.(?:js|css)", re.ASCII)
+VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
+
+
+def read_json(path):
+    return json.loads(path.read_text("utf-8-sig"))
+
+
+def runtime_marker(version):
+    return {
+        "format": 1,
+        "version": version,
+        "backend": "rust",
+        "architecture": "win-x64",
+        "native_runtime": f"{NATIVE}/crispasr.dll",
+    }
+
+
+def verify_build_stamp(directory):
+    exe = directory / FRONTEND
+    stamp = read_json(directory / STAMP)
+    stat = exe.stat()
+    seconds, nanos = divmod(stat.st_mtime_ns, 1_000_000_000)
+    utc = datetime.fromtimestamp(seconds, UTC).strftime("%Y-%m-%dT%H:%M:%S")
+    timestamp = f"{utc}.{nanos // 100:07d}Z"
+    assets = stamp.get("entry_assets")
+    if (
+        stamp.get("exe_size") != stat.st_size
+        or stamp.get("exe_last_write_utc") != timestamp
+        or not isinstance(assets, list)
+        or any(not isinstance(asset, str) or not ASSET.fullmatch(asset) for asset in assets)
+        or not any(asset.endswith(".js") for asset in assets)
+    ):
+        raise ValueError("YanChuan.build.json does not match YanChuan.exe")
+    image = exe.read_bytes()
+    if not image.startswith(b"MZ") or any(asset.encode("ascii") not in image for asset in assets):
+        raise ValueError("YanChuan.exe is missing embedded Tauri entry assets")
+
+
+def native_entries(manifest):
+    entries = manifest.get("files", [])
+    if (
+        not isinstance(entries, list)
+        or len(entries) != len(NATIVE_FILES)
+        or any(
+            not isinstance(entry, dict)
+            or not isinstance(entry.get("name"), str)
+            or type(entry.get("bytes")) is not int
+            for entry in entries
+        )
+        or {entry["name"] for entry in entries} != NATIVE_FILES
+    ):
+        raise ValueError("Native runtime manifest does not match the DLL and license allowlist")
+    return entries
+
+
+def audit_package(package, *, require_manifest=True):
+    if package.is_symlink() or package.is_junction() or not package.is_dir():
+        raise ValueError("Portable package must be a regular directory")
+    validate_release_paths(package)
+    expected = PAYLOAD_FILES | ({MANIFEST} if require_manifest else set())
+    folders = {parent for name in expected for parent in Path(name).parents if parent != Path(".")}
+    files = set()
+    for path in package.rglob("*"):
+        relative = path.relative_to(package)
+        name = path.name.casefold()
+        if path.is_dir() and relative in folders:
+            continue
+        if name.startswith("microsoft.windowsappruntime") or path.suffix.lower() in {
+            ".pri",
+            ".winmd",
+        }:
+            raise ValueError(f"Windows App SDK or WinUI asset is forbidden: {relative.as_posix()}")
+        if path.suffix.lower() == ".dll" and relative.as_posix() not in DLLS:
+            raise ValueError(f"DLL outside the Tauri allowlist: {relative.as_posix()}")
+        if not path.is_file() or relative.as_posix() not in expected:
+            raise ValueError(f"Unexpected Tauri payload entry: {relative.as_posix()}")
+        files.add(relative.as_posix())
+    if missing := expected - files:
+        raise ValueError(f"Tauri payload is missing: {min(missing)}")
+
+    marker = read_json(package / MARKER)
+    version = marker.get("version", "")
+    if (
+        not isinstance(version, str)
+        or not VERSION.fullmatch(version)
+        or marker != runtime_marker(version)
+    ):
+        raise ValueError("Invalid Tauri runtime marker")
+    for entry in native_entries(read_json(package / NATIVE_MANIFEST)):
+        if (package / NATIVE / entry["name"]).stat().st_size != entry["bytes"]:
+            raise ValueError(f"Native runtime file size differs: {entry['name']}")
+    verify_build_stamp(package)
+    listing = release_manifest(package, ())
+    scan_files = listing["files"].copy()
+    if require_manifest:
+        if read_json(package / MANIFEST) != listing:
+            raise ValueError("Portable payload differs from release-manifest.json")
+        scan_files.append({"path": MANIFEST, "bytes": (package / MANIFEST).stat().st_size})
+    scan_payload_credentials(package, scan_files)
+    return marker, listing
+
+
+def write_ui_notices(package):
+    # The installed Vite project keeps a flat runtime npm dependency tree.
+    pending = set(read_json(TAURI / "package.json")["dependencies"])
+    notices = {}
+    while pending:
+        name = min(pending)
+        pending.remove(name)
+        source = TAURI / "node_modules" / name
+        metadata = read_json(source / "package.json")
+        licenses = sorted(
+            path
+            for path in source.iterdir()
+            if path.is_file() and path.name.upper().startswith(("LICENSE", "NOTICE", "COPYING"))
+        )
+        if not licenses:
+            raise ValueError(f"Missing UI license files for {name}")
+        title = f"=== {name} {metadata['version']} ({metadata['license']}) ==="
+        notices[name] = "\n".join(
+            [title, *(f"--- {path.name} ---\n{path.read_text('utf-8-sig')}" for path in licenses)]
+        )
+        pending.update(set(metadata.get("dependencies", {})) - notices.keys())
+    (package / "THIRD-PARTY-UI-NOTICES.txt").write_text(
+        "\n\n".join(notices[name] for name in sorted(notices)) + "\n", "utf-8"
+    )
+
+
+def assemble(package, frontend, backend, ort_dir, vc_redist):
+    verify_build_stamp(frontend.parent)
+    copy_file(frontend, package / FRONTEND)
+    copy_file(frontend.with_name(STAMP), package / STAMP)
+    copy_file(backend, package / RUST_BACKEND)
+    copy_file(TAURI / "src-tauri/icons/icon.ico", package / "Assets/AppIcon.ico")
+    copy_ort_runtime(ROOT, package / "backend", ort_dir=ort_dir)
+    copy_vc_runtime(ROOT, package / "backend", vc_redist=vc_redist)
+
+    source = ROOT / "runtime/native/win-x64"
+    manifest = read_json(source / "runtime-manifest.json")
+    entries = native_entries(manifest)
+    for entry in entries:
+        copy_file(source / entry["name"], package / NATIVE / entry["name"])
+    (package / NATIVE_MANIFEST).write_text(
+        json.dumps(
+            {
+                "runtime": manifest["runtime"],
+                "files": [{"name": entry["name"], "bytes": entry["bytes"]} for entry in entries],
+            },
+            indent=2,
+        )
+        + "\n",
+        "utf-8",
+    )
+    write_rust_licenses(ROOT, package)
+    write_ui_notices(package)
+
+    version = read_json(TAURI / "src-tauri/tauri.conf.json")["version"]
+    (package / MARKER).write_text(json.dumps(runtime_marker(version), indent=2) + "\n", "utf-8")
+    (package / "使用说明.txt").write_text(
+        f"言川 {version} Windows x64 便携版\n\n"
+        "解压全部文件后，双击 YanChuan.exe。\n"
+        "运行需要 Microsoft Edge WebView2 Evergreen 运行时。\n"
+        "官方下载页：https://developer.microsoft.com/microsoft-edge/webview2/\n"
+        "首次使用时，在「模型管理」中下载模型，或选择已有的兼容模型。\n"
+        "GPU 识别需要支持 Vulkan 的显卡驱动。\n"
+        "配置和会议保存在 %LOCALAPPDATA%\\YanChuan。"
+        "若已有 %LOCALAPPDATA%\\LiveCaptions，继续使用原目录。\n",
+        "utf-8",
+    )
+
+
+def archive_package(package, archive, files):
+    with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=5) as zipped:
+        for name in sorted(files):
+            source = package / name
+            member = f"{package.name}/{name}"
+            if name != FRONTEND:
+                zipped.write(source, member)
+                continue
+            # ZIP's DOS time rounds to two seconds. Preserve the EXE's Windows FILETIME as well.
+            entry = zipfile.ZipInfo.from_file(source, member)
+            stat = source.stat()
+            epoch_offset = 116_444_736_000_000_000
+            modified = stat.st_mtime_ns // 100 + epoch_offset
+            accessed = stat.st_atime_ns // 100 + epoch_offset
+            created = stat.st_birthtime_ns // 100 + epoch_offset
+            entry.extra = struct.pack(
+                "<HHIHHQQQ", 0x000A, 32, 0, 1, 24, modified, accessed, created
+            )
+            entry.compress_type = zipfile.ZIP_DEFLATED
+            with source.open("rb") as input_file, zipped.open(entry, "w") as output_file:
+                shutil.copyfileobj(input_file, output_file)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--target-dir", type=Path, default=ROOT / "work/tauri/target/slot2")
+    parser.add_argument("--rust-exe", type=Path, required=True)
+    parser.add_argument("--ort-dir", type=Path)
+    parser.add_argument("--vc-redist", type=Path)
+    parser.add_argument("--output", type=Path, default=PACKAGE)
+    args = parser.parse_args()
+    try:
+        output = args.output.absolute()
+        archive = output.with_name(output.name + ".zip")
+        if any(path.exists() or path.is_symlink() for path in (output, archive)):
+            raise FileExistsError("Choose a new output path for the portable directory and ZIP")
+        output.parent.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(prefix=".tauri-", dir=output.parent) as scratch:
+            package = Path(scratch) / output.name
+            temporary_zip = Path(scratch) / archive.name
+            assemble(
+                package,
+                args.target_dir / "release" / FRONTEND,
+                args.rust_exe,
+                args.ort_dir,
+                args.vc_redist,
+            )
+            _, listing = audit_package(package, require_manifest=False)
+            write_manifest(package, listing)
+            archive_package(package, temporary_zip, PAYLOAD_FILES | {MANIFEST})
+            package.rename(output)
+            try:
+                temporary_zip.rename(archive)
+            except OSError:
+                output.rename(package)
+                raise
+    except (OSError, ValueError, RuntimeError) as exc:
+        parser.exit(1, f"Tauri packaging failed: {exc}\n")
+
+    sizes = {item["path"]: item["bytes"] for item in listing["files"]}
+    total = listing["bytes"] + (output / MANIFEST).stat().st_size
+    frontend = sizes[FRONTEND]
+    backend = sizes[RUST_BACKEND]
+    native = sum(sizes[name] for name in DLLS)
+    print(
+        json.dumps(
+            {
+                "directory": str(output),
+                "zip": str(archive),
+                "total_bytes": total,
+                "frontend_bytes": frontend,
+                "backend_bytes": backend,
+                "native_library_bytes": native,
+                "other_bytes": total - frontend - backend - native,
+                "zip_bytes": archive.stat().st_size,
+                "audit": "passed",
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
+
+
+if __name__ == "__main__":
+    main()

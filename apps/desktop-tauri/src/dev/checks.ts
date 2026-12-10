@@ -11,6 +11,7 @@ import { subscribeEvent } from '../state/events';
 import { createViewState, describeView, type MainView } from '../state/view';
 import { IconButton } from '../ui/IconButton';
 import { Flyout } from '../ui/Flyout';
+import { Modal } from '../ui/Modal';
 import { captionWindowExpanded, compact, meetingGroups } from '../state/projections';
 import styles from '../App.css?raw';
 import { DesktopState, type DesktopClient } from '../state/desktop';
@@ -309,6 +310,17 @@ export async function runChecks() {
   check(caption.includes('aria-label="翻译设置"') && caption.indexOf('翻译设置') < caption.indexOf('展开历史'), '字幕底栏翻译插槽位置不一致');
   check(!captionWindowExpanded(false, false) && captionWindowExpanded(false, true) && captionWindowExpanded(true, true) && captionWindowExpanded(true, false), '翻译设置开关或历史展开的窗口高度错误');
   results.push('字幕翻译设置开关与历史展开的窗口高度投影');
+  const modal = renderToStaticMarkup(createElement(Modal, {
+    title: '模型管理', description: '模型说明', footer: createElement('button', null, '关闭'), onClose: () => {},
+  }, '模型列表'));
+  check(/<h2 class="ui-modal-title"[^>]*>模型管理<\/h2><div class="ui-modal-body"><p[^>]*>模型说明<\/p>模型列表<\/div><footer class="ui-modal-footer"><button>关闭<\/button><\/footer>/.test(modal),
+    '弹窗标题及关闭操作必须位于滚动正文之外');
+  const modalStyle = styles.match(/\.ui-modal\s*\{([^}]*)\}/)?.[1] ?? '';
+  const bodyStyle = styles.match(/\.ui-modal-body\s*\{([^}]*)\}/)?.[1] ?? '';
+  check(['max-height: calc(100dvh - 24px)', 'display: flex', 'flex-direction: column', 'overflow: clip'].every(rule => modalStyle.includes(rule)) &&
+    /\.ui-modal-title,\s*\.ui-modal-footer\s*\{\s*flex:\s*none;/.test(styles) &&
+    ['min-height: 0', 'overflow: auto'].every(rule => bodyStyle.includes(rule)), '弹窗应限制在视口内，仅正文可收缩和滚动');
+  results.push('共享弹窗限制视口高度，仅正文滚动，标题和底部操作固定');
   const flyoutProps = { label: '问答选项', trigger: '选项', children: () => '内容' };
   const defaultFlyout = renderToStaticMarkup(createElement(Flyout, flyoutProps));
   const topFlyout = renderToStaticMarkup(createElement(Flyout, { ...flyoutProps, placement: 'top' }));

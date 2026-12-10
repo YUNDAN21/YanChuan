@@ -44,8 +44,10 @@ export function Modal({ title, children, footer, description, className = '', ro
       }
     }}>
     <h2 className="ui-modal-title" id={id}>{title}</h2>
-    {description !== undefined && <p className="ui-modal-description" id={id + '-description'}>{description}</p>}
-    {children}
+    <div className="ui-modal-body">
+      {description !== undefined && <p className="ui-modal-description" id={id + '-description'}>{description}</p>}
+      {children}
+    </div>
     {footer && <footer className="ui-modal-footer">{footer}</footer>}
   </section></div>;
   return typeof document === 'undefined' ? dialog : createPortal(dialog, document.body);
