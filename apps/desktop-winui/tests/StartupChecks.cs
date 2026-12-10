@@ -6,7 +6,7 @@ using LiveCaptions.Desktop.ViewModels;
 
 static class StartupChecks
 {
-    public static async Task RunAsync()
+    public static async Task RunAsync(string firstCaptionEvent = "captions.pending")
     {
         var backend = new StartupBackend();
         var model = new DesktopViewModel(backend);
@@ -32,6 +32,64 @@ static class StartupChecks
         if (model.Connected) throw new Exception("Failed startup marked the model connected");
         await CheckEarlyNotificationsAsync();
         Console.WriteLine("PASS: parallel startup, single hello, original initialization order and reconnect");
+        CheckFirstCaption(firstCaptionEvent);
+    }
+
+    private static void CheckFirstCaption(string firstCaptionEvent)
+    {
+        const string traceVariable = "YANCHUAN_STARTUP_TRACE";
+        var previousTrace = Environment.GetEnvironmentVariable(traceVariable);
+        var trace = Path.GetTempFileName();
+        try
+        {
+            Environment.SetEnvironmentVariable(traceVariable, trace);
+            var backend = new StartupBackend();
+            var model = new DesktopViewModel(backend);
+            backend.Emit("transcript", new TranscriptEntry(1, "empty", 0, 1, ""));
+            backend.Emit("captions", new { confirmed = Array.Empty<CaptionEntry>(), pending = (CaptionEntry?)null });
+            backend.Emit("captions", new { confirmed = new[] { new CaptionEntry("blank", " \t", 0) },
+                pending = new CaptionEntry("blank-pending", " \t", 0, true) });
+            if (new FileInfo(trace).Length != 0) throw new Exception("Empty captions started the trace");
+
+            const string text = "fixture caption text";
+            var caption = new CaptionEntry("first", text, 1);
+            switch (firstCaptionEvent)
+            {
+                case "transcript":
+                    backend.Emit("transcript", new TranscriptEntry(2, "first", 1, 2, text));
+                    break;
+                case "captions.confirmed":
+                    backend.Emit("captions", new { confirmed = new[] { caption }, pending = (CaptionEntry?)null });
+                    break;
+                case "captions.pending":
+                    backend.Emit("captions", new { confirmed = Array.Empty<CaptionEntry>(), pending = caption with { Pending = true } });
+                    break;
+                default:
+                    throw new ArgumentException("Unknown first caption fixture", nameof(firstCaptionEvent));
+            }
+
+            var firstLine = File.ReadAllLines(trace).Single();
+            using var record = JsonDocument.Parse(firstLine);
+            var metric = record.RootElement;
+            if (metric.EnumerateObject().Count() != 3 || metric.GetProperty("stage").GetString() != "first_caption" ||
+                metric.GetProperty("pid").GetInt32() != Environment.ProcessId || metric.GetProperty("seconds").GetDouble() < 0 ||
+                firstLine.Contains(text, StringComparison.Ordinal))
+                throw new Exception("First caption trace has unexpected data");
+
+            backend.Emit("captions.reset", (object?)null);
+            backend.Emit("captions", new { confirmed = new[] { caption }, pending = (CaptionEntry?)null });
+            var otherBackend = new StartupBackend();
+            var otherModel = new DesktopViewModel(otherBackend);
+            otherBackend.Emit("transcript", new TranscriptEntry(1, "next", 0, 1, text));
+            if (File.ReadAllLines(trace) is not [var onlyLine] || onlyLine != firstLine)
+                throw new Exception("First caption was recorded again in the same process");
+            Console.WriteLine($"PASS: first caption from {firstCaptionEvent}, once per process and without caption text");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(traceVariable, previousTrace);
+            File.Delete(trace);
+        }
     }
 
     private static async Task CheckEarlyNotificationsAsync()
@@ -70,6 +128,9 @@ static class StartupChecks
         public readonly TaskCompletionSource<Hello> Hello = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public int Calls;
         public readonly List<string> Methods = [];
+        private long sequence;
+        public void Emit(string name, object? payload) => EventReceived?.Invoke(new BackendEvent(++sequence,
+            "fixture-session", name, JsonSerializer.SerializeToElement(payload, WireJson.Options)));
         public Task<Hello> ConnectAsync()
         {
             Interlocked.Increment(ref Calls);

@@ -10,6 +10,7 @@ namespace LiveCaptions.Desktop.ViewModels;
 public sealed class DesktopViewModel : INotifyPropertyChanged
 {
     private static readonly PropertyChangedEventArgs AllPropertiesChanged = new(null);
+    private static int firstCaptionRecorded;
     public IBackendClient Backend { get; }
     public Action<Action> Post { get; set; } = action => action();
     public event PropertyChangedEventHandler? PropertyChanged;
@@ -237,6 +238,12 @@ public sealed class DesktopViewModel : INotifyPropertyChanged
         Error = error.Message; Notify("error");
     }
 
+    private static void RecordFirstCaption(string? text)
+    {
+        if (!string.IsNullOrWhiteSpace(text) && Interlocked.Exchange(ref firstCaptionRecorded, 1) == 0)
+            StartupMetrics.Record("first_caption");
+    }
+
     private void Apply(BackendEvent value)
     {
         if (value.Seq <= sequence) return;
@@ -280,12 +287,20 @@ public sealed class DesktopViewModel : INotifyPropertyChanged
                 if (ApplyChatPreview(WireJson.Read<ChatPreview>(value.Payload)))
                     Changed?.Invoke("chat.preview");
                 return;
-            case "transcript": Entries.Add(WireJson.Read<TranscriptEntry>(value.Payload)); break;
+            case "transcript":
+                var entry = WireJson.Read<TranscriptEntry>(value.Payload);
+                RecordFirstCaption(entry.Text);
+                Entries.Add(entry);
+                break;
             case "captions":
                 foreach (var item in WireJson.Read<List<CaptionEntry>>(value.Payload.GetProperty("confirmed")))
+                {
+                    RecordFirstCaption(item.Text);
                     Captions.Add(item);
+                }
                 var pending = value.Payload.GetProperty("pending");
                 Pending = pending.ValueKind == JsonValueKind.Null ? null : WireJson.Read<CaptionEntry>(pending);
+                RecordFirstCaption(Pending?.Text);
                 break;
             case "captions.reset":
                 Captions.Clear(); Pending = null;

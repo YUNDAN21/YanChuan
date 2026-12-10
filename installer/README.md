@@ -28,3 +28,35 @@ uv run --project apps/desktop-backend --no-sync python scripts/package_installer
 ```powershell
 uv run --project apps/desktop-backend --no-sync python scripts/verify_installer.py --installer dist/YanChuan-0.3.0-Setup-x64.exe --package dist/YanChuan-0.3.0-win-x64 --output data/verification/yanchuan-installer
 ```
+
+## Rust 后台
+
+Rust 版载荷包含 WinUI 和 `backend/yanchuan-backend.exe`。启动时，WinUI 从 `yanchuan.runtime.json` 选择包内后台。ONNX Runtime 1.31.x、VS2022 x64 CRT 及其许可证放在 `backend/`，CrispASR 和 GGML 放在 `backend/native/`。Rust 依赖的许可证记录在 `THIRD-PARTY-RUST.json` 和 `THIRD-PARTY-RUST-NOTICES.txt`。载荷排除 Python 运行时、模型、会议和本地配置。凭据检查按模式扫描载荷，发布清单记录文件路径和字节数。
+
+### 构建 Rust 载荷和安装包
+
+在仓库根目录的 PowerShell 中执行。准备已还原自包含 WinUI 发布依赖的 MSBuild 环境、Windows x64 MSVC Rust 工具链、离线 Cargo 缓存、VS2022 x64 CRT 和 NSIS 3.13。下例使用项目的 Cargo 缓存和已有的 NSIS，按实际位置设置 `$compiler`，输出目录和安装包名中的版本应与 `LiveCaptions.csproj` 一致。
+
+```powershell
+$package = 'dist/YanChuan-0.3.0-rust-win-x64'
+$setup = 'dist/YanChuan-0.3.0-rust-Setup-x64.exe'
+$build = 'work/installer-build/YanChuan-0.3.0-rust-Setup-x64'
+$compiler = (Resolve-Path -LiteralPath '..\LiveCaptions\work\installer-tools\nsis\nsis-3.13\Bin\makensis.exe').Path
+
+uv run --project apps/desktop-backend --no-sync --offline python scripts/package_desktop_rust.py --no-restore --no-archive --output $package --cargo-home work/rust/cargo-home
+if ($LASTEXITCODE -ne 0) { throw 'Rust 载荷构建失败' }
+uv run --project apps/desktop-backend --no-sync --offline python scripts/package_installer_rust.py --package $package --compiler $compiler --output $setup --build-directory $build
+if ($LASTEXITCODE -ne 0) { throw 'Rust 安装包构建失败' }
+```
+
+载荷脚本会调用 MSBuild 发布 WinUI，并以离线、锁定依赖的方式编译 `lc-backend`。保留 `--no-archive` 可只生成供 NSIS 使用的目录，去掉该参数会另生成 ZIP。已有的 Release 后台可用 `--rust-exe` 指定。ONNX Runtime 默认取自桌面后端 `.venv` 的 `onnxruntime` 包，可用 `--ort-dir` 指定其他 1.31.x 资产目录。CRT 按 `--vc-redist`、`VCToolsRedistDir`、`vswhere.exe` 的顺序查找。NSIS 编译日志位于 `$build/compile.log`，体积和编译记录附在安装包旁的同名 JSON 中。
+
+### 无声验证 Rust 载荷
+
+从仓库根目录运行下列命令。用已有模型目录替换 `$models` 的占位值。每轮使用新建的验证目录以隔离数据。验证脚本从载荷启动 Rust 后台，检查公开 PCM 的转写和实际加载的 CrispASR、ONNX Runtime 路径。
+
+```powershell
+$models = (Resolve-Path -LiteralPath '<已有模型目录>').Path
+$verify = 'work/rust/step4/runs/portable-rust'
+uv run --project apps/desktop-backend --no-sync --offline python scripts/verify_portable_rust.py --package $package --model-store $models --audio data/samples/long-public-zh.wav --data-root "$verify/data-root" --report "$verify/verify.json"
+```
