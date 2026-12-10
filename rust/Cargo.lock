@@ -219,7 +219,7 @@ dependencies = [
 
 [[package]]
 name = "lc-asr-audio-file"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "claxon",
  "lc-asr-core",
@@ -230,7 +230,7 @@ dependencies = [
 
 [[package]]
 name = "lc-asr-core"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "lc-pycompat",
  "serde",
@@ -240,7 +240,7 @@ dependencies = [
 
 [[package]]
 name = "lc-asr-dsp"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "rustfft",
  "serde_json",
@@ -248,7 +248,7 @@ dependencies = [
 
 [[package]]
 name = "lc-asr-native"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "lc-asr-core",
  "lc-pycompat",
@@ -259,7 +259,7 @@ dependencies = [
 
 [[package]]
 name = "lc-asr-pipeline"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "lc-asr-audio-file",
  "lc-asr-core",
@@ -272,7 +272,7 @@ dependencies = [
 
 [[package]]
 name = "lc-asr-segment"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "lc-asr-core",
  "lc-asr-dsp",
@@ -282,7 +282,7 @@ dependencies = [
 
 [[package]]
 name = "lc-asr-text"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "lc-asr-core",
  "lc-pycompat",
@@ -291,7 +291,7 @@ dependencies = [
 
 [[package]]
 name = "lc-backend"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "crossbeam-channel",
  "lc-asr-core",
@@ -307,7 +307,7 @@ dependencies = [
 
 [[package]]
 name = "lc-capture"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "crossbeam-channel",
  "lc-asr-core",
@@ -319,7 +319,7 @@ dependencies = [
 
 [[package]]
 name = "lc-capture-wasapi"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "lc-asr-core",
  "lc-capture",
@@ -329,7 +329,7 @@ dependencies = [
 
 [[package]]
 name = "lc-endpoint-smart-turn"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "lc-asr-core",
  "lc-ort",
@@ -340,7 +340,7 @@ dependencies = [
 
 [[package]]
 name = "lc-meetings"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "chrono",
  "lc-pycompat",
@@ -355,7 +355,7 @@ dependencies = [
 
 [[package]]
 name = "lc-ort"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "lc-asr-core",
  "ort",
@@ -365,14 +365,14 @@ dependencies = [
 
 [[package]]
 name = "lc-pycompat"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "lc-service"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "chrono",
  "crossbeam-channel",
@@ -400,7 +400,7 @@ dependencies = [
 
 [[package]]
 name = "lc-tools"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "lc-asr-audio-file",
  "lc-asr-core",
@@ -422,7 +422,7 @@ dependencies = [
 
 [[package]]
 name = "lc-translation"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "lc-pycompat",
  "parking_lot",
@@ -431,7 +431,7 @@ dependencies = [
 
 [[package]]
 name = "lc-vad-silero"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "lc-asr-core",
  "lc-ort",
@@ -440,7 +440,7 @@ dependencies = [
 
 [[package]]
 name = "lc-whisper-features"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "lc-asr-core",
  "lc-asr-dsp",

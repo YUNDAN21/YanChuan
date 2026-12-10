@@ -2,13 +2,27 @@
 
 英文品牌名 **YanChuan**。安装窗口、开始菜单、桌面快捷方式和 Windows 应用列表显示“言川”，程序为 `YanChuan.exe`，安装包命名为 `YanChuan-<版本>-Setup-x64.exe`。
 
-全新安装默认位于 `%LOCALAPPDATA%\Programs\YanChuan`，可自行选择目录。程序、Python、WinUI 与原生库随包提供；模型另行下载，API 密钥、本地配置和会议不进入安装包。
+全新安装默认位于 `%LOCALAPPDATA%\Programs\YanChuan`，可自行选择目录。v0.4.0 随包提供 Tauri 前端、Rust 后台和原生识别运行库。安装与运行需要 Microsoft Edge WebView2 Evergreen，模型另行下载，API 密钥、本地配置和会议不进入安装包。
 
 新用户的数据保存在 `%LOCALAPPDATA%\YanChuan`。已有 `%LOCALAPPDATA%\LiveCaptions` 时应用继续使用原目录，会议、模型、自定义路径与 API 配置保持原值。内部注册键保留旧标识，用于识别原安装位置并原位更新；升级时检查新旧 EXE 的文件占用，要求先退出应用，安装新程序后仅删除明确列出的旧入口文件与快捷方式。
 
 卸载使用明确程序文件清单，不递归删除安装根目录，不删除用户数据或额外保存的模型文件。
 
-## 构建
+## 构建 Tauri + Rust 安装包
+
+用 `scripts/package_desktop_tauri.py` 将已构建的 `YanChuan.exe`、同目录的 `YanChuan.build.json`、Rust 后台和运行库组装为便携目录与 ZIP。构建戳记录前端 EXE 的大小、UTC 修改时间和内嵌入口资源路径。`--target-dir` 指定包含 `release/` 的 Cargo 目标目录。载荷通过检查后，可用 NSIS 3.13 生成安装包。下例中的工具和构建路径按环境填写。
+
+```powershell
+$package = 'dist/YanChuan-0.4.0-win-x64'
+$setup = 'dist/YanChuan-0.4.0-Setup-x64.exe'
+uv run --project apps/desktop-backend --no-sync python scripts/package_desktop_tauri.py --target-dir '<Tauri 目标目录>' --rust-exe '<yanchuan-backend.exe 路径>' --output $package
+if ($LASTEXITCODE -ne 0) { throw '便携版构建失败' }
+uv run --project apps/desktop-backend --no-sync python scripts/package_installer_tauri.py --package $package --compiler '<makensis.exe 路径>' --output $setup --build-directory 'work/installer-build/tauri'
+```
+
+Tauri 载荷检查 DLL 白名单、第三方声明、文件路径与大小、内嵌资源和凭据模式。`--ort-dir` 和 `--vc-redist` 可指定 ONNX Runtime 和 Visual C++ 运行库来源。安装包编译日志保存在构建目录的 `compile.log`。
+
+## 上一版 WinUI + Python 构建
 
 工具使用项目内已准备的 NSIS 3.13，许可证与帮助位于 `work/installer-tools/`。工具本身不进入发布包。
 
@@ -19,7 +33,7 @@ uv run --project apps/desktop-backend --no-sync python scripts/package_installer
 
 脚本检查 DLL 白名单、文件路径和大小、排除模型及本地配置，并扫描真实本地凭据。发布清单只记录路径和大小，不计算或比较文件哈希。构建日志位于 `work/installer-build/`，安装包旁附 JSON 体积和构建记录。当前未配置代码签名。
 
-## 验证
+### 上一版安装包验证
 
 `tests/release/test_installer.py` 覆盖清单、凭据扫描、安装路径转义、精确卸载、中文品牌与旧安装识别。
 
@@ -29,7 +43,7 @@ uv run --project apps/desktop-backend --no-sync python scripts/package_installer
 uv run --project apps/desktop-backend --no-sync python scripts/verify_installer.py --installer dist/YanChuan-0.3.0-Setup-x64.exe --package dist/YanChuan-0.3.0-win-x64 --output data/verification/yanchuan-installer
 ```
 
-## Rust 后台
+## WinUI + Rust 对照构建
 
 Rust 版载荷包含 WinUI 和 `backend/yanchuan-backend.exe`。启动时，WinUI 从 `yanchuan.runtime.json` 选择包内后台。ONNX Runtime 1.31.x、VS2022 x64 CRT 及其许可证放在 `backend/`，CrispASR 和 GGML 放在 `backend/native/`。Rust 依赖的许可证记录在 `THIRD-PARTY-RUST.json` 和 `THIRD-PARTY-RUST-NOTICES.txt`。载荷排除 Python 运行时、模型、会议和本地配置。凭据检查按模式扫描载荷，发布清单记录文件路径和字节数。
 

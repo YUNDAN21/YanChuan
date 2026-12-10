@@ -280,7 +280,18 @@ fn agent_wire_matches_all_eight_python_golden_cases_byte_for_byte() {
         assert_eq!(
             trace.frames,
             strings(&case["request_frames"])
-                .map(String::into_bytes)
+                .map(|frame| {
+                    // The Python fixture records the client version at capture time.
+                    if agent == "codex" && frame.contains("\"method\": \"initialize\"") {
+                        frame.replace(
+                            "\"version\": \"0.3.0\"",
+                            concat!("\"version\": \"", env!("CARGO_PKG_VERSION"), "\""),
+                        )
+                    } else {
+                        frame
+                    }
+                    .into_bytes()
+                })
                 .collect::<Vec<_>>(),
             "{id}"
         );

@@ -119,7 +119,7 @@ fn test_translation_uses_existing_wire_protocol_without_meeting_prompt() {
             format!("POST {path} HTTP/1.1")
         );
         let headers = headers.to_ascii_lowercase();
-        assert!(headers.contains("user-agent: yanchuan/0.3.0"));
+        assert!(headers.contains(concat!("user-agent: yanchuan/", env!("CARGO_PKG_VERSION"))));
         assert!(headers.contains("accept: application/json"));
         if protocol == "anthropic" {
             assert!(headers.contains("x-api-key: sk-test-fake-01"));

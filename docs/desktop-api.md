@@ -1,6 +1,6 @@
 # 桌面服务与进程协议 v1
 
-依赖方向：WinUI → 进程客户端 → `apps/desktop-backend` → `packages/desktop-service` → 识别 / 采集 / 会议 API。核心模型适配器不导入服务、设备、存储或前端。服务可直接作为 Python 库调用，进程接口只是传输适配。
+从 v0.4.0 起，Tauri 前端经 JSON Lines 调用 `rust/crates/lc-backend`，后台组合 `lc-service` 和独立的识别、采集、翻译与会议模块。上一版 WinUI + Python 也使用此协议，Python 服务仍可作为库调用。核心模型适配器保持独立。
 
 ## 通信
 
@@ -16,11 +16,9 @@
 
 配置只通过父子管道提供给本地编辑器，不进入日志或导出。stdout 不是诊断输出；stderr 不承载请求。退出先请求 `shutdown` 并等待响应和进程结束；父进程异常关闭时 stdin EOF 同样收尾。
 
-WinUI 在启动后台连接前先设置 UI 调度，连接期间的事件与断开通知也经 UI 队列处理。在构造窗口期间预先连接后台，窗口加载后仍按原顺序应用 `hello`、会议列表和设备列表；重连重新获取状态。该并行初始化不加载识别模型。设置 `YANCHUAN_STARTUP_TRACE` 为显式文件路径可记录窗口激活、后台就绪、会议列表就绪等阶段的进程启动秒数与 PID，不记录配置或正文。`--verify-startup` 仅完成连接后退出；`--verify-exit` 在已有无声验证后收尾退出，`--screenshot <路径>` 为验证模式保存呈现截图。验证时始终显式指定隔离的 `--data-root`。
+Tauri 启动时连接后台并读取会议列表，音频设备按需在设置页枚举。重连后重新获取状态，启动时按需等待首次转写才加载识别模型。设置 `YANCHUAN_STARTUP_TRACE` 为显式文件路径，可记录窗口激活、后台就绪和会议列表就绪等阶段的启动秒数与 PID。`--verify-startup` 和 `--verify-exit` 可验证启动与退出，验证时使用独立的 `--data-root`。详见[桌面开发说明](../apps/desktop-tauri/README.md)。
 
-自包含发布对应用、WinRT、WinUI、App SDK 投影、Bootstrap 与 WinUIEx 选择性启用 ReadyToRun，缩短启动路径的 JIT 等待。Windows SDK 大投影、Markdig、SkiaSharp 和 CSharpMath 保持 IL；开发构建和 C# 客户端测试沿用原有编译方式。发布配置与程序集状态检查见[架构说明](decoupling.md)。
-
-字幕窗按显示帧合并呈现更新，复用已确认历史行及待定行的控件绑定；紧凑模式只投影最后两段与当前待定字幕，分行缓存最多保留 256 项、128 Ki 个字符。完整字幕、译文及事件处理保持不变，窗口宽度、显示模式或会话改变时重新投影。
+字幕窗按窗口宽度与显示模式呈现确认历史、待定字幕和译文。撤回或修订译文时，客户端以当前事件投影为准。
 
 ## 方法
 

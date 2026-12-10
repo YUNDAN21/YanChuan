@@ -99,14 +99,15 @@ button:where(.ui-button):hover { background: var(--hover); }
 .card > header small { flex: 1; color: var(--muted); font-size: 12px; }
 .card-content { overflow: auto; min-height: 0; flex: 1; scrollbar-gutter: stable; }
 .transcript-content { padding: 8px 20px; }
+.transcript-block { content-visibility: auto; contain-intrinsic-block-size: auto 672px; }
 .transcript { display: grid; grid-template-columns: 64px minmax(0, 1fr); column-gap: 12px; padding: 8px 0; }
 :is(.transcript, .summary, .caption-history) time { color: var(--tertiary); font-size: 12px; line-height: 26px; }
 .transcript p { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 15px; line-height: 26px; user-select: text; }
 .card > footer { border-top: 1px solid var(--line); padding: 10px 20px; display: flex; gap: 10px; color: var(--muted); font-size: 13px; line-height: 22px; }
 .card > footer > span:last-child { overflow-wrap: anywhere; }
 .live-badge { font-size: 11px; padding: 0 6px; height: 20px; line-height: 20px; margin-top: 2px; font-weight: 600; background: var(--accent); color: var(--on-accent); border-radius: 4px; flex: 0 0 auto; }
-.summary-content { padding: 8px 28px; }
-.summary { padding: 10px 0; }
+.summary-content { padding: 8px 24px; }
+.summary { padding: 10px 4px; content-visibility: auto; contain-intrinsic-block-size: auto 320px; }
 .empty { min-height: 100%; display: flex; align-items: center; justify-content: center; flex-direction: column; text-align: center; gap: 8px; padding: 24px; }
 .empty > i { color: var(--tertiary); font-size: 28px; }
 .empty > strong { font-size: 15px; font-weight: 600; margin-top: 3px; }

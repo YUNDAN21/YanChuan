@@ -7,7 +7,7 @@ use crate::Result;
 #[cfg(windows)]
 pub use crate::winhttp::WinHttpClient;
 
-pub const USER_AGENT: &str = "YanChuan/0.3.0";
+pub const USER_AGENT: &str = concat!("YanChuan/", env!("CARGO_PKG_VERSION"));
 pub const API_RESPONSE_LIMIT: usize = 4 * 1024 * 1024;
 pub type Headers = Vec<(String, String)>;
 

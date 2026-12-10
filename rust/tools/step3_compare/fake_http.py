@@ -3,9 +3,11 @@
 import json
 import queue
 import threading
+import tomllib
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from time import monotonic
 
 from processes import KEY, CheckError
@@ -16,6 +18,10 @@ ENDPOINTS = {
     "anthropic": "/v1/messages",
 }
 PHASE_MARKER = "查阅任务（JSON）：\n"
+RUST_VERSION = tomllib.loads((Path(__file__).resolve().parents[2] / "Cargo.toml").read_text("utf-8"))[
+    "workspace"
+]["package"]["version"]
+USER_AGENTS = {"YanChuan/0.3.0", f"YanChuan/{RUST_VERSION}"}
 
 
 @dataclass
@@ -136,7 +142,6 @@ class FakeAI:
             if handler.path != ENDPOINTS[step.protocol]:
                 raise CheckError(f"{step.kind} 的 HTTP 端点不符")
             checked = {
-                "User-Agent": "YanChuan/0.3.0",
                 "Accept": "application/json",
                 "Content-Type": "application/json",
             }
@@ -148,6 +153,7 @@ class FakeAI:
                 unwanted = "x-api-key"
             if (
                 any(handler.headers.get(k) != v for k, v in checked.items())
+                or handler.headers.get("User-Agent") not in USER_AGENTS
                 or unwanted in handler.headers
             ):
                 raise CheckError(f"{step.kind} 的 HTTP 头不符")

@@ -21,6 +21,8 @@ import { IconButton } from './ui/IconButton';
 import { InfoBar } from './ui/InfoBar';
 import { Modal } from './ui/Modal';
 
+const TRANSCRIPT_BLOCK_SIZE = 16;
+
 function Markdown(props: { text: string; onError?: (error: unknown) => void }) {
   return <Suspense fallback={<p className="muted">正在显示内容…</p>}><MarkdownBody {...props} /></Suspense>;
 }
@@ -74,8 +76,11 @@ export function Main({ startup, desktop, initialView = 'meeting' }: {
   const [following, setFollowing] = useState(true), [maximized, setMaximized] = useState(false);
   const transcriptScroll = useRef<HTMLDivElement>(null), summaryScroll = useRef<HTMLDivElement>(null);
   const followTranscript = useRef(true), followSummary = useRef(true), verification = useRef(false);
+  const transcriptFollowFrame = useRef<number | null>(null);
   const activated = useRef<Promise<void>>(undefined), meetingsStage = useRef<Promise<void>>(undefined), reported = useRef(false), renameCommit = useRef(false);
   const meeting = model.meeting, entries = meeting?.entries ?? [], summaries = meeting?.summaries ?? [];
+  const transcriptBlocks = Array.from({ length: Math.ceil(entries.length / TRANSCRIPT_BLOCK_SIZE) }, (_, index) =>
+    entries.slice(index * TRANSCRIPT_BLOCK_SIZE, (index + 1) * TRANSCRIPT_BLOCK_SIZE));
   const commonActions = { meeting, connected: model.connected, busy };
   const error = actionError || model.error;
   const clearError = () => { clearActionError(); state.clearError(); };
@@ -100,6 +105,11 @@ export function Main({ startup, desktop, initialView = 'meeting' }: {
   function showView(next: MainView) {
     if (renaming) void rename();
     navigation.show(next);
+  }
+  function cancelTranscriptFollow() {
+    if (transcriptFollowFrame.current === null) return;
+    cancelAnimationFrame(transcriptFollowFrame.current);
+    transcriptFollowFrame.current = null;
   }
   async function rename() {
     if (!renaming || renameCommit.current) return;
@@ -178,11 +188,21 @@ export function Main({ startup, desktop, initialView = 'meeting' }: {
     translation_units, translations, translation_state, appearance, captionSettings, profiles, selectedDevices,
     source, language, state]);
   useEffect(() => { if (model.active && model.audio_source.source) setSource(model.audio_source.requested_source ?? model.audio_source.source); }, [model.audio_source.source, model.audio_source.requested_source, model.active]);
+  useEffect(() => { followTranscript.current = followSummary.current = true; setFollowing(true); setRenaming(false); }, [meeting?.metadata.id]);
   useEffect(() => {
-    if (followTranscript.current && transcriptScroll.current) transcriptScroll.current.scrollTop = transcriptScroll.current.scrollHeight;
+    const pane = transcriptScroll.current;
+    if (!pane || !entries.length || !followTranscript.current) return;
+    pane.scrollTop = pane.scrollHeight;
+    // Blocks near the viewport expand after the first scroll.
+    transcriptFollowFrame.current = requestAnimationFrame(() => {
+      transcriptFollowFrame.current = requestAnimationFrame(() => {
+        pane.scrollTop = pane.scrollHeight;
+        transcriptFollowFrame.current = null;
+      });
+    });
+    return cancelTranscriptFollow;
   }, [entries.length, meeting?.metadata.id, view, tab]);
   useEffect(() => { if (followSummary.current && summaryScroll.current) summaryScroll.current.scrollTop = summaryScroll.current.scrollHeight; }, [summaries.length, view, tab]);
-  useEffect(() => { followTranscript.current = followSummary.current = true; setFollowing(true); setRenaming(false); }, [meeting?.metadata.id]);
   const toggleTheme = () => run(async () => {
     const mode = model.configuration.appearance === 'dark' ? 'light' : 'dark';
     await call('appearance.set', { mode });
@@ -234,8 +254,39 @@ export function Main({ startup, desktop, initialView = 'meeting' }: {
       {view === 'profiles' && <ProfilesView configuration={model.configuration} connected={model.connected} onBack={navigation.back} />}
       {view === 'meeting' ? <><div className="compact-tabs" role="tablist" aria-label="会议内容">{[['transcript', '会议转写'], ['summary', 'AI 总结']].map(([id, text]) => <button className="ui-button" key={id} role="tab" aria-selected={tab === id} onClick={() => setTab(id)}>{text}</button>)}</div>
       <div className={'workspace tab-' + tab}>
-        <section className="card transcript-card"><header><strong>会议转写</strong><small>{entries.length ? entries.length + ' 段' + (live ? ' · ' + (following ? '跟随最新' : '已暂停跟随') : '') : ''}</small><TranscriptActions {...commonActions} /></header><div ref={transcriptScroll} className="card-content transcript-content" onScroll={event => { const node = event.currentTarget; followTranscript.current = node.scrollHeight - node.clientHeight - node.scrollTop < 40; setFollowing(followTranscript.current); }}>{entries.map(entry => <article className="transcript" key={entry.id}><time title={time(entry.start_seconds) + ' — ' + time(entry.end_seconds)}>{time(entry.start_seconds)}</time><p>{entry.text}</p></article>)}{!entries.length && <Empty glyph="" title={!live ? '还没有转写内容' : model.state === 'preparing' ? '正在准备识别…' : '正在聆听…'}>{live ? '识别出的句子会逐条出现在这里。' : '点击右上角「开始录制」，或从左侧导入录音。识别出的句子会逐条出现在这里。'}</Empty>}</div>{(live || entries.length > 0) && <footer>{live && <span className="live-badge">实时</span>}<span>{live ? model.pending?.text ?? '正在聆听…' : span ? '本次转写已结束 · 共 ' + span : '共 ' + entries.length + ' 段'}</span></footer>}</section>
-        <section className="card summary-card"><header><strong>AI 总结</strong><small>{summaries.length ? summaries.length + ' 次' : ''}</small><SummaryActions {...commonActions} summaryBusy={model.summary_busy} onSummaryState={state.setSummaryState} /></header><div ref={summaryScroll} className="card-content summary-content" onScroll={event => { const node = event.currentTarget; followSummary.current = node.scrollHeight - node.clientHeight - node.scrollTop < 40; }}>{summaries.map(summary => <article className="summary" key={summary.id}><time>{time(summary.start_seconds)} — {time(summary.end_seconds)}</time><Markdown text={summary.text} onError={state.fail} /></article>)}{!summaries.length && <Empty glyph="" title="AI 总结会出现在这里">{model.configuration.automatic_summary ? `录制或导入后，每 ${model.configuration.interval_minutes ?? 5} 分钟自动总结新增内容；也可以点「立即总结」。` : '自动总结已关闭，有转写内容后可点「立即总结」。'}</Empty>}</div><footer>{model.summary_busy && <span className="spinner" />}<span>{model.summary_state}</span></footer></section>
+        <section className="card transcript-card">
+          <header><strong>会议转写</strong><small>{entries.length ? entries.length + ' 段' + (live ? ' · ' + (following ? '跟随最新' : '已暂停跟随') : '') : ''}</small><TranscriptActions {...commonActions} /></header>
+          <div ref={transcriptScroll} className="card-content transcript-content"
+            onWheel={cancelTranscriptFollow} onPointerDown={cancelTranscriptFollow} onScroll={event => {
+            if (transcriptFollowFrame.current !== null) return;
+            const node = event.currentTarget;
+            followTranscript.current = node.scrollHeight - node.clientHeight - node.scrollTop < 40;
+            setFollowing(followTranscript.current);
+          }}>
+            {transcriptBlocks.map(block => <div className="transcript-block" key={`${meeting?.metadata.id}:${block[0].id}`}>
+              {block.map(entry => <article className="transcript" key={entry.id}>
+                <time title={time(entry.start_seconds) + ' — ' + time(entry.end_seconds)}>{time(entry.start_seconds)}</time>
+                <p>{entry.text}</p>
+              </article>)}
+            </div>)}
+            {!entries.length && <Empty glyph="" title={!live ? '还没有转写内容' : model.state === 'preparing' ? '正在准备识别…' : '正在聆听…'}>{live ? '识别出的句子会逐条出现在这里。' : '点击右上角「开始录制」，或从左侧导入录音。识别出的句子会逐条出现在这里。'}</Empty>}
+          </div>
+          {(live || entries.length > 0) && <footer>{live && <span className="live-badge">实时</span>}<span>{live ? model.pending?.text ?? '正在聆听…' : span ? '本次转写已结束 · 共 ' + span : '共 ' + entries.length + ' 段'}</span></footer>}
+        </section>
+        <section className="card summary-card">
+          <header><strong>AI 总结</strong><small>{summaries.length ? summaries.length + ' 次' : ''}</small><SummaryActions {...commonActions} summaryBusy={model.summary_busy} onSummaryState={state.setSummaryState} /></header>
+          <div ref={summaryScroll} className="card-content summary-content" onScroll={event => {
+            const node = event.currentTarget;
+            followSummary.current = node.scrollHeight - node.clientHeight - node.scrollTop < 40;
+          }}>
+            {summaries.map(summary => <article className="summary" key={`${meeting?.metadata.id}:${summary.id}`}>
+              <time>{time(summary.start_seconds)} — {time(summary.end_seconds)}</time>
+              <Markdown text={summary.text} onError={state.fail} />
+            </article>)}
+            {!summaries.length && <Empty glyph="" title="AI 总结会出现在这里">{model.configuration.automatic_summary ? `录制或导入后，每 ${model.configuration.interval_minutes ?? 5} 分钟自动总结新增内容；也可以点「立即总结」。` : '自动总结已关闭，有转写内容后可点「立即总结」。'}</Empty>}
+          </div>
+          <footer>{model.summary_busy && <span className="spinner" />}<span>{model.summary_state}</span></footer>
+        </section>
       </div></> : view === 'chat' && <ChatView meeting={meeting} configuration={model.configuration}
         connected={model.connected} messages={model.chat} activity={model.chat_activity} context={model.chat_context} preview={model.chat_preview}
         question={question} setQuestion={navigation.setQuestion} sendingQuestion={sendingQuestion} setSendingQuestion={setSendingQuestion} />}

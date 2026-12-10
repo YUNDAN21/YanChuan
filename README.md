@@ -2,7 +2,7 @@
 
 言川是一款面向 Windows 的实时字幕与会议记录工具。它能听取电脑声音或麦克风音频，生成字幕和带时间戳的转写，再通过 AI 翻译、总结和问答整理内容。适合观看外语视频、记录线上会议，以及回顾课程和访谈。
 
-**v0.3.0** · [下载 Windows 安装版](https://github.com/YUNDAN21/YanChuan/releases/latest) · [更新日志](CHANGELOG.md)
+**v0.4.0** · [下载 Windows 安装版](https://github.com/YUNDAN21/YanChuan/releases/latest) · [更新日志](CHANGELOG.md)
 
 语音识别在本机运行。启用 AI 翻译、总结或问答后，相应文字会发送给你配置的模型服务。
 
@@ -32,7 +32,7 @@
 
 ![桌面悬浮字幕，上方是英文原文，下方是中文译文](docs/images/bilingual-captions.jpg)
 
-*截图均使用示例数据。*
+*截图使用上一版界面和示例数据。*
 
 ## 功能介绍
 
@@ -48,7 +48,7 @@
 | 分组笔记 | 按会议收集回答，也可手动新建分组与笔记；支持编辑、重命名、删除和 Markdown 预览。 |
 | 内容排版 | 总结与问答支持 Markdown，包括标题、列表、表格、代码块、行内公式和独立公式。 |
 | 多服务配置 | 支持 Chat Completions、Responses、Anthropic Messages 和本机 Codex、Antigravity（agy），可保存多个连接并获取 HTTP 模型列表。 |
-| 深浅主题与托盘 | 原生 Windows 界面，支持浅色和深色模式，可在关闭主窗口后保留在托盘并继续录制。 |
+| 深浅主题与托盘 | 支持浅色和深色模式，可在关闭主窗口后保留在托盘并继续录制。 |
 
 ## 安装部署
 
@@ -68,7 +68,7 @@
 
 ### 运行要求
 
-- Windows 10 1809 及以上的 64 位系统。
+- Windows 10 1809 或更新版本（x64），以及 Microsoft Edge WebView2 Evergreen 运行时。
 - 默认使用 Vulkan GPU 加速，需要支持 Vulkan 的显卡及驱动。
 - 可在模型管理中切换到 CPU 推理，切换前先停止转写；设置会在重启后保留。
 - 安装包不含模型，首次下载模型需要联网；模型准备好后可在本地转写。
@@ -76,17 +76,7 @@
 
 ### 从源码运行
 
-开发环境需要 **Python 3.12、uv、.NET SDK 10，以及包含 WinUI 应用开发工作负载的 Visual Studio 2026**。
-
-在仓库根目录执行：
-
-```powershell
-uv sync
-uv sync --project apps/desktop-backend
-powershell -ExecutionPolicy Bypass -File .\start.ps1
-```
-
-启动脚本会构建 WinUI 应用并自动启动后台进程。各 Python 项目使用各自的 `.venv`。
+Tauri 桌面版需要 **Node.js、Rust 的 Windows x64 MSVC 工具链、Visual Studio C++ Build Tools 和 WebView2**。构建前端、后台以及指定开发数据目录的步骤见[桌面开发说明](apps/desktop-tauri/README.md)。Python 库与测试应用使用 uv 和各自的 `.venv`。
 
 Git 源码不包含原生 DLL。进行真实识别前，需要准备兼容的 CrispASR Vulkan 运行库到 `runtime/native/win-x64/`；可从已发布便携包的 `backend/native/` 复制，或按[原生构建说明](experiments/native-qwen/README.md)自行构建。识别模型通过应用单独下载。
 
@@ -152,7 +142,7 @@ Git 源码不包含原生 DLL。进行真实识别前，需要准备兼容的 Cr
 
 全新安装默认保存在 `%LOCALAPPDATA%\YanChuan`，会议与配置位于其中的 `data/`，模型默认位于 `models/`；模型也可以指定其他目录。已有旧版数据目录时会继续使用原位置。
 
-会议记录以 SQLite 保存，同时生成可阅读的 Markdown 导出。会议标题下方一行右侧的文件夹图标可打开当前会议目录。更多操作见[桌面使用说明](apps/desktop-winui/README.md)。
+会议记录以 SQLite 保存，同时生成可阅读的 Markdown 导出。会议标题下方一行右侧的文件夹图标可打开当前会议目录。
 
 ## 测试
 
@@ -176,12 +166,13 @@ Git 源码不包含原生 DLL。进行真实识别前，需要准备兼容的 Cr
 2. 按“从源码运行”准备环境，完成改动并运行相关模块的测试。
 3. 提交 PR，说明解决的问题、改动内容及验证方式；界面改动附效果截图。
 
-项目采用 **C# / WinUI 3 前端 + Python 后端**，识别、采集、翻译和会议功能分别作为独立模块维护。改动时保持现有依赖方向，界面通过客户端访问后端。
+Windows 桌面版采用 **Tauri 2 + React 前端与独立 Rust 后台**。识别、采集、翻译和会议功能分别作为独立模块维护，界面通过 JSON Lines 客户端访问后台。
 
 | 位置 | 主要职责 |
 | --- | --- |
-| `apps/desktop-winui/` | Windows 主窗口与字幕悬浮窗。 |
-| `apps/desktop-backend/` | 本地后台进程通信。 |
+| `apps/desktop-tauri/` | Windows 主窗口、字幕悬浮窗与 Tauri 进程桥接。 |
+| `rust/` | 桌面后台及识别、采集、翻译和会议模块。 |
+| `apps/desktop-winui/`、`apps/desktop-backend/` | 上一版桌面实现，保留用于对照。 |
 | `src/livecaptions_asr/` | 语音识别、音频解码与分段 API。 |
 | `packages/` | 音频采集、会议保存、AI 服务、翻译和桌面服务。 |
 | `tests/`、各模块的 `tests/` | 测试。 |
@@ -207,7 +198,9 @@ Git 源码不包含原生 DLL。进行真实识别前，需要准备兼容的 Cr
 | --- | --- |
 | [CrispASR](https://github.com/CrispStrobe/CrispASR) / [GGML](https://github.com/ggml-org/ggml) | 原生语音识别运行时、GGUF 模型推理及 CPU / Vulkan GPU 支持。 |
 | [ONNX Runtime](https://github.com/microsoft/onnxruntime) | 运行人声检测与语音端点判断模型。 |
-| [Windows App SDK / WinUI 3](https://github.com/microsoft/WindowsAppSDK) | Windows 原生桌面界面与 Fluent 控件。 |
+| [Tauri](https://github.com/tauri-apps/tauri) / [React](https://github.com/facebook/react) | Windows 桌面窗口与前端。 |
+| [markdown-it](https://github.com/markdown-it/markdown-it) / [KaTeX](https://github.com/KaTeX/KaTeX) | 总结、问答和笔记的 Markdown 与公式渲染。 |
+| [Windows App SDK / WinUI 3](https://github.com/microsoft/WindowsAppSDK) | 上一版 Windows 桌面界面。 |
 | [WinUIEx](https://github.com/dotMorten/WinUIEx) | 桌面窗口扩展与字幕悬浮窗的透明背景。 |
 | [PyAudioWPatch](https://github.com/s0d3s/PyAudioWPatch) | Windows WASAPI 系统声音与麦克风采集。 |
 | [Markdig](https://github.com/xoofx/markdig) | 总结、问答和笔记的 Markdown 解析。 |
