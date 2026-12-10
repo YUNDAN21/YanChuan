@@ -34,5 +34,5 @@
 | 真后台空闲卸载前 +100 MiB | 已复查，结论是辅助进程现象。两个真后台各转写一次 `asr_zh.wav`，按生产期限空闲 600 s 后卸载，再在同一进程重载成功。Rust 卸载前私有工作集 182.1 MiB、提交量 3169.7 MiB，Python 为 212.6 / 3605.1 MiB；卸载后 Rust 73.0 / 177.7 MiB，Python 101.9 / 719.1 MiB，两侧专用显存均从 1939.2 降到 73.2 MiB。 | `work/rust/step5/d1/runs/20261210-121109/measurements.json`；`work/rust/daytime/d23/report.md:65–70` |
 | 真 WASAPI：单/双路混音、切源、格式回退、热插拔 | 假设备测试通过；须用户实机开设备验证。 | `work/rust/step1/c2/report.md:17,59–60`；`work/rust/step2/e1/report.md:65` |
 | 用户真实会议 | 待用户使用 Rust 版完成一场真实会议。 | `work/rust/step5/r2/brief.md`（D2） |
-| WinUI 静默验证及打包版测量 | D23 已通过 Rust 的 captions/file 静默验证。启动与录音分支的静默验证和 Python 对照仍缺证据。打包版 WinUI 启动和内存测量已由用户裁决取消。 | `work/rust/daytime/d23/report.md:46,73–77`；`work/rust/step5/decisions.md:41–48` |
+| WinUI 静默验证及打包版测量 | 开发版 WinUI 分别接 Python 和当前 Rust 后台，启动、录音、字幕、文件四个分支全部通过，截图逐项一致。唯一差别是 Rust 的浅色问答截图里缺上下文用量（深色截图有 2%）：验证流程打开问答页后立即截图，用量要 350 ms 去抖后才刷新。两个后台在转写结束后和重开会议后的 `chat.usage` 返回完全相同。打包版 WinUI 启动和内存测量已由用户裁决取消。 | `work/rust/step5/winui/runs/20261210-122732/`；`work/rust/step5/winui/probe/20261210-123057/usage.json`；`work/rust/step5/decisions.md:41–48` |
 | NSIS 实装、覆盖升级和卸载保留用户数据 | 已生成安装包、通过便携验证，安装/升级/卸载实际操作待用户确认。 | `work/rust/step4/s41b/report.md:31`；`work/rust/step4/s43/report.md:3,19–23` |
