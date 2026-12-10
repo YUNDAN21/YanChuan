@@ -1,0 +1,10 @@
+.ft-settings-view { margin-top: 28px; overflow: auto; }
+.ft-settings-view h2 { font-size: 16px; font-weight: 600; margin: 0 0 12px; }
+.ft-settings-view .ft-settings-section { margin-top: 24px; }
+.ft-settings-card { display: flex; align-items: center; gap: 16px; padding: 16px; margin: 6px 0; border: 1px solid var(--line); border-radius: 8px; background: var(--card); }
+.ft-settings-card > .ui-glyph { font-size: 20px; }
+.ft-settings-card > div { flex: 1; }
+.ft-settings-card strong { font-weight: 400; }
+.ft-settings-card p, .ft-settings-actions p { color: var(--muted); font-size: 12px; line-height: 1.75; margin: 2px 0 0; }
+.ft-settings-card select { width: 280px; }
+.ft-settings-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; margin-top: 14px; }

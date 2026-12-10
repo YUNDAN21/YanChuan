@@ -1,0 +1,98 @@
+import { invoke } from '../bridge';
+import type { BackendSubscription } from './events';
+import type {
+  ApiProfile, AudioSource, AudioSourceState, CaptionPresentation, CaptionSettings, CaptionState,
+  ChatContextState, ChatContextUsage, ChatConversation, Configuration, DeletedMeeting, DeviceInfo,
+  ExportStatus, Hello, InputSelection, MeetingContent, MeetingData, MeetingItem, MeetingMetadata,
+  ModelDownload, ModelInventory, ModelPreferences, NoteEntry, NoteGroup, ProfileModelCatalog,
+  PromptTemplate, RecordingRetentionPreview, Snapshot, StartupInfo, Theme,
+} from './types';
+
+type Method<Params, Result> = { params: Params; result: Result };
+type NoParams = Record<string, never>;
+type Retention = { mode: Configuration['recording_retention']; count?: number };
+
+export interface BackendMethods {
+  'appearance.set': Method<{ mode: Theme }, boolean>;
+  'captions.configure': Method<CaptionSettings, boolean>;
+  'captions.watch': Method<{ enabled: boolean }, boolean>;
+  'chat.cancel': Method<{ request_id?: string | null }, boolean>;
+  'chat.compress': Method<{ meeting_id: string }, { meeting_id: string; request_id: string }>;
+  'chat.configure': Method<{
+    api_profile_id?: string | null; context_tokens?: number | null;
+    model?: string | null; reasoning_effort?: string | null;
+  }, boolean>;
+  'chat.context.reset': Method<{ meeting_id: string }, ChatContextState>;
+  'chat.list': Method<NoParams, ChatConversation>;
+  'chat.send': Method<{ question: string }, { request_id: string; meeting_id: string; estimated_tokens: number }>;
+  'chat.usage': Method<{ question?: string }, ChatContextUsage>;
+  'configuration.get': Method<NoParams, Configuration>;
+  'devices.list': Method<NoParams, DeviceInfo[]>;
+  'meetings.content': Method<{ kind?: 'all' | 'transcript' | 'summaries' }, MeetingContent>;
+  'meetings.delete': Method<{ directory: string }, DeletedMeeting>;
+  'meetings.export': Method<NoParams, ExportStatus>;
+  'meetings.list': Method<NoParams, MeetingItem[]>;
+  'meetings.open': Method<{ directory: string }, MeetingData>;
+  'meetings.rename': Method<{ title: string }, MeetingMetadata>;
+  'models.cancel': Method<NoParams, boolean>;
+  'models.configure': Method<Omit<ModelPreferences, 'device' | 'source'> & { device?: string; source?: string }, ModelInventory>;
+  'models.download': Method<NoParams, ModelDownload>;
+  'models.list': Method<NoParams, ModelInventory>;
+  'notes.create': Method<{ group_id: string; title?: string; content?: string }, NoteEntry>;
+  'notes.delete': Method<{ note_id: string }, boolean>;
+  'notes.from_chat': Method<{ meeting_id: string; request_id: string }, NoteEntry>;
+  'notes.group.create': Method<{ title: string }, NoteGroup>;
+  'notes.group.delete': Method<{ group_id: string }, boolean>;
+  'notes.group.rename': Method<{ group_id: string; title: string }, NoteGroup>;
+  'notes.groups': Method<NoParams, NoteGroup[]>;
+  'notes.list': Method<{ group_id: string }, NoteEntry[]>;
+  'notes.meeting_group': Method<{ meeting_id: string }, NoteGroup>;
+  'notes.update': Method<{ note_id: string; title: string; content: string }, NoteEntry>;
+  'profiles.agent_catalog': Method<{ connection: string; executable?: string; include_models?: boolean }, ProfileModelCatalog>;
+  'profiles.models': Method<{ base_url: string; api_key?: string; protocol?: string }, string[]>;
+  'profiles.save': Method<{ profiles: ApiProfile[]; selected_id: string }, boolean>;
+  'recordings.configure': Method<Retention & { confirmation?: string | null }, Configuration>;
+  'recordings.preview': Method<Retention, RecordingRetentionPreview>;
+  'schedule.set': Method<{ minutes: number; automatic: boolean }, boolean>;
+  'session.source': Method<{ source: AudioSource; session_id: string | null }, AudioSourceState>;
+  'session.start': Method<{ mode?: 'meeting' | 'file' | 'captions'; title?: string; file?: string | null; selection?: InputSelection }, { session_id: string }>;
+  'session.stop': Method<{ cancel?: boolean }, boolean>;
+  snapshot: Method<NoParams, Snapshot>;
+  'subtitle.split': Method<{ text: string; width: number; glyph_widths?: Record<string, number> }, string[]>;
+  'summary.request': Method<NoParams, boolean>;
+  'templates.defaults': Method<NoParams, PromptTemplate[]>;
+  'templates.save': Method<{ templates: PromptTemplate[]; selected_id: string }, boolean>;
+  'window.configure': Method<{ close_to_tray: boolean }, boolean>;
+}
+
+export type BackendMethod = keyof BackendMethods;
+export type BackendParams<M extends BackendMethod> = BackendMethods[M]['params'];
+export type BackendResult<M extends BackendMethod> = BackendMethods[M]['result'];
+
+export function backend_call<M extends BackendMethod>(
+  method: M, ...[params]: {} extends BackendParams<M> ? [params?: BackendParams<M>] : [params: BackendParams<M>]
+): Promise<BackendResult<M>> {
+  return invoke('backend_call', { method, params: params ?? {} });
+}
+
+export const backend_subscribe = () => invoke<BackendSubscription>('backend_subscribe');
+export const backend_connect = (args: { reconnect: boolean }) => invoke<Hello>('backend_connect', args);
+export const startup_info = () => invoke<StartupInfo>('startup_info');
+export const startup_stage = (args: { name: string }) => invoke<null>('startup_stage', args);
+export const set_theme = (args: { mode: Theme }) => invoke<null>('set_theme', args);
+export const captions_open = () => invoke<null>('captions_open');
+export const captions_close = () => invoke<null>('captions_close');
+export const captions_set_watch = (args: { enabled: boolean }) => invoke<null>('captions_set_watch', args);
+export const captions_state = (args?: { value?: CaptionState }) => invoke<Partial<CaptionState>>('captions_state', args);
+export const captions_resize = (args: { expanded: boolean }) => invoke<null>('captions_resize', args);
+export const captions_presentation = (args?: { value?: CaptionPresentation }) => invoke<CaptionPresentation | { ready?: false }>('captions_presentation', args);
+export const recording_open = () => invoke<string | null>('recording_open');
+export const verification_report = (args: { value: Record<string, unknown> }) => invoke<null>('verification_report', args);
+export const app_exit = () => invoke<null>('app_exit');
+
+export const clipboard_write = (args: { text: string }) => invoke<null>('clipboard_write', args);
+export const open_directory = (args: { path: string }) => invoke<null>('open_directory', args);
+export const reveal_file = (args: { path: string }) => invoke<null>('reveal_file', args);
+export const open_backend_log = () => invoke<null>('open_backend_log');
+export const pick_folder = () => invoke<string | null>('pick_folder');
+export const pick_model_file = () => invoke<string | null>('pick_model_file');

@@ -1,0 +1,11 @@
+.ft-notes-sidebar { flex: 2 1 0; min-height: 0; margin: 12px 0 0 12px; font-size: 12px; color: var(--muted); }
+.ft-notes-sidebar header { display: flex; align-items: center; gap: 2px; }
+.ft-notes-sidebar header > span:first-child { flex: 1; }
+.ft-notes-sidebar p { margin: 8px 0 0; line-height: 1.75; }
+.ft-notes-sidebar .ui-icon-button { border: 0; background: transparent; padding: 0; width: 28px; min-height: 28px; }
+.ft-notes-sidebar .ui-glyph, .ft-notes-card-icon .ui-glyph { font-size: 14px; }
+.ui-button.ft-notes-tool, .ui-button.ft-notes-card-icon, .ui-button.ft-notes-summary-action {
+  border: 0; background: transparent; padding: 0; width: 32px;
+}
+.ui-button.ft-notes-summary-action { width: auto; padding: 0 8px; font-size: 12px; }
+.ui-button.ft-notes-schedule { height: 36px; }

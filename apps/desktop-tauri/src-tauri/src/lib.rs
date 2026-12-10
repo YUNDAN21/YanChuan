@@ -1,0 +1,798 @@
+mod bridge;
+mod metrics;
+mod options;
+mod platform;
+mod system;
+use bridge::Bridge;
+use metrics::Metrics;
+use options::Options;
+use serde_json::{Value, json};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+use tauri::{
+    Emitter, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
+    menu::{Menu, MenuItem, PredefinedMenuItem},
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+};
+
+struct AppState {
+    bridge: Arc<Bridge>,
+    options: Options,
+    metrics: Metrics,
+    exiting: AtomicBool,
+    finished: AtomicBool,
+    close_to_tray: AtomicBool,
+    caption: Mutex<Value>,
+    theme: Mutex<String>,
+    caption_visible: AtomicBool,
+    watching: Mutex<bool>,
+    caption_presentation: Mutex<Value>,
+    accent: Value,
+    _instance_lock: fs::File,
+}
+fn trace(state: &AppState, stage: &str) {
+    state.metrics.record(stage);
+}
+fn theme_path(data: &Path) -> PathBuf {
+    data.join("data/desktop-tauri/theme.txt")
+}
+fn cached_theme(data: &Path) -> String {
+    let theme = fs::read_to_string(theme_path(data)).or_else(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            fs::read_to_string(data.join("data/desktop-winui/theme.txt"))
+        } else {
+            Err(error)
+        }
+    });
+    match theme.as_deref().map(str::trim) {
+        Ok(mode @ ("light" | "dark")) => mode.to_owned(),
+        _ => "light".into(),
+    }
+}
+fn current_theme(state: &AppState) -> tauri::Theme {
+    if *state.theme.lock().unwrap() == "dark" {
+        tauri::Theme::Dark
+    } else {
+        tauri::Theme::Light
+    }
+}
+fn fit_window(window: &tauri::WebviewWindow, width: f64, height: f64) -> Result<(), String> {
+    if let Some(monitor) = window.current_monitor().map_err(|e| e.to_string())? {
+        let work = monitor.work_area();
+        let width =
+            ((width * monitor.scale_factor()) as u32).min(work.size.width.saturating_sub(40));
+        let height =
+            ((height * monitor.scale_factor()) as u32).min(work.size.height.saturating_sub(40));
+        window
+            .set_size(tauri::PhysicalSize::new(width, height))
+            .map_err(|e| e.to_string())?;
+        window
+            .set_position(tauri::PhysicalPosition::new(
+                work.position.x + (work.size.width.saturating_sub(width) / 2) as i32,
+                work.position.y + (work.size.height.saturating_sub(height) / 2) as i32,
+            ))
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+fn apply_theme(app: &tauri::AppHandle, dark: bool) -> Result<(), String> {
+    for window in app.webview_windows().values() {
+        window
+            .set_theme(Some(if dark {
+                tauri::Theme::Dark
+            } else {
+                tauri::Theme::Light
+            }))
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(windows)]
+    if let Some(main) = app.get_webview_window("main") {
+        match window_vibrancy::apply_mica(&main, Some(dark)) {
+            Ok(()) | Err(window_vibrancy::Error::UnsupportedPlatform(_)) => {}
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    Ok(())
+}
+fn restore(app: &tauri::AppHandle) {
+    if let Some(main) = app.get_webview_window("main") {
+        platform::memory_target(&main, false);
+        let _ = main.show();
+        let _ = main.unminimize();
+        let _ = main.set_focus();
+    }
+}
+fn sync_tray(app: &tauri::AppHandle, state: &AppState) -> Result<(), String> {
+    if let Some(tray) = app.tray_by_id("main-tray") {
+        let visible =
+            state.close_to_tray.load(Ordering::SeqCst) && !state.exiting.load(Ordering::SeqCst);
+        tray.set_visible(visible)
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+fn connected(app: &tauri::AppHandle, state: &AppState, hello: &Value) -> Result<(), String> {
+    state.close_to_tray.store(
+        hello["configuration"]["close_to_tray"]
+            .as_bool()
+            .unwrap_or(false),
+        Ordering::SeqCst,
+    );
+    trace(state, "backend_ready");
+    sync_tray(app, state)
+}
+fn quit(app: tauri::AppHandle) {
+    let state = app.state::<AppState>();
+    if state.exiting.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let _ = sync_tray(&app, &state);
+    if let Some(captions) = app.get_webview_window("captions") {
+        let _ = captions.destroy();
+    }
+    state.caption_visible.store(false, Ordering::SeqCst);
+    tauri::async_runtime::spawn(async move {
+        if let Some(main) = app.get_webview_window("main") {
+            let _ = main.set_title("言川 · 正在保存并退出…");
+        }
+        if let Err(message) = app.state::<AppState>().bridge.close().await {
+            let state = app.state::<AppState>();
+            state.exiting.store(false, Ordering::SeqCst);
+            let _ = sync_tray(&app, &state);
+            state.bridge.inbox.disconnected(&message);
+            restore(&app);
+            return;
+        }
+        trace(&app.state::<AppState>(), "backend_closed");
+        app.state::<AppState>()
+            .finished
+            .store(true, Ordering::SeqCst);
+        app.exit(0);
+    });
+}
+const WINDOW_DENIED: &str = "此窗口无权执行该操作";
+
+fn require_main(label: &str) -> Result<(), String> {
+    if label == "main" {
+        Ok(())
+    } else {
+        Err(WINDOW_DENIED.into())
+    }
+}
+
+fn require_app_window(label: &str) -> Result<(), String> {
+    if matches!(label, "main" | "captions") {
+        Ok(())
+    } else {
+        Err(WINDOW_DENIED.into())
+    }
+}
+
+#[tauri::command]
+async fn backend_connect(
+    window: WebviewWindow,
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    reconnect: bool,
+) -> Result<Value, String> {
+    require_main(window.label())?;
+    let (value, fresh) = state.bridge.connect(reconnect).await?;
+    if fresh {
+        connected(&app, &state, &value)?;
+        if state.caption_visible.load(Ordering::SeqCst) {
+            state
+                .bridge
+                .call("captions.watch", json!({"enabled":true}))
+                .await?;
+        }
+    }
+    Ok(value)
+}
+const BACKEND_METHODS: &[&str] = &[
+    "appearance.set",
+    "captions.configure",
+    "captions.watch",
+    "chat.cancel",
+    "chat.compress",
+    "chat.configure",
+    "chat.context.reset",
+    "chat.list",
+    "chat.send",
+    "chat.usage",
+    "configuration.get",
+    "devices.list",
+    "meetings.content",
+    "meetings.delete",
+    "meetings.export",
+    "meetings.list",
+    "meetings.open",
+    "meetings.rename",
+    "models.cancel",
+    "models.configure",
+    "models.download",
+    "models.list",
+    "notes.create",
+    "notes.delete",
+    "notes.from_chat",
+    "notes.group.create",
+    "notes.group.delete",
+    "notes.group.rename",
+    "notes.groups",
+    "notes.list",
+    "notes.meeting_group",
+    "notes.update",
+    "profiles.agent_catalog",
+    "profiles.models",
+    "profiles.save",
+    "recordings.configure",
+    "recordings.preview",
+    "schedule.set",
+    "session.source",
+    "session.start",
+    "session.stop",
+    "snapshot",
+    "subtitle.split",
+    "summary.request",
+    "templates.defaults",
+    "templates.save",
+    "window.configure",
+];
+
+fn validate_backend_call(label: &str, method: &str, params: &Value) -> Result<(), String> {
+    require_app_window(label)?;
+    if label == "captions" {
+        let allowed = match method {
+            "session.start" => params["mode"] == "captions",
+            "session.stop" | "subtitle.split" | "captions.configure" => true,
+            _ => false,
+        };
+        if !allowed {
+            return Err(WINDOW_DENIED.into());
+        }
+    }
+    if !BACKEND_METHODS.contains(&method) {
+        return Err("未开放该后端方法。".into());
+    }
+    if !params.is_object() {
+        return Err("请求参数必须是对象".into());
+    }
+    Ok(())
+}
+#[tauri::command]
+async fn backend_call(
+    window: WebviewWindow,
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    method: String,
+    params: Value,
+) -> Result<Value, String> {
+    validate_backend_call(window.label(), &method, &params)?;
+    let close_to_tray = (method == "window.configure")
+        .then(|| params["close_to_tray"].as_bool())
+        .flatten();
+    let result = state.bridge.call(&method, params).await?;
+    if let Some(enabled) = close_to_tray {
+        state.close_to_tray.store(enabled, Ordering::SeqCst);
+        sync_tray(&app, &state)?;
+    }
+    Ok(result)
+}
+#[tauri::command]
+fn backend_subscribe(window: WebviewWindow, state: State<'_, AppState>) -> Result<Value, String> {
+    require_main(window.label())?;
+    Ok(state.bridge.inbox.subscribe())
+}
+#[tauri::command]
+fn startup_info(
+    window: WebviewWindow,
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    require_app_window(window.label())?;
+    Ok(
+        json!({"theme":state.theme.lock().unwrap().clone(),"verify_startup":state.options.startup,"verify_exit":state.options.exit,"verify_pcm":state.options.launch.pcm,"scene":state.options.scene,"accent":state.accent,"version":app.package_info().version.to_string()}),
+    )
+}
+#[tauri::command]
+fn startup_stage(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    name: String,
+) -> Result<(), String> {
+    require_app_window(window.label())?;
+    if ["window_activated", "meetings_ready", "scene_ready"].contains(&name.as_str()) {
+        trace(&state, &name);
+    }
+    Ok(())
+}
+#[tauri::command]
+fn set_theme(
+    window: WebviewWindow,
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    mode: String,
+) -> Result<(), String> {
+    require_main(window.label())?;
+    save_theme(&app, &state, &mode)
+}
+fn save_theme(app: &tauri::AppHandle, state: &AppState, mode: &str) -> Result<(), String> {
+    if mode != "light" && mode != "dark" {
+        return Err("无效主题".into());
+    }
+    *state.theme.lock().unwrap() = mode.to_owned();
+    let path = theme_path(&state.options.launch.data);
+    std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
+    std::fs::write(path, mode).map_err(|e| e.to_string())?;
+    apply_theme(app, mode == "dark")
+}
+#[tauri::command]
+async fn captions_open(
+    window: WebviewWindow,
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    require_main(window.label())?;
+    if let Some(window) = app.get_webview_window("captions") {
+        platform::memory_target(&window, false);
+        window
+            .set_ignore_cursor_events(false)
+            .map_err(|e| e.to_string())?;
+        window.show().map_err(|e| e.to_string())?;
+        window.set_focus().map_err(|e| e.to_string())?;
+        let _ = window.emit("watch-mode", false);
+    } else {
+        let window =
+            WebviewWindowBuilder::new(&app, "captions", WebviewUrl::App("index.html".into()))
+                .title("言川 · 实时字幕")
+                .inner_size(780.0, 290.0)
+                .min_inner_size(520.0, 240.0)
+                .center()
+                .background_color(tauri::webview::Color(0, 0, 0, 0))
+                .theme(Some(current_theme(&state)))
+                .transparent(true)
+                .decorations(false)
+                .resizable(true)
+                .shadow(false)
+                .always_on_top(true)
+                .skip_taskbar(true)
+                .additional_browser_args(&platform::configured_browser_args())
+                .data_directory(state.options.launch.data.join("webview2"))
+                .build()
+                .map_err(|e| e.to_string())?;
+        fit_window(&window, 780.0, 290.0)?;
+    }
+    state.caption_visible.store(true, Ordering::SeqCst);
+    *state.watching.lock().unwrap() = false;
+    publish_caption(&app, &state);
+    state
+        .bridge
+        .call("captions.watch", json!({"enabled":true}))
+        .await?;
+    Ok(())
+}
+#[tauri::command]
+async fn captions_close(
+    window: WebviewWindow,
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    require_main(window.label())?;
+    hide_captions(&app, &state).await
+}
+async fn hide_captions(app: &tauri::AppHandle, state: &AppState) -> Result<(), String> {
+    if let Some(window) = app.get_webview_window("captions") {
+        platform::memory_target(&window, true);
+        window.hide().map_err(|e| e.to_string())?;
+    }
+    state.caption_visible.store(false, Ordering::SeqCst);
+    state
+        .bridge
+        .call("captions.watch", json!({"enabled":false}))
+        .await?;
+    Ok(())
+}
+#[tauri::command]
+fn captions_set_watch(
+    window: WebviewWindow,
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<(), String> {
+    require_app_window(window.label())?;
+    if let Some(window) = app.get_webview_window("captions") {
+        window
+            .set_ignore_cursor_events(enabled)
+            .map_err(|e| e.to_string())?;
+        window
+            .emit("watch-mode", enabled)
+            .map_err(|e| e.to_string())?;
+    }
+    *state.watching.lock().unwrap() = enabled;
+    publish_caption(&app, &state);
+    Ok(())
+}
+fn publish_caption(app: &tauri::AppHandle, state: &AppState) -> Value {
+    let mut current = state.caption.lock().unwrap();
+    current["watching"] = json!(*state.watching.lock().unwrap());
+    let _ = app.emit_to("captions", "caption-state", current.clone());
+    current.clone()
+}
+#[tauri::command]
+fn captions_state(
+    window: WebviewWindow,
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    value: Option<Value>,
+) -> Result<Value, String> {
+    require_app_window(window.label())?;
+    if let Some(value) = value {
+        require_main(window.label())?;
+        if !value.is_object() {
+            return Err("字幕状态必须是对象".into());
+        }
+        if let Some(status) = value["status"].as_str()
+            && let Some(tray) = app.tray_by_id("main-tray")
+        {
+            let text: String = format!("言川 · {status}").chars().take(120).collect();
+            let _ = tray.set_tooltip(Some(text));
+        }
+        *state.caption.lock().unwrap() = value;
+        return Ok(publish_caption(&app, &state));
+    }
+    let mut current = state.caption.lock().unwrap().clone();
+    current["watching"] = json!(*state.watching.lock().unwrap());
+    Ok(current)
+}
+#[tauri::command]
+fn captions_resize(window: tauri::WebviewWindow, expanded: bool) -> Result<(), String> {
+    if window.label() != "captions" {
+        return Err(WINDOW_DENIED.into());
+    }
+    let width = window
+        .inner_size()
+        .map_err(|e| e.to_string())?
+        .to_logical::<f64>(window.scale_factor().map_err(|e| e.to_string())?)
+        .width;
+    window
+        .set_size(tauri::LogicalSize::new(
+            width,
+            if expanded { 600.0 } else { 290.0 },
+        ))
+        .map_err(|e| e.to_string())
+}
+#[tauri::command]
+fn captions_presentation(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    value: Option<Value>,
+) -> Result<Value, String> {
+    require_app_window(window.label())?;
+    if let Some(value) = value {
+        if window.label() != "captions" {
+            return Err(WINDOW_DENIED.into());
+        }
+        if !value.is_object() {
+            return Err("字幕呈现状态必须是对象。".into());
+        }
+        *state.caption_presentation.lock().unwrap() = value;
+    }
+    Ok(state.caption_presentation.lock().unwrap().clone())
+}
+#[tauri::command]
+fn verification_report(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    value: Value,
+) -> Result<(), String> {
+    require_main(window.label())?;
+    if let Some(path) = &state.options.report {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        std::fs::write(
+            path,
+            serde_json::to_vec_pretty(&value).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+#[tauri::command]
+fn app_exit(window: WebviewWindow, app: tauri::AppHandle) -> Result<(), String> {
+    require_main(window.label())?;
+    quit(app);
+    Ok(())
+}
+
+pub fn run() {
+    let options = match Options::read() {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(2);
+        }
+    };
+    let Ok(instance_lock) = system::lock_instance(&options.launch.data) else {
+        return;
+    };
+    let metrics = match Metrics::new() {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+    };
+    let bridge = Arc::new(Bridge::new(options.launch.clone()));
+    let state = AppState {
+        bridge: bridge.clone(),
+        options: options.clone(),
+        metrics,
+        exiting: AtomicBool::new(false),
+        finished: AtomicBool::new(false),
+        close_to_tray: AtomicBool::new(false),
+        caption: Mutex::new(json!({})),
+        theme: Mutex::new(cached_theme(&options.launch.data)),
+        caption_visible: AtomicBool::new(false),
+        watching: Mutex::new(false),
+        caption_presentation: Mutex::new(json!({})),
+        accent: platform::accent_colors().unwrap_or_else(|error| {
+            eprintln!("读取系统强调色失败: {error}");
+            json!({"light":"#005fb8","dark":"#60cdff"})
+        }),
+        _instance_lock: instance_lock,
+    };
+    let shutdown_bridge = bridge.clone();
+    let app = tauri::Builder::default()
+        .manage(state)
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
+        .invoke_handler(tauri::generate_handler![
+            backend_connect,
+            backend_call,
+            backend_subscribe,
+            startup_info,
+            startup_stage,
+            set_theme,
+            captions_open,
+            captions_close,
+            captions_set_watch,
+            captions_state,
+            captions_resize,
+            captions_presentation,
+            verification_report,
+            app_exit,
+            system::recording_open,
+            system::clipboard_write,
+            system::open_directory,
+            system::reveal_file,
+            system::open_backend_log,
+            system::pick_folder,
+            system::pick_model_file
+        ])
+        .setup(move |app| {
+            let open = MenuItem::with_id(app, "open", "打开言川", true, None::<&str>)?;
+            let exit = MenuItem::with_id(app, "exit", "退出", true, None::<&str>)?;
+            let separator = PredefinedMenuItem::separator(app)?;
+            let menu = Menu::with_items(app, &[&open, &separator, &exit])?;
+            let tray = TrayIconBuilder::with_id("main-tray")
+                .icon(app.default_window_icon().unwrap().clone())
+                .tooltip("言川")
+                .menu(&menu)
+                .show_menu_on_left_click(false)
+                .on_menu_event(|app, event| match event.id.as_ref() {
+                    "open" => restore(app),
+                    "exit" => quit(app.clone()),
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if matches!(
+                        event,
+                        TrayIconEvent::Click {
+                            button: MouseButton::Left,
+                            button_state: MouseButtonState::Up,
+                            ..
+                        } | TrayIconEvent::DoubleClick {
+                            button: MouseButton::Left,
+                            ..
+                        }
+                    ) {
+                        restore(tray.app_handle());
+                    }
+                })
+                .build(app)?;
+            tray.set_visible(false)?;
+            let handle = app.handle().clone();
+            let events = handle.clone();
+            bridge.inbox.set_sink(Arc::new(move |value| {
+                events
+                    .emit_to("main", "backend-event", value)
+                    .map_err(|e| e.to_string())
+            }));
+            // Starts before WebView construction; the inbox retains all early events.
+            tauri::async_runtime::spawn(async move {
+                if let Ok((hello, true)) = bridge.connect(false).await {
+                    let _ = connected(&handle, &handle.state::<AppState>(), &hello);
+                    if let Some(theme) = hello["configuration"]["appearance"].as_str() {
+                        let theme = theme.to_owned();
+                        let theme_app = handle.clone();
+                        let _ = handle.run_on_main_thread(move || {
+                            let _ = save_theme(&theme_app, &theme_app.state::<AppState>(), &theme);
+                        });
+                    }
+                }
+            });
+            let mut main_builder =
+                WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+                    .title("言川 · 会议转写")
+                    .inner_size(1360.0, 880.0)
+                    .min_inner_size(1040.0, 640.0)
+                    .visible(false)
+                    .decorations(false)
+                    .resizable(true)
+                    .transparent(true)
+                    .background_color(tauri::webview::Color(0, 0, 0, 0))
+                    .theme(Some(current_theme(&app.state::<AppState>())))
+                    .additional_browser_args(&platform::configured_browser_args())
+                    .data_directory(options.launch.data.join("webview2"));
+            // Only the explicit silent verification reads the system clipboard.
+            if options.launch.pcm.is_some() {
+                main_builder = main_builder.enable_clipboard_access();
+            }
+            let main = main_builder.build()?;
+            trace(&app.state::<AppState>(), "window_created");
+            fit_window(&main, 1360.0, 880.0)?;
+            apply_theme(
+                app.handle(),
+                current_theme(&app.state::<AppState>()) == tauri::Theme::Dark,
+            )?;
+            main.show()?;
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if matches!(event, tauri::WindowEvent::Resized(_))
+                && let Some(view) = window.app_handle().get_webview_window(window.label())
+            {
+                let low =
+                    window.is_minimized().unwrap_or(false) || !window.is_visible().unwrap_or(true);
+                platform::memory_target(&view, low);
+            }
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let state = window.state::<AppState>();
+                if state.exiting.load(Ordering::SeqCst) {
+                    api.prevent_close();
+                    return;
+                }
+                api.prevent_close();
+                if window.label() == "captions" {
+                    let handle = window.app_handle().clone();
+                    tauri::async_runtime::spawn(async move {
+                        let state = handle.state::<AppState>();
+                        let _ = hide_captions(&handle, &state).await;
+                        if let Ok(snapshot) = state.bridge.call("snapshot", json!({})).await
+                            && snapshot["active"] == true
+                            && snapshot["mode"] == "captions"
+                        {
+                            let _ = state.bridge.call("session.stop", json!({})).await;
+                        }
+                    });
+                } else if !state.options.verifying() && state.close_to_tray.load(Ordering::SeqCst) {
+                    if let Some(tray) = window.app_handle().tray_by_id("main-tray") {
+                        let _ = tray.set_visible(true);
+                    }
+                    if let Some(view) = window.app_handle().get_webview_window(window.label()) {
+                        platform::memory_target(&view, true);
+                    }
+                    let _ = window.hide();
+                } else {
+                    quit(window.app_handle().clone());
+                }
+            }
+        })
+        .build(tauri::generate_context!());
+    let app = match app {
+        Ok(app) => app,
+        Err(error) => {
+            eprintln!("无法初始化 Tauri / WebView2 / 托盘：{error}");
+            let _ = tauri::async_runtime::block_on(shutdown_bridge.close());
+            std::process::exit(1);
+        }
+    };
+    app.run(|app, event| {
+        if let tauri::RunEvent::ExitRequested { api, .. } = event
+            && !app.state::<AppState>().finished.load(Ordering::SeqCst)
+        {
+            api.prevent_exit();
+            quit(app.clone());
+        }
+    });
+}
+
+#[cfg(test)]
+fn test_data_dir() -> PathBuf {
+    use std::{
+        sync::atomic::AtomicU64,
+        time::{SystemTime, UNIX_EPOCH},
+    };
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../..")
+        .canonicalize()
+        .unwrap();
+    let time = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+    let data = root
+        .join("work/tauri/t1a/tmp")
+        .join(format!("{}-{time}-{seq}", std::process::id()));
+    fs::create_dir_all(&data).unwrap();
+    data
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn main_accepts_recording_preview_and_rejects_internal_methods() {
+        for method in ["recordings.preview", "configuration.get", "meetings.delete"] {
+            assert!(validate_backend_call("main", method, &json!({})).is_ok());
+        }
+        for method in ["shutdown", "hello", ""] {
+            assert!(validate_backend_call("main", method, &json!({})).is_err());
+        }
+        assert!(validate_backend_call("main", "snapshot", &Value::Null).is_err());
+    }
+
+    #[test]
+    fn captions_can_only_call_the_four_caption_methods() {
+        let params = json!({"mode":"captions"});
+        for method in BACKEND_METHODS {
+            let allowed = matches!(
+                *method,
+                "session.start" | "session.stop" | "subtitle.split" | "captions.configure"
+            );
+            assert_eq!(
+                validate_backend_call("captions", method, &params).is_ok(),
+                allowed,
+                "{method}"
+            );
+        }
+        for params in [json!({"mode":"meeting"}), json!({"mode":"file"}), json!({})] {
+            assert_eq!(
+                validate_backend_call("captions", "session.start", &params).unwrap_err(),
+                WINDOW_DENIED
+            );
+        }
+        for method in ["configuration.get", "meetings.delete"] {
+            assert_eq!(
+                validate_backend_call("captions", method, &params).unwrap_err(),
+                WINDOW_DENIED
+            );
+        }
+        assert_eq!(
+            validate_backend_call("unexpected", "session.start", &params).unwrap_err(),
+            WINDOW_DENIED
+        );
+    }
+
+    #[test]
+    fn theme_seeds_from_winui_only_when_tauri_cache_is_missing() {
+        let data = test_data_dir();
+        let legacy = data.join("data/desktop-winui/theme.txt");
+        assert_eq!(cached_theme(&data), "light");
+        fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        fs::write(&legacy, "dark\n").unwrap();
+        assert_eq!(cached_theme(&data), "dark");
+        let path = theme_path(&data);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "light").unwrap();
+        assert_eq!(cached_theme(&data), "light");
+    }
+}
