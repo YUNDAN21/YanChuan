@@ -38,11 +38,13 @@ export function Main({ startup, desktop, initialView = 'meeting' }: {
   const [source, setSource] = useState<AudioSource>('both'), [language, setLanguage] = useState<Language>('auto');
   const [navigation] = useState(() => createViewState(initialView));
   const view = useSyncExternalStore(navigation.subscribe, navigation.snapshot, navigation.snapshot);
-  const { title: viewTitle, windowTitle, backLabel, settingsSelected } = describeView(view);
+  const question = useSyncExternalStore(navigation.subscribe, navigation.question, navigation.question);
+  const [sendingQuestion, setSendingQuestion] = useState(false);
   const [tab, setTab] = useState('transcript'), [search, setSearch] = useState('');
   const [deleting, setDeleting] = useState<MeetingItem | null>(null), [menu, setMenu] = useState<string | null>(null);
   const [renaming, setRenaming] = useState(false), [title, setTitle] = useState(''), [pendingTitle, setPendingTitle] = useState('');
   const [clock, setClock] = useState(Date.now());
+  const { title: viewTitle, detail: titleDetail, windowTitle, backLabel, settingsSelected } = describeView(view, model.preparation, clock);
   const [following, setFollowing] = useState(true), [maximized, setMaximized] = useState(false);
   const transcriptScroll = useRef<HTMLDivElement>(null), summaryScroll = useRef<HTMLDivElement>(null);
   const followTranscript = useRef(true), followSummary = useRef(true), verification = useRef(false);
@@ -65,11 +67,11 @@ export function Main({ startup, desktop, initialView = 'meeting' }: {
     update(); const stop = current.onResized(update);
     return () => { void stop.then(unlisten => unlisten()); };
   }, [state]);
-  useEffect(() => { document.title = windowTitle; }, [windowTitle]);
-  useEffect(() => listenForCaptionClose(() => { void run(captions_close); }), []);
   useEffect(() => {
-    if (view === 'settings' && model.connected) void state.refreshDevices().catch(state.fail);
-  }, [view, model.connected, state]);
+    document.title = windowTitle;
+    if (isTauri) void getCurrentWindow().setTitle(windowTitle).catch(state.fail);
+  }, [windowTitle, state]);
+  useEffect(() => listenForCaptionClose(() => { void run(captions_close); }), []);
   useEffect(() => {
     if (view === 'chat' && model.connected) void state.refreshChat().catch(state.fail);
   }, [view, model.connected, state]);
@@ -152,9 +154,10 @@ export function Main({ startup, desktop, initialView = 'meeting' }: {
   }, [model, source, language, state]);
   useEffect(() => { if (model.active && model.audio_source.source) setSource(model.audio_source.requested_source ?? model.audio_source.source); }, [model.audio_source.source, model.audio_source.requested_source, model.active]);
   useEffect(() => {
-    if (!recording) return;
+    if (!recording && !model.preparation) return;
+    setClock(Date.now());
     const timer = setInterval(() => setClock(Date.now()), 1000); return () => clearInterval(timer);
-  }, [recording]);
+  }, [recording, model.preparation]);
   useEffect(() => {
     if (followTranscript.current && transcriptScroll.current) transcriptScroll.current.scrollTop = transcriptScroll.current.scrollHeight;
   }, [entries.length, meeting?.metadata.id, view, tab]);
@@ -174,7 +177,7 @@ export function Main({ startup, desktop, initialView = 'meeting' }: {
   const startLabel = !model.active ? '开始录制' : model.mode === 'captions' ? '字幕运行中' : model.mode === 'file' ? '停止转写' : '结束会议';
   return <div className="shell" onClick={() => menu && setMenu(null)}>
     <div className="titlebar">
-      <div className="brand" onMouseDown={event => { if (event.button === 0) void (event.detail === 2 ? windowAction('toggleMaximize') : dragWindow()).catch(state.fail); }}><Brand /><strong>言川</strong><span>{viewTitle}</span></div>
+      <div className="brand" onMouseDown={event => { if (event.button === 0) void (event.detail === 2 ? windowAction('toggleMaximize') : dragWindow()).catch(state.fail); }}><Brand /><strong>言川</strong><span>{titleDetail}</span></div>
       <div className="window-buttons"><button className="ui-button" aria-label="最小化" title="最小化" onClick={() => void windowAction('minimize').catch(state.fail)}><Icon glyph="" /></button><button className="ui-button" aria-label={maximized ? '还原' : '最大化'} title={maximized ? '还原' : '最大化'} onClick={() => void windowAction('toggleMaximize').catch(state.fail)}><Icon glyph={maximized ? '' : ''} /></button><button className="ui-button window-close" aria-label="关闭" title="关闭" onClick={() => void windowAction('close').catch(state.fail)}><Icon glyph="" /></button></div>
     </div>
     <aside className="shell-sidebar">
@@ -207,14 +210,15 @@ export function Main({ startup, desktop, initialView = 'meeting' }: {
         busy={busy} devices={model.devices} selectedDevices={model.selectedDevices}
         onSelectDevice={(kind, id) => state.selectDevice(kind, id)}
         onReconnect={() => void run(() => state.connect())}
-        onRefreshDevices={() => void run(() => state.refreshDevices())} onManageProfiles={() => showView('profiles')} />}
+        onRefreshDevices={state.refreshDevices} onManageProfiles={() => showView('profiles')} />}
       {view === 'profiles' && <ProfilesView configuration={model.configuration} connected={model.connected} onBack={navigation.back} />}
       {view === 'meeting' ? <><div className="compact-tabs" role="tablist" aria-label="会议内容">{[['transcript', '会议转写'], ['summary', 'AI 总结']].map(([id, text]) => <button className="ui-button" key={id} role="tab" aria-selected={tab === id} onClick={() => setTab(id)}>{text}</button>)}</div>
       <div className={'workspace tab-' + tab}>
         <section className="card transcript-card"><header><strong>会议转写</strong><small>{entries.length ? entries.length + ' 段' + (live ? ' · ' + (following ? '跟随最新' : '已暂停跟随') : '') : ''}</small><TranscriptActions {...commonActions} /></header><div ref={transcriptScroll} className="card-content transcript-content" onScroll={event => { const node = event.currentTarget; followTranscript.current = node.scrollHeight - node.clientHeight - node.scrollTop < 40; setFollowing(followTranscript.current); }}>{entries.map(entry => <article className="transcript" key={entry.id}><time title={time(entry.start_seconds) + ' — ' + time(entry.end_seconds)}>{time(entry.start_seconds)}</time><p>{entry.text}</p></article>)}{!entries.length && <Empty glyph="" title={!live ? '还没有转写内容' : model.state === 'preparing' ? '正在准备识别…' : '正在聆听…'}>{live ? '识别出的句子会逐条出现在这里。' : '点击右上角「开始录制」，或从左侧导入录音。识别出的句子会逐条出现在这里。'}</Empty>}</div>{(live || entries.length > 0) && <footer>{live && <span className="live-badge">实时</span>}<span>{live ? model.pending?.text ?? '正在聆听…' : span ? '本次转写已结束 · 共 ' + span : '共 ' + entries.length + ' 段'}</span></footer>}</section>
         <section className="card summary-card"><header><strong>AI 总结</strong><small>{summaries.length ? summaries.length + ' 次' : ''}</small><SummaryActions {...commonActions} summaryBusy={model.summary_busy} onSummaryState={state.setSummaryState} /></header><div ref={summaryScroll} className="card-content summary-content" onScroll={event => { const node = event.currentTarget; followSummary.current = node.scrollHeight - node.clientHeight - node.scrollTop < 40; }}>{summaries.map(summary => <article className="summary" key={summary.id}><time>{time(summary.start_seconds)} — {time(summary.end_seconds)}</time><Markdown text={summary.text} onError={state.fail} /></article>)}{!summaries.length && <Empty glyph="" title="AI 总结会出现在这里">{model.configuration.automatic_summary ? `录制或导入后，每 ${model.configuration.interval_minutes ?? 5} 分钟自动总结新增内容；也可以点「立即总结」。` : '自动总结已关闭，有转写内容后可点「立即总结」。'}</Empty>}</div><footer>{model.summary_busy && <span className="spinner" />}<span>{model.summary_state}</span></footer></section>
       </div></> : view === 'chat' && <ChatView meeting={meeting} configuration={model.configuration}
-        connected={model.connected} messages={model.chat} activity={model.chat_activity} context={model.chat_context} preview={model.chat_preview} />}
+        connected={model.connected} messages={model.chat} activity={model.chat_activity} context={model.chat_context} preview={model.chat_preview}
+        question={question} setQuestion={navigation.setQuestion} sendingQuestion={sendingQuestion} setSendingQuestion={setSendingQuestion} />}
     </main>
     {deleting && <Modal title="删除会议？" role="alertdialog" className="delete-modal"
       description={<>“{deleting.title}”的转写、AI 总结、问答记录和导出文件将永久删除。</>}

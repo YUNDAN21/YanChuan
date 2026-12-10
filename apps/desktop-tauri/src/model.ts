@@ -10,6 +10,7 @@ export interface DesktopSnapshot extends Omit<Snapshot, 'audio_source' | 'transl
   connected: boolean;
   connectionReady: boolean;
   status: string;
+  preparation?: { text: string; started: number };
   error: string;
   configuration: Configuration;
   meetings: MeetingItem[];
@@ -58,6 +59,7 @@ export function mergeSnapshot(old: DesktopSnapshot, snapshot: Snapshot): Desktop
     translations: snapshot.translations ?? [],
     translation_state: snapshot.translation_state ?? '',
     summary_state: snapshot.summary_state || summaryHint,
+    preparation: snapshot.state === 'preparing' && snapshot.session_id === old.session_id ? old.preparation : undefined,
   };
 }
 
@@ -101,10 +103,10 @@ export function loadChat(old: DesktopSnapshot, data: ChatConversation): DesktopS
   return data.preview ? applyChatPreview(next, data.preview) : next;
 }
 const scoped = new Set(['transcript', 'captions', 'translation.units', 'translation', 'translation.reset', 'translation.status', 'session.source', 'finished', 'progress', 'file.progress']);
-export function applyEvent(old: DesktopSnapshot, event: BackendEventEnvelope): DesktopSnapshot {
+export function applyEvent(old: DesktopSnapshot, event: BackendEventEnvelope, now = Date.now()): DesktopSnapshot {
   if (event.seq <= old.sequence) return old;
   const next: DesktopSnapshot = { ...old, sequence: event.seq };
-  if (event.type === 'disconnected') return { ...next, connected: false, connectionReady: false, active: false, summary_busy: false, chat_preview: null, status: '后端已断开', error: event.message };
+  if (event.type === 'disconnected') return { ...next, connected: false, connectionReady: false, active: false, summary_busy: false, chat_preview: null, preparation: undefined, status: '后端已断开', error: event.message };
   if (event.type === 'connected') return loadHello(next, event.hello);
   const { session_id: session, seq: backendSequence } = event.data;
   if (backendSequence !== undefined && backendSequence <= old.backendSequence) return next;
@@ -113,7 +115,12 @@ export function applyEvent(old: DesktopSnapshot, event: BackendEventEnvelope): D
   // Without session attribution, the controller fetches a meeting-checked snapshot instead.
   if (event.name === 'transcript' && session === undefined) return next;
   switch (event.name) {
-    case 'state': { const p = event.data.payload; return { ...next, ...p, session_id: session === undefined ? old.session_id : session, status: labels[p.state] ?? p.state }; }
+    case 'state': {
+      const p = event.data.payload;
+      const session_id = session === undefined ? old.session_id : session;
+      return { ...next, ...p, session_id, status: labels[p.state] ?? p.state,
+        preparation: p.state === 'preparing' && session_id === old.session_id ? old.preparation : undefined };
+    }
     case 'meeting.loaded': return { ...loadMeeting(next, event.data.payload), session_id: session === undefined ? old.session_id : session };
     case 'meeting.recording': {
       const p = event.data.payload;
@@ -153,12 +160,13 @@ export function applyEvent(old: DesktopSnapshot, event: BackendEventEnvelope): D
     case 'chat.updated': return loadChat(next, event.data.payload);
     case 'chat.preview': return applyChatPreview(next, event.data.payload);
     case 'chat.activity': { const p = event.data.payload; return p.meeting_id === next.meeting?.metadata.id && awaitingAnswer(next.chat, p.request_id) ? { ...next, chat_activity: p.activity } : next; }
-    case 'finished': return { ...next, finishedSession: session ?? next.session_id, pending: null, audio_source: { ...next.audio_source, switching: false, requested_source: null } };
+    case 'finished': return { ...next, finishedSession: session ?? next.session_id, pending: null, preparation: undefined, audio_source: { ...next.audio_source, switching: false, requested_source: null } };
     case 'error': return { ...next, error: event.data.payload || '操作失败' };
     case 'progress': {
       const p = event.data.payload;
       const stage = stageLabels[p.stage] ?? p.stage;
-      return { ...next, status: stage + ' · ' + (p.state === 'reused' ? '已复用' : p.state === 'completed' ? Number(p.seconds).toFixed(1) + 's' : '进行中…') };
+      const status = stage + ' · ' + (p.state === 'reused' ? '已复用' : p.state === 'completed' ? Number(p.seconds).toFixed(1) + 's' : '进行中…');
+      return { ...next, status, preparation: old.state === 'preparing' ? { text: status, started: now } : undefined };
     }
     case 'file.progress': return { ...next, status: '已转写 ' + time(event.data.payload.processed_seconds) };
     default: return next;

@@ -7,7 +7,8 @@ import type { backend_call } from '../../protocol/client';
 import type { BackendPayloads } from '../../protocol/events';
 import type { ApiProfile, Configuration, ModelDownload } from '../../protocol/types';
 import { CaptionTranslationSettings, ProfilesView, SettingsView } from './index';
-import { captionDraft, availableDevice, configureRecording, defaultTemplateBody, downloadProgress, fetchProfileCatalog, profileError, recordingParams } from './settingsOperations';
+import { captionDraft, configureRecording, defaultTemplateBody, downloadProgress, recordingParams } from './settingsOperations';
+import { fetchProfileCatalog, profileError } from '../../protocol/profileCatalog';
 
 function check(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(message);
@@ -51,12 +52,6 @@ export async function runChecks() {
   await mocks.call('window.configure', { close_to_tray: true });
   await mocks.call('appearance.set', { mode: 'dark' });
   check(config.close_to_tray && config.appearance === 'dark', '切换主题丢失托盘设置');
-  const devices = await mocks.call('devices.list', {});
-  const microphone = devices.find(device => device.kind === 'microphone')!;
-  check(availableDevice(devices, 'microphone', microphone.id) === microphone.id &&
-    availableDevice([], 'microphone', microphone.id) === null &&
-    availableDevice(devices, 'system', microphone.id) === null, '设备消失或种类不符时应改用默认设备');
-
   const retain = recordingParams('recent', '1');
   for (const invalid of ['', '0', '1000', '1.5']) {
     await expectError(() => recordingParams('recent', invalid), '1–999');
@@ -89,7 +84,8 @@ export async function runChecks() {
   check(['服务商预设', '通用 API', '本地 Agent', ...providers.map(provider => provider.name)].every(text => presetMarkup.includes(text)),
     '空配置未显示全部连接预设');
   const candidate = await fetchProfileCatalog(draft, true, (method, ...params) => {
-    check(method === 'profiles.models' && !Object.prototype.hasOwnProperty.call(params[0], 'api_key'), '模型查询携带了密钥');
+    check(method === 'profiles.models' && (params[0] as { api_key: string }).api_key === synthetic && !Object.prototype.hasOwnProperty.call(params[0], 'profile_id'),
+      '模型查询未使用草稿密钥或更改了协议');
     return call(method, ...params);
   });
   check(candidate.models.length > 0, 'HTTP 模型查询未返回候选');

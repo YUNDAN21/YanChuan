@@ -79,6 +79,7 @@ export const backend_subscribe = () => invoke<BackendSubscription>('backend_subs
 export const backend_connect = (args: { reconnect: boolean }) => invoke<Hello>('backend_connect', args);
 export const startup_info = () => invoke<StartupInfo>('startup_info');
 export const startup_stage = (args: { name: string }) => invoke<null>('startup_stage', args);
+export const ui_diagnostic = (args: { kind: string; stack: string }) => invoke<null>('ui_diagnostic', args);
 export const set_theme = (args: { mode: Theme }) => invoke<null>('set_theme', args);
 export const captions_open = () => invoke<null>('captions_open');
 export const captions_close = () => invoke<null>('captions_close');
@@ -88,6 +89,7 @@ export const captions_resize = (args: { expanded: boolean }) => invoke<null>('ca
 export const captions_presentation = (args?: { value?: CaptionPresentation }) => invoke<CaptionPresentation | { ready?: false }>('captions_presentation', args);
 export const recording_open = () => invoke<string | null>('recording_open');
 export const verification_report = (args: { value: Record<string, unknown> }) => invoke<null>('verification_report', args);
+export const verification_clipboard = (args: { text: string }) => invoke<string | null>('verification_clipboard', args);
 export const app_exit = () => invoke<null>('app_exit');
 
 export const clipboard_write = (args: { text: string }) => invoke<null>('clipboard_write', args);

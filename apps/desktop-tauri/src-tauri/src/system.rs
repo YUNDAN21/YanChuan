@@ -185,7 +185,7 @@ pub fn open_backend_log(window: WebviewWindow, state: State<'_, AppState>) -> Re
 pub fn clipboard_write(window: WebviewWindow, text: String) -> Result<(), String> {
     require_main(window.label())?;
     #[cfg(windows)]
-    return write_unicode_clipboard(&window, &text);
+    return clipboard::write(&window, &text);
     #[cfg(not(windows))]
     {
         let _ = text;
@@ -193,56 +193,160 @@ pub fn clipboard_write(window: WebviewWindow, text: String) -> Result<(), String
     }
 }
 
+#[tauri::command]
+pub fn verification_clipboard(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    text: String,
+) -> Result<Option<String>, String> {
+    require_main(window.label())?;
+    if state.options.launch.pcm.is_none() {
+        return Err("此窗口无权执行该操作".into());
+    }
+    #[cfg(windows)]
+    return clipboard::verify(&window, &text);
+    #[cfg(not(windows))]
+    {
+        let _ = text;
+        Ok(Some("当前平台不支持系统剪贴板。".into()))
+    }
+}
+
 #[cfg(windows)]
-fn write_unicode_clipboard(window: &WebviewWindow, text: &str) -> Result<(), String> {
-    use std::{mem::size_of_val, ptr, thread, time::Duration};
+mod clipboard {
+    use super::WebviewWindow;
+    use std::{mem::size_of_val, ptr, slice, thread, time::Duration};
     use windows::Win32::{
-        Foundation::{GlobalFree, HANDLE},
+        Foundation::{ERROR_SUCCESS, GetLastError, GlobalFree, HANDLE, HGLOBAL, SetLastError},
         System::{
-            DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData},
-            Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock},
+            DataExchange::{
+                CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData,
+                OpenClipboard, SetClipboardData,
+            },
+            Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock},
         },
     };
 
-    if text.contains('\0') {
-        return Err("剪贴板文本不能包含空字符。".into());
-    }
-    let owner = window.hwnd().map_err(|error| error.to_string())?;
-    let text: Vec<_> = text.encode_utf16().chain([0]).collect();
+    const CF_UNICODETEXT: u32 = 13;
 
-    // The clipboard owns the movable allocation after SetClipboardData succeeds.
-    let result = unsafe {
-        let memory = GlobalAlloc(GMEM_MOVEABLE, size_of_val(text.as_slice()))
-            .map_err(|error| format!("无法写入剪贴板：{error}"))?;
-        let destination = GlobalLock(memory).cast::<u16>();
-        let result = if destination.is_null() {
-            Err(windows::core::Error::from_thread())
-        } else {
-            ptr::copy_nonoverlapping(text.as_ptr(), destination, text.len());
-            let _ = GlobalUnlock(memory);
-            let mut opened = OpenClipboard(Some(owner));
+    struct Clipboard;
+
+    impl Clipboard {
+        fn open(window: &WebviewWindow) -> Result<Self, String> {
+            let owner = window.hwnd().map_err(|error| error.to_string())?;
             for _ in 0..5 {
-                if opened.is_ok() {
-                    break;
+                if unsafe { OpenClipboard(Some(owner)) }.is_ok() {
+                    return Ok(Self);
                 }
                 thread::sleep(Duration::from_millis(20));
-                opened = OpenClipboard(Some(owner));
             }
-            opened.and_then(|()| {
-                const CF_UNICODETEXT: u32 = 13;
-                let result = EmptyClipboard().and_then(|()| {
-                    SetClipboardData(CF_UNICODETEXT, Some(HANDLE(memory.0))).map(|_| ())
-                });
-                let _ = CloseClipboard();
-                result
-            })
-        };
-        if result.is_err() {
-            let _ = GlobalFree(Some(memory));
+            unsafe { OpenClipboard(Some(owner)) }
+                .map(|()| Self)
+                .map_err(|error| error.to_string())
         }
-        result
-    };
-    result.map_err(|error| format!("无法写入剪贴板：{error}"))
+
+        fn text_or_empty(&self) -> Result<Option<Vec<u16>>, ()> {
+            let mut format = 0;
+            let mut has_text = false;
+            let mut has_locale = false;
+            loop {
+                unsafe { SetLastError(ERROR_SUCCESS) };
+                format = unsafe { EnumClipboardFormats(format) };
+                match format {
+                    0 if unsafe { GetLastError() } != ERROR_SUCCESS => return Err(()),
+                    0 => break,
+                    1 | 7 | CF_UNICODETEXT => has_text = true,
+                    16 => has_locale = true, // CF_LOCALE accompanies Windows text formats.
+                    _ => return Err(()),
+                }
+            }
+            if !has_text {
+                return if has_locale { Err(()) } else { Ok(None) };
+            }
+            let memory = HGLOBAL(
+                unsafe { GetClipboardData(CF_UNICODETEXT) }
+                    .map_err(|_| ())?
+                    .0,
+            );
+            let length = unsafe { GlobalSize(memory) } / size_of::<u16>();
+            let data = unsafe { GlobalLock(memory) }.cast::<u16>();
+            if data.is_null() {
+                return Err(());
+            }
+            let text = unsafe { slice::from_raw_parts(data, length) };
+            let copy = text
+                .iter()
+                .position(|&unit| unit == 0)
+                .map(|end| text[..=end].to_vec());
+            let _ = unsafe { GlobalUnlock(memory) };
+            copy.map(Some).ok_or(())
+        }
+
+        fn set(&self, text: Option<&[u16]>) -> windows::core::Result<()> {
+            let Some(text) = text else {
+                return unsafe { EmptyClipboard() };
+            };
+            unsafe {
+                // The clipboard owns the movable allocation after SetClipboardData succeeds.
+                let memory = GlobalAlloc(GMEM_MOVEABLE, size_of_val(text))?;
+                let destination = GlobalLock(memory).cast::<u16>();
+                let result = if destination.is_null() {
+                    Err(windows::core::Error::from_thread())
+                } else {
+                    ptr::copy_nonoverlapping(text.as_ptr(), destination, text.len());
+                    let _ = GlobalUnlock(memory);
+                    EmptyClipboard().and_then(|()| {
+                        SetClipboardData(CF_UNICODETEXT, Some(HANDLE(memory.0))).map(|_| ())
+                    })
+                };
+                if result.is_err() {
+                    let _ = GlobalFree(Some(memory));
+                }
+                result
+            }
+        }
+    }
+
+    impl Drop for Clipboard {
+        fn drop(&mut self) {
+            let _ = unsafe { CloseClipboard() };
+        }
+    }
+
+    fn encode(text: &str) -> Result<Vec<u16>, String> {
+        if text.contains('\0') {
+            return Err("剪贴板文本不能包含空字符。".into());
+        }
+        Ok(text.encode_utf16().chain([0]).collect())
+    }
+
+    pub fn write(window: &WebviewWindow, text: &str) -> Result<(), String> {
+        let text = encode(text)?;
+        Clipboard::open(window)?
+            .set(Some(&text))
+            .map_err(|error| format!("无法写入剪贴板：{error}"))
+    }
+
+    pub fn verify(window: &WebviewWindow, text: &str) -> Result<Option<String>, String> {
+        let expected = encode(text)?;
+        let Ok(clipboard) = Clipboard::open(window) else {
+            return Ok(Some("剪贴板被占用。".into()));
+        };
+        let Ok(original) = clipboard.text_or_empty() else {
+            return Ok(Some("剪贴板含非纯文本格式或无法安全读取。".into()));
+        };
+        let verified = clipboard.set(Some(&expected)).is_ok()
+            && clipboard
+                .text_or_empty()
+                .is_ok_and(|text| text.as_deref() == Some(&expected));
+        clipboard
+            .set(original.as_deref())
+            .map_err(|_| "无法恢复剪贴板。".to_owned())?;
+        if !verified {
+            return Err("剪贴板内容与转写不一致。".into());
+        }
+        Ok(None)
+    }
 }
 
 fn dialog_result(file: Option<FilePath>) -> Result<Option<PathBuf>, String> {

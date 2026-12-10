@@ -4,7 +4,7 @@ import { backend_call } from '../../protocol/client';
 import type { ApiProfile, Configuration, ModelOption } from '../../protocol/types';
 import { IconButton } from '../../ui/IconButton';
 import { InfoBar } from '../../ui/InfoBar';
-import { fetchProfileCatalog, profileError, usesLocalAgent } from './settingsOperations';
+import { fetchProfileCatalog, profileError, usesLocalAgent } from '../../protocol/profileCatalog';
 
 export interface ProfilesViewProps { configuration: Configuration; connected: boolean; onBack: () => void }
 

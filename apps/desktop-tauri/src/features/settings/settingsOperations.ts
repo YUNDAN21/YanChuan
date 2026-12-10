@@ -1,22 +1,8 @@
 import { backend_call, type BackendParams } from '../../protocol/client';
-import type { ApiProfile, CaptionSettings, DeviceInfo, ModelDownload, PromptTemplate } from '../../protocol/types';
-
-export const usesLocalAgent = (profile: ApiProfile) => profile.connection === 'codex' || profile.connection === 'agy';
+import type { ApiProfile, CaptionSettings, ModelDownload, PromptTemplate } from '../../protocol/types';
 
 export function errorMessage(error: unknown) {
   return error instanceof Error ? error.message : String(error);
-}
-
-export function profileError(error: unknown, profiles: readonly ApiProfile[]) {
-  let message = errorMessage(error);
-  const keys = profiles.flatMap(profile => [profile.api_key, profile.api_key.trim()])
-    .filter(Boolean).sort((left, right) => right.length - left.length);
-  for (const key of new Set(keys)) message = message.split(key).join('〔已隐藏〕');
-  return message;
-}
-
-export function availableDevice(devices: DeviceInfo[], kind: DeviceInfo['kind'], id: string | null) {
-  return id && devices.some(device => device.kind === kind && device.id === id) ? id : null;
 }
 
 export function recordingParams(mode: BackendParams<'recordings.preview'>['mode'], value: string) {
@@ -27,14 +13,6 @@ export function recordingParams(mode: BackendParams<'recordings.preview'>['mode'
 
 export function configureRecording(params: ReturnType<typeof recordingParams>, confirmation: string, call = backend_call) {
   return call('recordings.configure', { ...params, confirmation });
-}
-
-export function fetchProfileCatalog(draft: ApiProfile, includeModels: boolean, call = backend_call) {
-  if (usesLocalAgent(draft)) return call('profiles.agent_catalog', {
-    connection: draft.connection, executable: draft.executable.trim(), include_models: includeModels,
-  });
-  return call('profiles.models', { base_url: draft.base_url.trim(), protocol: draft.protocol || 'chat_completions' })
-    .then(models => ({ executable: '', default_model: '', models: models.map(id => ({ id, label: id })), warning: '' }));
 }
 
 export function defaultTemplateBody(defaults: PromptTemplate[], id?: string) {

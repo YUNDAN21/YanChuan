@@ -1,8 +1,7 @@
 import { afterPaint } from './bridge';
-import { app_exit, backend_call as call, captions_open, captions_presentation, clipboard_write, startup_stage, verification_report } from './protocol/client';
+import { app_exit, backend_call as call, captions_open, captions_presentation, startup_stage, verification_clipboard, verification_report } from './protocol/client';
 import type { CaptionPresentation } from './protocol/types';
 import type { DesktopSnapshot } from './model';
-import { getCurrentWindow } from '@tauri-apps/api/window';
 import { DesktopState } from './state/desktop';
 
 function waitState(state: DesktopState, check: (value: DesktopSnapshot) => boolean, milliseconds: number, label: string) {
@@ -29,7 +28,7 @@ export async function waitCaption(check: (value: CaptionPresentation) => boolean
 export async function verifyPcm(state: DesktopState, file: string) {
   const started = performance.now(), stages: Record<string, number> = {};
   const mark = (name: string) => { stages[name] ??= (performance.now() - started) / 1000; };
-  const report: Record<string, unknown> = { success: false, mode: 'pcm', timing_origin: 'verification_started', silent: true, device_opened: false, stages };
+  const report: Record<string, unknown> = { success: false, mode: 'pcm', timing_origin: 'verification_started', silent: true, stages };
   let stopObserve: (() => void) | undefined;
   let step = '打开并连接字幕窗';
   try {
@@ -54,6 +53,11 @@ export async function verifyPcm(state: DesktopState, file: string) {
     step = '等待文件转写结束';
     await waitState(state, value => value.finishedSession === session && !value.active, 480000, '文件转写结束');
     mark('finished');
+    const finished = await call('snapshot');
+    if (finished.mode !== 'file' || finished.session_id !== session || finished.state !== 'ended' || finished.active) {
+      throw new Error('后台未确认本次会话以文件模式结束');
+    }
+    report.backend_session_mode = finished.mode;
     step = '核对已保存转写';
     await call('session.stop'); mark('stopped');
     const snapshot = await call('snapshot');
@@ -76,26 +80,9 @@ export async function verifyPcm(state: DesktopState, file: string) {
     const displayed = Array.from(document.querySelectorAll('.transcript p')).map(node => node.textContent).join('\n');
     if (displayed !== text) throw new Error('主窗口呈现与已保存转写不一致');
     step = '核对剪贴板';
-    await getCurrentWindow().setFocus();
-    await new Promise(resolve => setTimeout(resolve, 100));
-    report.clipboard_verified = false;
-    let original: string | undefined;
-    try {
-      const items = await navigator.clipboard.read();
-      const types = [...new Set(items.flatMap(item => [...item.types]))];
-      if (types.some(type => type !== 'text/plain')) {
-        report.clipboard_skipped = '剪贴板含非纯文本内容：' + types.join(', ');
-      } else {
-        original = items.length ? await navigator.clipboard.readText() : '';
-      }
-    } catch { report.clipboard_skipped = '无法安全读取剪贴板'; }
-    if (original !== undefined) {
-      try {
-        await clipboard_write({ text: displayed });
-        if (await navigator.clipboard.readText() !== text) throw new Error('剪贴板内容与转写不一致');
-        report.clipboard_verified = true;
-      } finally { await clipboard_write({ text: original }); }
-    }
+    const clipboardSkipped = await verification_clipboard({ text: displayed });
+    report.clipboard_verified = clipboardSkipped === null;
+    if (clipboardSkipped !== null) report.clipboard_skipped = clipboardSkipped;
     mark('presentation_verified');
     report.success = true;
   } catch (error) { report.error = step + '失败'; state.fail(error); }
@@ -124,5 +111,5 @@ export async function openScene(state: DesktopState, scene: 'meeting' | 'caption
   }
   await afterPaint();
   await startup_stage({ name: 'scene_ready' });
-  await verification_report({ value: { success: true, mode: 'scene', scene, meeting_id: state.value.meeting?.metadata.id ?? null, entries: state.value.meeting?.entries.length ?? 0, captions: state.value.captions.length, silent: true, device_opened: false } });
+  await verification_report({ value: { success: true, mode: 'scene', scene, meeting_id: state.value.meeting?.metadata.id ?? null, entries: state.value.meeting?.entries.length ?? 0, captions: state.value.captions.length, silent: true } });
 }

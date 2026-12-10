@@ -6,7 +6,7 @@ import { run } from '../../state/actions';
 import { ModelManagement } from './ModelManagement';
 import { RecordingRetention } from './RecordingRetention';
 import { TemplateEditor } from './TemplateEditor';
-import { availableDevice, usesLocalAgent } from './settingsOperations';
+import { usesLocalAgent } from '../../protocol/profileCatalog';
 
 export interface SettingsViewProps {
   configuration: Configuration;
@@ -56,14 +56,11 @@ export function SettingsView({
   const [dialog, setDialog] = useState<'models' | 'templates' | null>(null);
   const manageProfiles = useRef<HTMLButtonElement>(null);
   const locked = !connected || busy;
-  const microphone = availableDevice(devices, 'microphone', selectedDevices.microphone_id);
-  const system = availableDevice(devices, 'system', selectedDevices.system_id);
+  const { microphone_id: microphone, system_id: system } = selectedDevices;
 
   useEffect(() => {
-    if (!connected) return;
-    if (microphone !== selectedDevices.microphone_id) onSelectDevice('microphone', microphone);
-    if (system !== selectedDevices.system_id) onSelectDevice('system', system);
-  }, [connected, microphone, system, selectedDevices, onSelectDevice]);
+    if (category === 'audio' && connected) onRefreshDevices();
+  }, [category, connected, onRefreshDevices]);
 
   useLayoutEffect(() => {
     if (focusManageProfiles && manageProfiles.current) {
@@ -76,7 +73,6 @@ export function SettingsView({
     if (category === next) return;
     lastCategory = next;
     setCategory(next);
-    if (next === 'audio' && connected && !busy) onRefreshDevices();
   }
 
   const profile = configuration.api_profiles.find(item => item.id === configuration.selected_api_profile);

@@ -1,7 +1,7 @@
-import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from 'react';
+import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type Dispatch, type SetStateAction } from 'react';
 import type { ChatContextState, ChatMessage, ChatPreview, Configuration, MeetingData } from '../../protocol/types';
 import { backend_call } from '../../protocol/client';
-import { run } from '../../state/actions';
+import { clearActionError, run, showActionError } from '../../state/actions';
 import { InfoBar } from '../../ui/InfoBar';
 import { ChatContextDialog } from './ChatContextDialog';
 import { ChatOptions } from './ChatOptions';
@@ -21,15 +21,18 @@ export interface ChatViewProps {
   activity: string;
   context: ChatContextState;
   preview: ChatPreview | null;
+  question: string;
+  setQuestion: Dispatch<SetStateAction<string>>;
+  sendingQuestion: boolean;
+  setSendingQuestion: (sending: boolean) => void;
 }
 
 export function ChatView(props: ChatViewProps) {
   return <MeetingChat key={props.meeting?.metadata.id ?? ''} {...props} />;
 }
 
-function MeetingChat({ meeting, configuration, connected, messages, activity, context, preview }: ChatViewProps) {
+function MeetingChat({ meeting, configuration, connected, messages, activity, context, preview, question, setQuestion, sendingQuestion, setSendingQuestion }: ChatViewProps) {
   const meetingId = meeting?.metadata.id ?? null;
-  const [question, setQuestion] = useState('');
   const [contextOpen, setContextOpen] = useState(false);
   const [acting, setActing] = useState(false);
   const [error, setError] = useState('');
@@ -42,7 +45,7 @@ function MeetingChat({ meeting, configuration, connected, messages, activity, co
   const pending = pendingAnswer(messages);
   const compressing = context.status === 'compressing';
   const busy = Boolean(pending) || compressing;
-  const canSend = connected && Boolean(meetingId) && !busy && !acting;
+  const canSend = connected && Boolean(meetingId) && !busy && !acting && !sendingQuestion;
   const notice = activity || contextNotice(context);
   const previewText = connected ? visiblePreview(meetingId, pending, preview) : '';
   const capacity = configuration.chat_context_tokens ?? defaultCapacity;
@@ -77,9 +80,17 @@ function MeetingChat({ meeting, configuration, connected, messages, activity, co
 
   function send(text: string, clearDraft: boolean) {
     if (!canSend || !text.trim()) return;
+    clearActionError();
     void perform(async () => {
-      await backend_call('chat.send', { question: text });
-      if (clearDraft) setQuestion(draft => draft === text ? '' : draft);
+      if (clearDraft) setSendingQuestion(true);
+      try {
+        await backend_call('chat.send', { question: text });
+        if (clearDraft) setQuestion(draft => draft === text ? '' : draft);
+      } catch (error) {
+        showActionError(errorText(error));
+      } finally {
+        if (clearDraft) setSendingQuestion(false);
+      }
     });
   }
 

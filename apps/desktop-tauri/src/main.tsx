@@ -1,7 +1,11 @@
 import ReactDOM from 'react-dom/client';
 import App from './App';
 import { startup_info } from './protocol/client';
+import { isTauri } from './bridge';
+import { listenForUiErrors } from './uiDiagnostics';
 import './App.css';
+
+if (isTauri) listenForUiErrors();
 
 async function main() {
   const startup = await startup_info();

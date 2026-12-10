@@ -1,4 +1,5 @@
 mod bridge;
+mod diagnostics;
 mod metrics;
 mod options;
 mod platform;
@@ -38,6 +39,18 @@ struct AppState {
 }
 fn trace(state: &AppState, stage: &str) {
     state.metrics.record(stage);
+}
+
+fn window_check_marker(options: &Options) -> Option<String> {
+    let token = std::env::var("YANCHUAN_WINDOW_CHECK_TOKEN").ok()?;
+    (options.scene.as_deref() == Some("meeting")
+        && token.len() == 32
+        && token.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    .then(|| {
+        format!(
+            "Object.defineProperty(window, '__YANCHUAN_WINDOW_CHECK__', {{ value: '{token}' }});"
+        )
+    })
 }
 fn theme_path(data: &Path) -> PathBuf {
     data.join("data/desktop-tauri/theme.txt")
@@ -306,7 +319,14 @@ fn startup_stage(
     name: String,
 ) -> Result<(), String> {
     require_app_window(window.label())?;
-    if ["window_activated", "meetings_ready", "scene_ready"].contains(&name.as_str()) {
+    if [
+        "window_activated",
+        "meetings_ready",
+        "scene_ready",
+        "first_caption",
+    ]
+    .contains(&name.as_str())
+    {
         trace(&state, &name);
     }
     Ok(())
@@ -347,7 +367,7 @@ async fn captions_open(
         window.set_focus().map_err(|e| e.to_string())?;
         let _ = window.emit("watch-mode", false);
     } else {
-        let window =
+        let mut builder =
             WebviewWindowBuilder::new(&app, "captions", WebviewUrl::App("index.html".into()))
                 .title("言川 · 实时字幕")
                 .inner_size(780.0, 290.0)
@@ -362,9 +382,11 @@ async fn captions_open(
                 .always_on_top(true)
                 .skip_taskbar(true)
                 .additional_browser_args(&platform::configured_browser_args())
-                .data_directory(state.options.launch.data.join("webview2"))
-                .build()
-                .map_err(|e| e.to_string())?;
+                .data_directory(state.options.launch.data.join("webview2"));
+        if let Some(script) = window_check_marker(&state.options) {
+            builder = builder.initialization_script(script);
+        }
+        let window = builder.build().map_err(|e| e.to_string())?;
         fit_window(&window, 780.0, 290.0)?;
     }
     state.caption_visible.store(true, Ordering::SeqCst);
@@ -558,6 +580,7 @@ pub fn run() {
             backend_subscribe,
             startup_info,
             startup_stage,
+            diagnostics::ui_diagnostic,
             set_theme,
             captions_open,
             captions_close,
@@ -569,6 +592,7 @@ pub fn run() {
             app_exit,
             system::recording_open,
             system::clipboard_write,
+            system::verification_clipboard,
             system::open_directory,
             system::reveal_file,
             system::open_backend_log,
@@ -640,9 +664,8 @@ pub fn run() {
                     .theme(Some(current_theme(&app.state::<AppState>())))
                     .additional_browser_args(&platform::configured_browser_args())
                     .data_directory(options.launch.data.join("webview2"));
-            // Only the explicit silent verification reads the system clipboard.
-            if options.launch.pcm.is_some() {
-                main_builder = main_builder.enable_clipboard_access();
+            if let Some(script) = window_check_marker(&options) {
+                main_builder = main_builder.initialization_script(script);
             }
             let main = main_builder.build()?;
             trace(&app.state::<AppState>(), "window_created");

@@ -1,15 +1,16 @@
-import type { EmitMockEvent, RegisterMock } from '../../dev/mock';
+import type { BrowserMockSource, EmitMockEvent, RegisterMock } from '../../dev/mock';
 import { initial, time } from '../../model';
 import { backend_call } from '../../protocol/client';
 import type { ChatMessage, Configuration, MeetingData, NoteEntry, NoteGroup, SummaryEntry } from '../../protocol/types';
 
 interface MockSource {
-  meeting: () => Promise<MeetingData | null>;
+  meeting: (id?: string) => Promise<MeetingData | null>;
   configuration: () => Promise<Configuration>;
   chat: (meetingId: string) => Promise<ChatMessage[]>;
   summaryError?: string;
   exportError?: string;
   summaryDelay: number;
+  projectSummaryEvents?: boolean;
 }
 
 const browserSource: MockSource = {
@@ -25,6 +26,12 @@ const browserSource: MockSource = {
     ? '会议内容已保存，导出文件写入失败；请检查目录权限或磁盘空间后重试导出。' : '',
   summaryDelay: 650,
 };
+
+export function registerBrowserMocks(register: RegisterMock, source: BrowserMockSource) {
+  registerMocks(register, { ...browserSource, ...source, meeting: async id => source.meeting(id),
+    configuration: async () => source.configuration(), chat: async id => (await source.chat(id)).messages,
+    projectSummaryEvents: true });
+}
 
 const newest = <T extends { id: string; updated_at: string }>(a: T, b: T) =>
   b.updated_at.localeCompare(a.updated_at) || a.id.localeCompare(b.id);
@@ -117,8 +124,9 @@ export function registerMocks(register: RegisterMock, source: MockSource = brows
     return { text: parts.join('\n\n') + '\n' };
   });
   register('meetings.export', async (_params, emit) => {
-    if (!await currentMeeting()) throw new Error('请先打开会议');
-    emit('summary.export', '');
+    const meeting = await currentMeeting();
+    if (!meeting) throw new Error('请先打开会议');
+    emit('summary.export', '', meeting.metadata.id);
     return { success: true, error: '' };
   });
   register('summary.request', async (_params, emit) => {
@@ -132,12 +140,12 @@ export function registerMocks(register: RegisterMock, source: MockSource = brows
     if (!entries.length || running.has(id)) return false;
     const first = entries[0], last = entries[entries.length - 1];
     running.add(id);
-    emit('summary.busy', true);
+    emit('summary.busy', true, id);
     setTimeout(() => {
       void (async () => {
-        const focus = (await currentMeeting())?.metadata.id === id;
+        const focus = source.projectSummaryEvents || (await currentMeeting())?.metadata.id === id;
         if (source.summaryError) {
-          if (focus) emit('summary.error', source.summaryError);
+          if (focus) emit('summary.error', source.summaryError, id);
         } else {
           const summary: SummaryEntry = {
             id: Math.max(0, ...[...meeting.summaries, ...saved].map(entry => entry.id)) + 1,
@@ -145,16 +153,16 @@ export function registerMocks(register: RegisterMock, source: MockSource = brows
             text: '## 会议结论\n\n' + entries.map(entry => '- ' + entry.text).join('\n'),
             model: '', created_at: new Date().toISOString(),
           };
-          summaries.set(id, [...saved, summary]);
+          if (!source.projectSummaryEvents) summaries.set(id, [...saved, summary]);
           if (focus) {
-            emit('summary.summary', summary);
-            if (source.exportError) emit('summary.export', source.exportError);
+            emit('summary.summary', summary, id);
+            emit('summary.export', source.exportError ?? '', id);
           }
         }
-        if (focus) emit('summary.busy', false);
+        if (focus) emit('summary.busy', false, id);
       })().catch(() => {
-        emit('summary.error', '总结失败');
-        emit('summary.busy', false);
+        emit('summary.error', '总结失败', id);
+        emit('summary.busy', false, id);
       }).finally(() => running.delete(id));
     }, source.summaryDelay);
     return true;
@@ -194,6 +202,10 @@ export function registerMocks(register: RegisterMock, source: MockSource = brows
   });
   register('notes.from_chat', async ({ meeting_id, request_id }, emit) => {
     await currentMeeting();
+    if (source.projectSummaryEvents) {
+      const meeting = await source.meeting(meeting_id);
+      if (meeting) meetingTitles.set(meeting_id, meeting.metadata.title);
+    }
     if (!meetingTitles.has(meeting_id)) throw new Error('来源会议不存在');
     const messages = (await source.chat(meeting_id)).filter(message => message.request_id === request_id);
     const existingGroup = [...groups.values()].find(group => group.meeting_id === meeting_id);

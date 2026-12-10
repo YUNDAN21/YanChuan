@@ -3,7 +3,8 @@ import { backend_call } from '../../protocol/client';
 import type { ApiProfile, Configuration, ModelOption } from '../../protocol/types';
 import { Flyout } from '../../ui/Flyout';
 import { IconButton } from '../../ui/IconButton';
-import { efforts, errorText, fetchCatalog, isAgent, optionsLabel, selectedProfile } from './chatLogic';
+import { efforts, isAgent, optionsLabel, selectedProfile } from './chatLogic';
+import { fetchProfileCatalog, profileError } from '../../protocol/profileCatalog';
 
 type Choice = ModelOption & { profile: ApiProfile };
 
@@ -35,7 +36,7 @@ function ModelPicker({ configuration, close }: { configuration: Configuration; c
   const [profile, setProfile] = useState(current);
   const [model, setModel] = useState(configuration.chat_model?.trim() ? configuration.chat_model : current?.model ?? '');
   const [effort, setEffort] = useState(configuration.chat_reasoning_effort ?? 'default');
-  const [catalog, setCatalog] = useState<Awaited<ReturnType<typeof fetchCatalog>>>();
+  const [catalog, setCatalog] = useState<Awaited<ReturnType<typeof fetchProfileCatalog>>>();
   const [notice, setNotice] = useState('');
   const [fetching, setFetching] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -64,13 +65,13 @@ function ModelPicker({ configuration, close }: { configuration: Configuration; c
     setFetching(true);
     setNotice(includeModels ? '正在获取模型…' : '正在读取 CLI 配置…');
     try {
-      const result = await fetchCatalog(requestedProfile, includeModels);
+      const result = await fetchProfileCatalog(requestedProfile, includeModels);
       if (requested !== revision.current) return;
       setCatalog(result);
       setNotice(result.warning || (includeModels && !result.models.length ? '列表为空，可手动输入模型。' : ''));
       if (includeModels) { input.current?.focus(); setQuery(''); setActive(-1); }
     } catch (error) {
-      if (requested === revision.current) setNotice(errorText(error));
+      if (requested === revision.current) setNotice(profileError(error, profiles));
     } finally {
       if (requested === revision.current) setFetching(false);
     }
@@ -108,7 +109,7 @@ function ModelPicker({ configuration, close }: { configuration: Configuration; c
       await backend_call('chat.configure', { api_profile_id: profile.id, model: model.trim(), reasoning_effort: activeEffort });
       if (requested === revision.current) close();
     } catch (error) {
-      if (requested === revision.current) setNotice(errorText(error));
+      if (requested === revision.current) setNotice(profileError(error, profiles));
     } finally {
       if (requested === revision.current) setSaving(false);
     }

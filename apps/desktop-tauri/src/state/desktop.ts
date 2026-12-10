@@ -1,6 +1,6 @@
 import { listen } from '../bridge';
 import { applyEvent, initial, loadChat, loadHello, loadMeeting, mergeSnapshot, type DesktopSnapshot } from '../model';
-import { backend_call, backend_connect, backend_subscribe } from '../protocol/client';
+import { backend_call, backend_connect, backend_subscribe, startup_stage } from '../protocol/client';
 import type { BackendEventEnvelope } from '../protocol/events';
 import type { AudioSource, MeetingItem, Theme } from '../protocol/types';
 import { publishEvent } from './events';
@@ -10,6 +10,7 @@ export interface DesktopClient {
   backend_call: typeof backend_call;
   backend_connect: typeof backend_connect;
   backend_subscribe: typeof backend_subscribe;
+  startup_stage?: typeof startup_stage;
 }
 
 export class DesktopState {
@@ -23,8 +24,10 @@ export class DesktopState {
   private connectionRevision = 0;
   private openRevision = 0;
   private snapshotRevision = 0;
+  private deviceRevision = 0;
+  private firstCaptionRecorded = false;
   private started?: Promise<void>;
-  constructor(theme: Theme, private client: DesktopClient = { listen, backend_call, backend_connect, backend_subscribe }) {
+  constructor(theme: Theme, private client: DesktopClient = { listen, backend_call, backend_connect, backend_subscribe, startup_stage }) {
     this.value = { ...initial, configuration: { ...initial.configuration, appearance: theme } };
   }
   subscribe = (notify: () => void) => { this.observers.add(notify); return () => { this.observers.delete(notify); }; };
@@ -83,6 +86,14 @@ export class DesktopState {
     }
     if (event.type !== 'event' || event.data.seq <= old.backendSequence) return;
     const { session_id: session } = event.data;
+    if (!this.firstCaptionRecorded && (session === undefined || session === old.session_id)) {
+      const hasText = event.name === 'transcript' ? !!event.data.payload.text.trim()
+        : event.name === 'captions' && (event.data.payload.confirmed.some(item => !!item.text.trim()) || !!event.data.payload.pending?.text.trim());
+      if (hasText) {
+        this.firstCaptionRecorded = true;
+        void this.client.startup_stage?.({ name: 'first_caption' }).catch(() => {});
+      }
+    }
     if (event.name === 'meeting.loaded') void this.refreshChat().catch(this.fail);
     if (['meeting.loaded', 'meeting.deleted', 'meeting.renamed', 'finished'].includes(event.name) || event.name === 'state' && old.state !== 'recording' && this.value.state === 'recording' && this.value.mode !== 'captions') void this.refreshMeetings().catch(this.fail);
     if (event.name === 'summary.summary') void this.refreshSnapshot(event.data.seq).catch(this.fail);
@@ -153,6 +164,23 @@ export class DesktopState {
   selectDevice(kind: 'microphone' | 'system', id: string | null) {
     this.patch({ selectedDevices: { ...this.value.selectedDevices, [kind + '_id']: id } });
   }
-  async refreshDevices() { this.patch({ devices: await this.client.backend_call('devices.list') }); }
+  refreshDevices = async () => {
+    if (!this.value.connected || this.disposed) return;
+    const connection = this.connectionRevision;
+    const revision = ++this.deviceRevision;
+    const current = () => !this.disposed && this.value.connected &&
+      connection === this.connectionRevision && revision === this.deviceRevision;
+    try {
+      const devices = await this.client.backend_call('devices.list');
+      if (!current()) return;
+      const { microphone_id, system_id } = this.value.selectedDevices;
+      this.patch({ devices, selectedDevices: {
+        microphone_id: devices.some(item => item.kind === 'microphone' && item.id === microphone_id) ? microphone_id : null,
+        system_id: devices.some(item => item.kind === 'system' && item.id === system_id) ? system_id : null,
+      } });
+    } catch (error) {
+      if (current()) this.fail(error);
+    }
+  };
   dispose() { this.disposed = true; this.stop?.(); }
 }

@@ -92,14 +92,6 @@ export function optionsLabel(configuration: Configuration) {
   return { label: name ? `${name} · ${effort}` : effort, title: `模型：${name || '未选择'}\n思考强度：${effort}` };
 }
 
-export async function fetchCatalog(profile: ApiProfile, includeModels: boolean, call = backend_call) {
-  if (isAgent(profile)) {
-    return call('profiles.agent_catalog', { connection: profile.connection, executable: profile.executable?.trim() ?? '', include_models: includeModels });
-  }
-  const models = await call('profiles.models', { base_url: profile.base_url?.trim() ?? '', api_key: profile.api_key?.trim() ?? '', protocol: profile.protocol ?? 'chat_completions' });
-  return { executable: '', default_model: '', models: models.map(id => ({ id, label: id })), warning: '' };
-}
-
 export async function addAnswerToNotes(meetingId: string, requestId: string, call = backend_call, showNotice = notify) {
   await call('notes.from_chat', { meeting_id: meetingId, request_id: requestId });
   showNotice('已加入对应会议的笔记');

@@ -1,8 +1,7 @@
-import type { EmitMockEvent, RegisterMock } from '../../dev/mock';
+import type { BrowserMockSource, EmitMockEvent, RegisterMock } from '../../dev/mock';
 import { initial } from '../../model';
 import { backend_call } from '../../protocol/client';
 import type { ChatContextState, ChatMessage, ChatPreview, Configuration } from '../../protocol/types';
-import { subscribeEvent } from '../../state/events';
 import { defaultCapacity, minimumCapacity } from './chatLogic';
 
 const answer = '## 会议结论\n\n原文提到交易几乎停滞（00:00:00 — 00:00:04）。\n\n行内公式 \\(x_i^2\\)，另有显示公式：\n\n$$\nE=mc^2\n$$';
@@ -20,16 +19,16 @@ interface MockDependencies {
   schedule: (task: () => void, delay: number) => void;
 }
 
-let previewConfiguration: Configuration | undefined;
-if (typeof window !== 'undefined') {
-  subscribeEvent('configuration', configuration => { previewConfiguration = configuration; });
-}
-
 const defaults: MockDependencies = {
   currentMeeting: async () => typeof window === 'undefined' ? 'preview-1' : (await backend_call('snapshot')).meeting?.metadata.id ?? null,
-  configuration: async () => previewConfiguration ?? (typeof window === 'undefined' ? initial.configuration : await backend_call('configuration.get')),
+  configuration: async () => typeof window === 'undefined' ? initial.configuration : backend_call('configuration.get'),
   schedule: (task, delay) => { setTimeout(task, delay); },
 };
+
+export function registerBrowserMocks(register: RegisterMock, source: BrowserMockSource) {
+  registerMocks(register, { ...defaults, currentMeeting: async () => source.meeting()?.metadata.id ?? null,
+    configuration: async () => source.configuration() });
+}
 
 function message(id: number, requestId: string, role: string, status: string, text: string): ChatMessage {
   return { id, request_id: requestId, role, status, text, error: '', model: role === 'assistant' ? '本地测试响应' : '', created_at: '', through_entry: 0 };
@@ -74,8 +73,8 @@ export function registerMocks(register: RegisterMock, dependencies = defaults) {
     return { id, record: conversation(id) };
   }
 
-  register('chat.list', async () => {
-    const id = await dependencies.currentMeeting();
+  register('chat.list', async (_params, _emit, meetingId) => {
+    const id = meetingId ?? await dependencies.currentMeeting();
     return id ? payload(id, conversation(id)) : { meeting_id: null, messages: [], context: { ...idle }, preview: null };
   });
 

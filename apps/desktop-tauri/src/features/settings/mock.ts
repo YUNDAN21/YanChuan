@@ -1,8 +1,8 @@
-import type { EmitMockEvent, RegisterMock } from '../../dev/mock';
+import type { BrowserMockSource, EmitMockEvent, RegisterMock } from '../../dev/mock';
 import { initial } from '../../model';
 import { backend_call } from '../../protocol/client';
 import type { Configuration, ModelDownload, ModelInventory, PromptTemplate } from '../../protocol/types';
-import { usesLocalAgent } from './settingsOperations';
+import { usesLocalAgent } from '../../protocol/profileCatalog';
 
 const defaultTemplates: PromptTemplate[] = [
   { id: 'general', name: '通用会议', prompt: '总结会议议题、主要讨论、决定与待办。' },
@@ -12,6 +12,10 @@ const defaultTemplates: PromptTemplate[] = [
 ];
 const fixtureRoot = 'TAURI_UI_PREVIEW_FIXTURE';
 const readBase = () => typeof window === 'undefined' ? Promise.resolve(initial.configuration) : backend_call('configuration.get');
+
+export function registerBrowserMocks(register: RegisterMock, source: BrowserMockSource) {
+  registerMocks(register, async () => source.configuration());
+}
 
 export function registerMocks(register: RegisterMock, loadConfiguration = readBase, downloadStepMs = 500) {
   const overrides: Partial<Configuration> = {};

@@ -24,13 +24,14 @@ export function notify(text: string) {
 }
 
 export function clearActionError() { update({ error: '' }); }
+export function showActionError(error: string) { update({ error }); }
 
 export async function run(action: () => unknown | Promise<unknown>) {
   if (++pending === 1) update({ busy: true });
   try {
     await action();
   } catch (error) {
-    update({ error: error instanceof Error ? error.message : String(error) });
+    showActionError(error instanceof Error ? error.message : String(error));
   } finally {
     if (--pending === 0) update({ busy: false });
   }

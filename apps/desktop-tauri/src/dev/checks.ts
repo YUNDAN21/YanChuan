@@ -6,7 +6,7 @@ import { HistoryMeetingActions } from '../features/notes-export';
 import { applyEvent, initial, loadChat, loadHello, loadMeeting } from '../model';
 import type { BackendMethod, BackendParams, BackendResult } from '../protocol/client';
 import type { BackendEventEnvelope, BackendEventName, BackendPayloads } from '../protocol/events';
-import type { AudioSourceState, ChatConversation, ChatMessage, Hello, MeetingData, Snapshot, StartupInfo, SummaryEntry } from '../protocol/types';
+import type { AudioSourceState, CaptionState, ChatConversation, ChatMessage, Configuration, DeviceInfo, Hello, MeetingData, MeetingItem, Snapshot, StartupInfo, SummaryEntry } from '../protocol/types';
 import { subscribeEvent } from '../state/events';
 import { createViewState, describeView, type MainView } from '../state/view';
 import { IconButton } from '../ui/IconButton';
@@ -15,6 +15,8 @@ import { captionWindowExpanded, compact, meetingGroups } from '../state/projecti
 import styles from '../App.css?raw';
 import { DesktopState, type DesktopClient } from '../state/desktop';
 import { formatClipboard, normalizeMath, renderMarkdown } from '../Markdown';
+import { diagnosticFields } from '../uiDiagnostics';
+import { createBrowserMock } from './browserMock';
 const check = (condition: unknown, message: string) => { if (!condition) throw new Error(message); };
 const clone = <T,>(value: T): T => structuredClone(value);
 function deferred<T>() { let resolve!: (value: T) => void; const promise = new Promise<T>(value => { resolve = value; }); return { promise, resolve }; }
@@ -25,7 +27,8 @@ const meeting = (id: string): MeetingData => ({
 });
 const hello = (): Hello => ({
   protocol: 1, configuration: clone(initial.configuration),
-  snapshot: { ...clone(initial), sequence: 0, session_id: 's1', state: 'recording', mode: 'meeting', active: true, meeting: meeting('m1') },
+  snapshot: { sequence: 0, session_id: 's1', state: 'recording', mode: 'meeting', active: true, meeting: meeting('m1'),
+    summary_busy: false, summary_state: initial.summary_state, captions: [], pending: null },
 });
 function event<K extends BackendEventName>(seq: number, name: K, payload: BackendPayloads[K], session: string | null = 's1') {
   return { seq, type: 'event', name, data: { type: 'event', seq, name, session_id: session, payload } } as BackendEventEnvelope;
@@ -103,6 +106,8 @@ export async function runChecks() {
   let currentHello = hello(), sourceReply: ReturnType<typeof deferred<AudioSourceState>> | undefined;
   let chatReply: ReturnType<typeof deferred<ChatConversation>> | undefined, snapshotReply: ReturnType<typeof deferred<Snapshot>> | undefined;
   let seq = 2;
+  const stages: string[] = [];
+  const deviceReplies: ReturnType<typeof deferred<DeviceInfo[]>>[] = [];
   const client: DesktopClient = {
     async listen<T>(name: string, handler: (value: T) => void) { order.push(name); receive = value => handler(value as T); return () => { order.push('unlisten'); }; },
     async backend_subscribe() {
@@ -114,7 +119,11 @@ export async function runChecks() {
     },
     async backend_connect() { return clone(currentHello); },
     async backend_call<M extends BackendMethod>(method: M, ..._args: {} extends BackendParams<M> ? [BackendParams<M>?] : [BackendParams<M>]) {
-      if (method === 'devices.list') throw new Error('首屏初始化不应枚举设备');
+      if (method === 'devices.list') {
+        const reply = deviceReplies.shift();
+        if (!reply) throw new Error('首屏初始化不应枚举设备');
+        return await reply.promise as BackendResult<M>;
+      }
       let response: unknown = [];
       if (method === 'session.source' && sourceReply) response = await sourceReply.promise;
       if (method === 'chat.list') response = await (chatReply?.promise ?? Promise.resolve({ meeting_id: currentHello.snapshot.meeting?.metadata.id, messages: [] }));
@@ -126,6 +135,7 @@ export async function runChecks() {
       }
       return response as BackendResult<M>;
     },
+    async startup_stage({ name }) { stages.push(name); return null; },
   };
   const state = new DesktopState('dark', client);
   await state.start();
@@ -139,6 +149,7 @@ export async function runChecks() {
   check(state.value.backendSequence === 0 && state.value.sequence === 20, '重连没有重置后台顺序号或重置了传输顺序号');
   receive(event(++seq, 'transcript', sentence, 's2'));
   check(state.value.meeting?.entries.length === 1, '重连后的首个识别结果被旧快照顺序号丢弃');
+  check(stages.join(',') === 'first_caption', '首条字幕跨重连重复计时');
   sourceReply = deferred<AudioSourceState>();
   const changingSource = state.setSource('system');
   receive(event(++seq, 'session.source', { source: 'microphone', switching: false }, 's2'));
@@ -190,12 +201,32 @@ export async function runChecks() {
   check(state.value.meeting?.recording_path === 'm2/recording.wav', '录音路径跨会议污染');
   state.selectDevice('microphone', 'sample-mic'); state.selectDevice('system', 'sample-speaker');
   check(state.value.selectedDevices.microphone_id === 'sample-mic' && state.value.selectedDevices.system_id === 'sample-speaker', '设备选择未共享');
+  const mic: DeviceInfo = { id: 'sample-mic', kind: 'microphone', name: '测试麦克风' };
+  const speaker: DeviceInfo = { id: 'sample-speaker', kind: 'system', name: '测试系统音源' };
+  const oldDevices = deferred<DeviceInfo[]>(), newDevices = deferred<DeviceInfo[]>();
+  deviceReplies.push(oldDevices, newDevices);
+  const oldRefresh = state.refreshDevices(), newRefresh = state.refreshDevices();
+  newDevices.resolve([mic]); await newRefresh;
+  oldDevices.resolve([speaker]); await oldRefresh;
+  check(state.value.devices[0] === mic && state.value.selectedDevices.microphone_id === mic.id && state.value.selectedDevices.system_id === null,
+    '较早的设备应答覆盖了新列表，或系统 ID 未回退');
+  const previousConnection = deferred<DeviceInfo[]>();
+  deviceReplies.push(previousConnection);
+  const previousRefresh = state.refreshDevices();
   const note = event(++seq, 'notes.changed', { action: 'from_chat' });
   receive(note); receive(note);
   receive(event(++seq, 'chat.preview', { meeting_id: 'm2', request_id: 'q', text: '回答', revision: 1 }));
   receive(event(++seq, 'models.download', { state: 'downloading', message: '', current: 1, total: 2 }));
   receive({ type: 'disconnected', seq: ++seq, message: '已断开' });
   receive({ type: 'connected', seq: ++seq, hello: currentHello });
+  previousConnection.resolve([speaker]); await previousRefresh;
+  check(state.value.devices[0] === mic, '重连后应用了旧连接设备列表');
+  const emptyDevices = deferred<DeviceInfo[]>();
+  deviceReplies.push(emptyDevices);
+  const emptyRefresh = state.refreshDevices(); emptyDevices.resolve([]); await emptyRefresh;
+  check(!state.value.devices.length && state.value.selectedDevices.microphone_id === null && state.value.selectedDevices.system_id === null,
+    '空列表未同时投影两个默认设备 ID');
+  results.push('设备刷新不参与主窗口锁，并按请求和连接版本丢弃旧结果');
   stop.forEach(unsubscribe => unsubscribe());
   receive(event(++seq, 'notes.changed', { action: 'from_chat' }));
   check(names.join(',') === 'summary.busy,summary.error,summary.export,summary.summary,summary.error,notes.changed,chat.preview,models.download,disconnected,connected',
@@ -293,6 +324,97 @@ export async function runChecks() {
   check(icon.includes('title="打开文件"') && icon.includes('aria-label="打开文件"'), '图标按钮缺少无障碍名称');
   results.push('四视图、会议和字幕插槽渲染及图标按钮无障碍名称');
 
+  const draft = createViewState('chat');
+  draft.setQuestion('尚未发送'); draft.back(); draft.show('chat'); draft.toggleSettings(); draft.show('chat');
+  check(draft.question() === '尚未发送', '离开问答视图丢失了窗口草稿');
+  draft.setQuestion('后来编辑');
+  draft.setQuestion(text => text === '尚未发送' ? '' : text);
+  check(draft.question() === '后来编辑', '早先发送完成清空了当前草稿');
+  results.push('问答草稿跨视图和会议保留，迟到发送不清除后续编辑');
+
+  let preparing = applyEvent(initial, event(1, 'state', { mode: 'file', state: 'preparing', active: true }));
+  preparing = applyEvent(preparing, event(2, 'progress', { stage: 'native_weights', seconds: 0, state: 'started' }), 500);
+  check(describeView('settings', preparing.preparation, 2800).windowTitle === '言川 · 将模型装入设备 · 进行中… · 2s', '标题栏读秒未使用最新准备阶段');
+  preparing = applyEvent(preparing, event(3, 'progress', { stage: 'warmup', seconds: 0, state: 'started' }), 3000);
+  check(describeView('meeting', preparing.preparation, 3000).detail.endsWith(' · 0s'), '阶段切换未重新计时');
+  preparing = applyEvent(preparing, event(4, 'state', { mode: 'file', state: 'recording', active: true }));
+  check(describeView('meeting', preparing.preparation, 3100).detail === '会议转写', '离开准备状态未恢复窗口标题');
+  const startupStages: string[] = [];
+  const captionState = new DesktopState('light', { ...client,
+    async backend_subscribe() { return { hello: hello(), connected: true, events: [] }; },
+    async startup_stage({ name }) { startupStages.push(name); return null; },
+  });
+  await captionState.start();
+  receive(event(1, 'captions', { confirmed: [], pending: { key: 'empty', text: '  ', start_seconds: 0 } }));
+  receive(event(2, 'captions', { confirmed: [{ key: 'stale', text: sentence.text, start_seconds: 0 }], pending: null }, 'old'));
+  check(!startupStages.length, '空白或过期字幕触发了启动埋点');
+  receive(event(3, 'captions', { confirmed: [], pending: { key: 'valid', text: sentence.text, start_seconds: 0 } }));
+  receive(event(4, 'transcript', sentence)); captionState.dispose();
+  check(startupStages.join(',') === 'first_caption', '待定字幕未触发首条字幕埋点或重复计时');
+  results.push('标题栏准备读秒和首条非空字幕启动计时');
+
+  const exception = new TypeError('fixture-message\n    at http://tauri.localhost/assets/forged.js:1:1');
+  exception.stack = exception.toString() + '\n    at foo (http://tauri.localhost/assets/index-abc.js:12:3)\n    at https://example.com/assets/other.js:1:2\n    at http://tauri.localhost/src/App.tsx?payload=fixture:4:5';
+  const diagnostic = diagnosticFields(exception, 'http://tauri.localhost');
+  check(diagnostic.kind === 'TypeError' && diagnostic.stack === '/assets/index-abc.js:12:3' &&
+    !diagnosticFields('fixture-payload', 'http://tauri.localhost').stack, '前端异常投影包含消息、载荷、外部网址或查询串');
+  results.push('异常与未处理拒绝的诊断字段只含类型及本地代码位置');
+
+  results.push(...await checkBrowserMock());
+
   for (const module of Object.values(featureChecks)) results.push(...await module.runChecks());
   return results;
+}
+
+async function checkBrowserMock() {
+  const channel = 't3-check-' + crypto.randomUUID();
+  const mainChannel = new BroadcastChannel(channel), captionChannel = new BroadcastChannel(channel);
+  try {
+    const main = createBrowserMock(new URLSearchParams('export-error'), mainChannel);
+    const caption = createBrowserMock(new URLSearchParams('captions'), captionChannel);
+    const call = <T>(method: BackendMethod, params = {}) => main.invoke<T>('backend_call', { method, params });
+    const projectedCaption = deferred<CaptionState | null>();
+    const captionSettings = { enabled: false, display_mode: 'original', target_language: 'ja', api_profile_id: null };
+    const configEvents: Configuration[] = [];
+    await caption.listen<CaptionState>('caption-state', value => {
+      if (value.configuration.captions.target_language === 'ja') projectedCaption.resolve(value);
+    });
+    await main.listen<BackendEventEnvelope>('backend-event', event => {
+      if (event.type !== 'event' || event.name !== 'configuration') return;
+      const configuration = event.data.payload;
+      configEvents.push(configuration);
+      void main.invoke('captions_state', { value: { configuration: { appearance: configuration.appearance, captions: configuration.captions } } });
+    });
+    await call('window.configure', { close_to_tray: true });
+    await call('schedule.set', { minutes: 15, automatic: true });
+    await call('chat.configure', { context_tokens: 8192 });
+    await caption.invoke('backend_call', { method: 'captions.configure', params: captionSettings });
+    const timer = setTimeout(() => projectedCaption.resolve(null), 1000);
+    const returned = await projectedCaption.promise; clearTimeout(timer);
+    const configuration = await call<Configuration>('configuration.get');
+    const reconnected = (await main.invoke<Hello>('backend_connect', {})).configuration;
+    check(configEvents.length === 4 && returned?.configuration.captions.enabled === false && !('api_profiles' in returned.configuration) &&
+      configuration.close_to_tray && configuration.interval_minutes === 15 && configuration.chat_context_tokens === 8192 &&
+      reconnected.captions.target_language === 'ja', '跨窗字幕设置未经主模拟处理，或重连丢失共享配置');
+
+    const [latest, earlier] = await call<MeetingItem[]>('meetings.list');
+    await call('meetings.open', { directory: earlier.directory });
+    check(await call('summary.request') && (await call<Snapshot>('snapshot')).summary_busy, '模拟总结忙碌未先写入快照');
+    await call('meetings.open', { directory: latest.directory });
+    const extracted = await call<{ source_request_id: string }>('notes.from_chat', { meeting_id: 'preview-1', request_id: 'preview-q' });
+    check(extracted.source_request_id === 'preview-q', '跨会议摘录未读到来源回答');
+    await call('meetings.open', { directory: earlier.directory });
+    check((await call<Snapshot>('snapshot')).summary_busy, '重新打开运行中的原会议未恢复总结状态');
+    await call('meetings.open', { directory: latest.directory });
+    await new Promise(resolve => setTimeout(resolve, 700));
+    check((await call<Snapshot>('snapshot')).meeting?.metadata.id === 'preview-1' && !(await call<Snapshot>('snapshot')).meeting?.export_error,
+      '后台完成的总结污染了当前会议');
+    await call('meetings.open', { directory: earlier.directory });
+    const saved = await call<Snapshot>('snapshot');
+    check(!saved.summary_busy && saved.summary_state === '总结已保存' && saved.meeting?.summaries.length === 1 &&
+      saved.meeting.metadata.summary_cursor === 1 && !!saved.meeting.export_error, '重新打开原会议未恢复总结、检查点和导出错误');
+    await call('meetings.export');
+    check(!(await call<Snapshot>('snapshot')).meeting?.export_error && !await call('summary.request'), '导出重试未清除警告或成功总结被重复提交');
+    return ['浏览器模拟跨窗字幕配置、共享配置重连、跨会议摘录与总结导出持久化'];
+  } finally { mainChannel.close(); captionChannel.close(); }
 }

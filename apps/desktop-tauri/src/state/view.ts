@@ -6,6 +6,7 @@ export const viewTitles: Record<MainView, string> = {
 
 export function createViewState(initial: MainView = 'meeting') {
   let view = initial;
+  let question = '';
   const listeners = new Set<() => void>();
   function show(next: MainView) {
     if (view === next) return;
@@ -14,6 +15,13 @@ export function createViewState(initial: MainView = 'meeting') {
   }
   return {
     snapshot: () => view,
+    question: () => question,
+    setQuestion(update: string | ((previous: string) => string)) {
+      const next = typeof update === 'function' ? update(question) : update;
+      if (next === question) return;
+      question = next;
+      listeners.forEach(listener => listener());
+    },
     subscribe(listener: () => void) {
       listeners.add(listener);
       return () => { listeners.delete(listener); };
@@ -24,10 +32,12 @@ export function createViewState(initial: MainView = 'meeting') {
   };
 }
 
-export function describeView(view: MainView) {
+export function describeView(view: MainView, preparation?: { text: string; started: number }, now = Date.now()) {
+  const detail = preparation ? `${preparation.text} · ${Math.round(Math.max(0, now - preparation.started) / 1000)}s` : viewTitles[view];
   return {
     title: viewTitles[view],
-    windowTitle: '言川 · ' + viewTitles[view],
+    detail,
+    windowTitle: '言川 · ' + detail,
     backLabel: view === 'meeting' ? null : view === 'profiles' ? '返回 AI 连接' : '返回会议记录',
     settingsSelected: view === 'settings' || view === 'profiles',
   };

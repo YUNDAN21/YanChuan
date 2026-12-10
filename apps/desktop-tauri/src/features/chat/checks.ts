@@ -6,8 +6,9 @@ import type { BackendMethod, BackendParams, BackendResult, backend_call } from '
 import type { BackendEventEnvelope } from '../../protocol/events';
 import type { ApiProfile, ChatContextUsage, MeetingData, NoteEntry } from '../../protocol/types';
 import { ChatView } from './ChatView';
-import { addAnswerToNotes, answerState, capacityValue, contextNotice, copyAnswer, fetchCatalog, followsLatest, isSendShortcut,
+import { addAnswerToNotes, answerState, capacityValue, contextNotice, copyAnswer, followsLatest, isSendShortcut,
   retryQuestion, usageDelay, usageDescription, usagePercent, visiblePreview } from './chatLogic';
+import { fetchProfileCatalog, profileError } from '../../protocol/profileCatalog';
 import { createUsageRefresh } from './contextUsage';
 import { registerMocks } from './mock';
 
@@ -105,6 +106,7 @@ export async function runChecks() {
   const markup = () => renderToStaticMarkup(createElement(ChatView, {
     meeting: state.meeting, connected: state.connected, configuration: state.configuration, messages: state.chat,
     context: state.chat_context, activity: state.chat_activity, preview: state.chat_preview,
+    question: '跨会议保留的草稿', setQuestion: () => {}, sendingQuestion: false, setSendingQuestion: () => {},
   }));
 
   await call('chat.send', { question: '第一场会议的问题' });
@@ -116,7 +118,8 @@ export async function runChecks() {
   check(state.chat_preview === preview, '旧修订或不同请求覆盖流式预览');
   await open('B');
   timers.shift()?.();
-  check(state.chat_preview === null && !markup().includes('第一场会议的问题') && !markup().includes('停止回答'), '切换会议收到旧预览');
+  check(state.chat_preview === null && !markup().includes('第一场会议的问题') && !markup().includes('停止回答') &&
+    markup().includes('跨会议保留的草稿'), '切换会议混入旧回答或丢失窗口草稿');
   await open('A');
   const resumed = await call('chat.list', {});
   check(resumed.preview?.revision === 2 && markup().includes(resumed.preview.text), '返回原会议没有恢复流式预览');
@@ -173,12 +176,12 @@ export async function runChecks() {
   const reset = await call('chat.context.reset', { meeting_id: 'A' });
   check(!reset.summary && reset.through_message === 0 && reset.revision > saved.revision && state.chat.length === messageCount, '恢复上下文删除了原始消息或没有清除摘要');
 
-  const profile: ApiProfile = { id: 'test', name: '预览连接', base_url: '  http://fixture.invalid/v1 ', api_key: '', protocol: 'chat_completions', model: '', connection: 'http', executable: '' };
+  const profile: ApiProfile = { id: 'test', name: '预览连接', base_url: '  http://fixture.invalid/v1 ', api_key: ' fixture/catalog ', protocol: 'chat_completions', model: '', connection: 'http', executable: '' };
   const note: NoteEntry = { id: 'note', group_id: 'group', title: '', content: '', source_request_id: 'req', created_at: '', updated_at: '' };
   let extracted = false;
   const stub = (async (method: BackendMethod, params: Record<string, unknown>) => {
     if (method === 'profiles.models') {
-      check(params.base_url === profile.base_url.trim() && params.protocol === profile.protocol, 'HTTP 模型查询参数不一致');
+      check(params.base_url === profile.base_url.trim() && params.protocol === profile.protocol && params.api_key === profile.api_key.trim(), 'HTTP 模型查询未使用保存配置的密钥');
       return ['model-fixture'];
     }
     if (method === 'profiles.agent_catalog') {
@@ -192,8 +195,9 @@ export async function runChecks() {
     }
     throw new Error('调用了未预期的局部桩');
   }) as typeof backend_call;
-  check((await fetchCatalog(profile, true, stub)).models[0]?.id === 'model-fixture', 'HTTP 模型列表没有投影');
-  check((await fetchCatalog({ ...profile, connection: 'agy', executable: ' fixture.exe ' }, false, stub)).default_model === 'fixture', 'CLI 默认模型没有投影');
+  check((await fetchProfileCatalog(profile, true, stub)).models[0]?.id === 'model-fixture', 'HTTP 模型列表没有投影');
+  check((await fetchProfileCatalog({ ...profile, connection: 'agy', executable: ' fixture.exe ' }, false, stub)).default_model === 'fixture', 'CLI 默认模型没有投影');
+  check(!profileError(new Error('读取失败 fixture/catalog fixture%2Fcatalog'), [profile]).includes('fixture'), '模型查询错误暴露了密钥');
   await addAnswerToNotes('A', 'req', stub, text => check(extracted && text === '已加入对应会议的笔记', '摘录成功提示不一致'));
   const copied: string[] = [];
   await copyAnswer('公式 \\( x^2 \\)\n\n```tex\ny^2\n```\n\n`$literal$`', async ({ text }) => { copied.push(text); return null; },
