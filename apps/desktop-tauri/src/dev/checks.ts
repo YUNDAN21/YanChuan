@@ -3,14 +3,16 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { Main } from '../App';
 import Caption from '../Caption';
 import { HistoryMeetingActions } from '../features/notes-export';
-import { applyEvent, initial, loadChat, loadHello } from '../model';
+import { applyEvent, initial, loadChat, loadHello, loadMeeting } from '../model';
 import type { BackendMethod, BackendParams, BackendResult } from '../protocol/client';
 import type { BackendEventEnvelope, BackendEventName, BackendPayloads } from '../protocol/events';
 import type { AudioSourceState, ChatConversation, ChatMessage, Hello, MeetingData, Snapshot, StartupInfo, SummaryEntry } from '../protocol/types';
 import { subscribeEvent } from '../state/events';
 import { createViewState, describeView, type MainView } from '../state/view';
 import { IconButton } from '../ui/IconButton';
-import { compact, meetingGroups } from '../state/projections';
+import { Flyout } from '../ui/Flyout';
+import { captionWindowExpanded, compact, meetingGroups } from '../state/projections';
+import styles from '../App.css?raw';
 import { DesktopState, type DesktopClient } from '../state/desktop';
 import { formatClipboard, normalizeMath, renderMarkdown } from '../Markdown';
 const check = (condition: unknown, message: string) => { if (!condition) throw new Error(message); };
@@ -61,6 +63,31 @@ export async function runChecks() {
   check(chat.chat[0].text === '最终回答', '迟到 pending 覆盖了最终回答');
   check(loadChat(chat, { meeting_id: 'other', messages: [message(3, 'completed', '另一场会议')] }) === chat, '跨会议聊天污染');
   results.push('问答会议归属和终态保护');
+  const context = { ...initial.chat_context, status: 'compressed', summary: '早期问答摘要', revision: 2 };
+  const preview = { meeting_id: 'm1', request_id: 'q', text: '预览', revision: 2 };
+  const pending = message(2, 'pending', '');
+  let projectedChat = loadChat(model, { meeting_id: 'm1', messages: [pending], context, preview, activity_request_id: 'q', activity: '正在回答' });
+  check(projectedChat.chat_context === context && projectedChat.chat_preview === preview && projectedChat.chat_activity === '正在回答', 'chat.list 未恢复上下文、预览和活动');
+  projectedChat = loadChat(projectedChat, { meeting_id: 'm1', messages: [pending], context: { ...context, revision: 1 }, preview: { ...preview, revision: 1 } });
+  check(projectedChat.chat_context === context && projectedChat.chat_preview === preview && projectedChat.chat_activity === '正在回答', '迟到的 chat.list 覆盖更新的问答状态');
+  for (const invalid of [{ ...preview, meeting_id: 'other' }, { ...preview, request_id: 'other' }, { ...preview, revision: 1 }]) {
+    projectedChat = applyEvent(projectedChat, event(projectedChat.sequence + 1, 'chat.preview', invalid));
+    check(projectedChat.chat_preview === preview, '无关或旧修订预览覆盖了当前回答');
+  }
+  const newerPreview = { ...preview, text: '更新预览', revision: 3 };
+  projectedChat = applyEvent(projectedChat, event(projectedChat.sequence + 1, 'chat.preview', newerPreview));
+  check(projectedChat.chat_preview === newerPreview, '有效流式预览未投影');
+  const updatedContext = { ...context, revision: 3 };
+  for (const status of ['completed', 'failed', 'cancelled', 'interrupted']) {
+    const settled = applyEvent(projectedChat, event(projectedChat.sequence + 1, 'chat.updated', { meeting_id: 'm1', messages: [message(2, status, '最终回答')], context: updatedContext, preview: newerPreview }));
+    check(settled.chat_context === updatedContext && settled.chat_preview === null && settled.chat_activity === '', '回答结束后未更新上下文或清除预览：' + status);
+    const late = loadChat(settled, { meeting_id: 'm1', messages: [pending], preview: newerPreview });
+    check(late.chat_preview === null && late.chat[0].status === status, '终态之后恢复了已结束的预览');
+  }
+  check(applyEvent(projectedChat, { seq: projectedChat.sequence + 1, type: 'disconnected', message: '已断开' }).chat_preview === null, '断开连接未清除预览');
+  const switched = loadMeeting(projectedChat, meeting('other'));
+  check(switched.chat_preview === null && switched.chat_context.revision === 0 && switched.chat.length === 0 && switched.chat_activity === '', '切换会议未清除旧问答状态');
+  results.push('问答上下文修订、预览恢复、会议和请求过滤、四种终态及断开清理');
   const captionModel: Parameters<typeof compact>[0] = { configuration: { appearance: 'dark', captions: { enabled: true, display_mode: 'bilingual', target_language: 'en' } }, translation_units: [{ key: 'u1', text: '修订原文', source_language: 'zh', pending: false, start_seconds: 0 }], translations: [{ key: 'u1', source_text: '旧原文', target_language: 'en', state: 'ready', text: 'stale', pending: false, start_seconds: 0, generation: 1, error: '' }] };
   check(compact(captionModel)?.join('|') === '修订原文|翻译中…', '字幕显示了修订前的译文');
   captionModel.configuration.captions.display_mode = 'translated';
@@ -122,7 +149,8 @@ export async function runChecks() {
   state.patch({ active: false });
   const opening = state.open({ directory: 'm2' });
   chatReply.resolve({ meeting_id: 'm1', messages: [message(99, 'completed', '旧会议回答')] });
-  await Promise.all([oldChat, opening]); chatReply = undefined;
+  const [, opened] = await Promise.all([oldChat, opening]); chatReply = undefined;
+  check(opened && await state.open({ directory: 'm2' }), '成功打开或重复打开当前会议未返回 true');
   check(state.value.meeting?.metadata.id === 'm2' && state.value.chat.length === 0, '切换会议后混入了迟到的聊天响应');
   state.update({ ...state.value, meeting: meeting('m1') });
   snapshotReply = deferred<Snapshot>(); receive(event(++seq, 'summary.summary', summary, 's2'));
@@ -177,6 +205,30 @@ export async function runChecks() {
   state.dispose(); check(order.includes('unlisten'), '监听未释放');
   results.push('异步聊天与总结快照的会议切换保护');
 
+  const openReplies = [deferred<MeetingData>(), deferred<MeetingData>(), deferred<MeetingData>()];
+  const openChatReply = deferred<ChatConversation>();
+  const openingState: DesktopState = new DesktopState('light', {
+    ...client,
+    async backend_call<M extends BackendMethod>(method: M, ..._args: {} extends BackendParams<M> ? [BackendParams<M>?] : [BackendParams<M>]): Promise<BackendResult<M>> {
+      if (method === 'meetings.open') return await openReplies.shift()!.promise as BackendResult<M>;
+      if (method === 'chat.list' && openingState.value.meeting?.metadata.id === 'm3') return await openChatReply.promise as BackendResult<M>;
+      return { meeting_id: openingState.value.meeting?.metadata.id, messages: [] } as BackendResult<M>;
+    },
+  });
+  const [firstReply, secondReply, thirdReply] = openReplies;
+  const firstOpen = openingState.open({ directory: 'm1' });
+  const secondOpen = openingState.open({ directory: 'm2' });
+  secondReply.resolve(meeting('m2')); check(await secondOpen, '最新打开请求未成功');
+  firstReply.resolve(meeting('m1')); check(!await firstOpen && openingState.value.meeting?.metadata.id === 'm2', '被抢占的打开请求未返回 false 或覆盖了当前会议');
+  const thirdOpen = openingState.open({ directory: 'm3' });
+  thirdReply.resolve(meeting('m3')); await Promise.resolve(); await Promise.resolve();
+  check(openingState.value.meeting?.metadata.id === 'm3', '打开会议后未开始刷新问答');
+  check(await openingState.open({ directory: 'm3' }), '当前会议的更新打开请求未返回 true');
+  openChatReply.resolve({ meeting_id: 'm3', messages: [] });
+  check(!await thirdOpen, '问答刷新期间被抢占的打开请求仍返回 true');
+  openingState.dispose();
+  results.push('打开会议返回值及 RPC 和问答刷新期间的抢占保护');
+
   const tick = String.fromCharCode(96), fence = tick.repeat(3);
   const sample = ['## 会议结论', '', '**准确率**与 *时延*，行内公式 $x_i^2$，另一种 \\(a+b\\)。', '', '\\[', '\\frac{1}{n}\\sum_{i=1}^{n}x_i', '\\]', '', '- 第一项', '  - 嵌套项', '- [x] 已确认', '', '| 指标 | 数值 |', '| --- | --- |', '| 时延 | 1 秒 |', '', tick + '\\(code\\)' + tick + ' 和 ' + tick + '$raw$' + tick + ' 保留为代码。', '', fence + 'text', '\\[not math\\]', fence].join('\n');
   const html = renderMarkdown(sample);
@@ -211,13 +263,30 @@ export async function runChecks() {
     check(workspace.includes(label), '会议页缺少插槽：' + label);
   }
   const chatView = renderMain('chat');
-  check(chatView.includes('还没有问答记录') && chatView.includes('返回会议记录') && !chatView.includes('transcript-card'), '问答未替换主工作区');
-  check(renderMain('settings').includes('管理连接') && renderMain('profiles').includes('返回 AI 连接'), '设置或配置子视图未挂载');
+  check(chatView.includes('aria-label="会议问答"') && chatView.includes('返回会议记录') && !chatView.includes('transcript-card'), '问答未替换主工作区');
+  const settingsView = renderMain('settings');
+  check(settingsView.includes('外观与窗口') && settingsView.includes('AI 连接') && renderMain('profiles').includes('返回 AI 连接'), '设置或配置子视图未挂载');
+  desktop.setSummaryState('暂无未总结的新内容');
+  check(renderMain('meeting').includes('<span>暂无未总结的新内容</span>'), '无新内容的总结状态未显示在底栏');
+  check(workspace.includes('录制或导入后，每 5 分钟自动总结新增内容；也可以点「立即总结」。'), '自动总结开启时空状态提示错误');
+  desktop.patch({ configuration: { ...desktop.value.configuration, interval_minutes: 10 } });
+  check(renderMain('meeting').includes('每 10 分钟自动总结新增内容'), '总结间隔变更后空状态提示未更新');
+  desktop.patch({ configuration: { ...desktop.value.configuration, automatic_summary: false } });
+  check(renderMain('meeting').includes('自动总结已关闭，有转写内容后可点「立即总结」。'), '自动总结关闭时空状态提示错误');
+  results.push('立即总结无新内容的底栏状态和自动总结空状态');
   const caption = renderToStaticMarkup(createElement(Caption, { startup }));
   check(caption.includes('aria-label="翻译设置"') && caption.indexOf('翻译设置') < caption.indexOf('展开历史'), '字幕底栏翻译插槽位置不一致');
+  check(!captionWindowExpanded(false, false) && captionWindowExpanded(false, true) && captionWindowExpanded(true, true) && captionWindowExpanded(true, false), '翻译设置开关或历史展开的窗口高度错误');
+  results.push('字幕翻译设置开关与历史展开的窗口高度投影');
+  const flyoutProps = { label: '问答选项', trigger: '选项', children: () => '内容' };
+  const defaultFlyout = renderToStaticMarkup(createElement(Flyout, flyoutProps));
+  const topFlyout = renderToStaticMarkup(createElement(Flyout, { ...flyoutProps, placement: 'top' }));
+  check(defaultFlyout.includes('ui-flyout-bottom') && topFlyout.includes('ui-flyout-top'), '浮层默认方向或向上方向未传入样式');
+  check(/\.ui-flyout-content\s*\{[^}]*top:\s*calc\(100% \+ 4px\)/.test(styles) && /\.ui-flyout-top \.ui-flyout-content\s*\{[^}]*top:\s*auto;\s*bottom:\s*calc\(100% \+ 4px\)/.test(styles), '浮层方向样式未正确定位');
+  results.push('浮层默认向下和可选向上定位');
   const history = renderToStaticMarkup(createElement(HistoryMeetingActions, {
     item: { ...meeting('m2').metadata, directory: 'm2' }, current: true, connected: true, locked: false,
-    closeMenu: () => {}, openMeeting: async () => {},
+    closeMenu: () => {}, openMeeting: async () => true,
   }));
   check(history.includes('打开记录目录') && history.includes('复制全部内容'), '历史菜单缺少操作');
   const icon = renderToStaticMarkup(createElement(IconButton, { label: '打开文件', glyph: '' }));

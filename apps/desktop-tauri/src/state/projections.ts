@@ -1,4 +1,7 @@
 import type { CaptionState, MeetingItem, TranslationResult } from '../protocol/types';
+export function captionWindowExpanded(expanded: boolean, translationSettingsOpen: boolean) {
+  return expanded || translationSettingsOpen;
+}
 const offset = 8 * 3600000;
 export function displayDate(value: string) { return new Date(new Date(value).getTime() + offset); }
 const pad = (n: number) => String(n).padStart(2, '0');

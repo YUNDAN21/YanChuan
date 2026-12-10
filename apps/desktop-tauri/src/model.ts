@@ -1,6 +1,6 @@
 import type { BackendEventEnvelope } from './protocol/events';
 import type {
-  AudioSourceState, ChatConversation, ChatMessage, Configuration, DeviceInfo, Hello,
+  AudioSourceState, ChatContextState, ChatConversation, ChatMessage, ChatPreview, Configuration, DeviceInfo, Hello,
   MeetingData, MeetingItem, Snapshot, TranslationResult, TranslationUnit,
 } from './protocol/types';
 
@@ -23,10 +23,15 @@ export interface DesktopSnapshot extends Omit<Snapshot, 'audio_source' | 'transl
   translation_state: string;
   chat: ChatMessage[];
   chat_activity: string;
+  chat_context: ChatContextState;
+  chat_preview: ChatPreview | null;
   finishedSession?: string | null;
 }
 
 const summaryHint = '只总结新增内容，原始转写自动保存';
+const emptyChatContext: ChatContextState = {
+  summary: '', through_message: 0, model: '', updated_at: '', status: 'idle', request_id: '', error: '', revision: 0,
+};
 export const initial: DesktopSnapshot = {
   sequence: 0, backendSequence: 0, session_id: null, state: 'idle', mode: 'idle', active: false,
   connected: false, connectionReady: false, status: '正在连接本地后端…', error: '',
@@ -41,7 +46,7 @@ export const initial: DesktopSnapshot = {
     chat_context_tokens: 272000, chat_model: '', chat_reasoning_effort: 'default', recording_retention: 'none',
     recording_retention_count: 10, recording_directory: '', recording_bytes_per_hour: 115200044,
   },
-  chat: [], chat_activity: '',
+  chat: [], chat_activity: '', chat_context: emptyChatContext, chat_preview: null,
 };
 
 export function mergeSnapshot(old: DesktopSnapshot, snapshot: Snapshot): DesktopSnapshot {
@@ -61,7 +66,7 @@ export function time(seconds = 0) {
   return [Math.floor(total / 3600) % 24, Math.floor(total / 60) % 60, total % 60].map(value => String(value).padStart(2, '0')).join(':');
 }
 export function loadMeeting(old: DesktopSnapshot, meeting: MeetingData | null): DesktopSnapshot {
-  return { ...old, meeting, chat: [], chat_activity: '', summary_busy: false, summary_state: summaryHint };
+  return { ...old, meeting, chat: [], chat_activity: '', chat_context: emptyChatContext, chat_preview: null, summary_busy: false, summary_state: summaryHint };
 }
 export function loadHello(old: DesktopSnapshot, hello: Hello): DesktopSnapshot {
   const snapshot = hello.snapshot;
@@ -69,6 +74,14 @@ export function loadHello(old: DesktopSnapshot, hello: Hello): DesktopSnapshot {
     ...mergeSnapshot(loadMeeting(old, snapshot.meeting), snapshot), configuration: hello.configuration,
     connected: true, error: '', status: labels[snapshot.state] ?? snapshot.state,
   };
+}
+function awaitingAnswer(messages: ChatMessage[], requestId: string | undefined) {
+  return messages.some(item => item.role === 'assistant' && item.status === 'pending' && item.request_id === requestId);
+}
+function applyChatPreview(old: DesktopSnapshot, preview: ChatPreview): DesktopSnapshot {
+  if (preview.meeting_id !== old.meeting?.metadata.id || !awaitingAnswer(old.chat, preview.request_id)) return old;
+  if (old.chat_preview?.request_id === preview.request_id && old.chat_preview.revision >= preview.revision) return old;
+  return { ...old, chat_preview: preview };
 }
 export function loadChat(old: DesktopSnapshot, data: ChatConversation): DesktopSnapshot {
   if (data.meeting_id !== old.meeting?.metadata.id) return old;
@@ -78,14 +91,20 @@ export function loadChat(old: DesktopSnapshot, data: ChatConversation): DesktopS
     if (index < 0) messages.push(message);
     else if (!(messages[index].status !== 'pending' && message.status === 'pending')) messages[index] = message;
   }
-  const awaiting = messages.some(item => item.role === 'assistant' && item.status === 'pending' && item.request_id === data.activity_request_id);
-  return { ...old, chat: messages, chat_activity: awaiting ? data.activity ?? '' : '' };
+  const next: DesktopSnapshot = {
+    ...old, chat: messages,
+    chat_context: data.context && data.context.revision >= old.chat_context.revision ? data.context : old.chat_context,
+    chat_preview: old.chat_preview && awaitingAnswer(messages, old.chat_preview.request_id) ? old.chat_preview : null,
+    chat_activity: data.activity_request_id && awaitingAnswer(messages, data.activity_request_id) ? data.activity ?? ''
+      : messages.some(item => item.status === 'pending') ? old.chat_activity : '',
+  };
+  return data.preview ? applyChatPreview(next, data.preview) : next;
 }
 const scoped = new Set(['transcript', 'captions', 'translation.units', 'translation', 'translation.reset', 'translation.status', 'session.source', 'finished', 'progress', 'file.progress']);
 export function applyEvent(old: DesktopSnapshot, event: BackendEventEnvelope): DesktopSnapshot {
   if (event.seq <= old.sequence) return old;
   const next: DesktopSnapshot = { ...old, sequence: event.seq };
-  if (event.type === 'disconnected') return { ...next, connected: false, connectionReady: false, active: false, summary_busy: false, status: '后端已断开', error: event.message };
+  if (event.type === 'disconnected') return { ...next, connected: false, connectionReady: false, active: false, summary_busy: false, chat_preview: null, status: '后端已断开', error: event.message };
   if (event.type === 'connected') return loadHello(next, event.hello);
   const { session_id: session, seq: backendSequence } = event.data;
   if (backendSequence !== undefined && backendSequence <= old.backendSequence) return next;
@@ -132,7 +151,8 @@ export function applyEvent(old: DesktopSnapshot, event: BackendEventEnvelope): D
     case 'summary.error': return { ...next, summary_state: event.data.payload || '总结失败' };
     case 'summary.export': return next.meeting ? { ...next, meeting: { ...next.meeting, export_error: event.data.payload } } : next;
     case 'chat.updated': return loadChat(next, event.data.payload);
-    case 'chat.activity': { const p = event.data.payload; return p.meeting_id === next.meeting?.metadata.id && next.chat.some(item => item.role === 'assistant' && item.status === 'pending' && item.request_id === p.request_id) ? { ...next, chat_activity: p.activity } : next; }
+    case 'chat.preview': return applyChatPreview(next, event.data.payload);
+    case 'chat.activity': { const p = event.data.payload; return p.meeting_id === next.meeting?.metadata.id && awaitingAnswer(next.chat, p.request_id) ? { ...next, chat_activity: p.activity } : next; }
     case 'finished': return { ...next, finishedSession: session ?? next.session_id, pending: null, audio_source: { ...next.audio_source, switching: false, requested_source: null } };
     case 'error': return { ...next, error: event.data.payload || '操作失败' };
     case 'progress': {

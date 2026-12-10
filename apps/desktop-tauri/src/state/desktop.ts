@@ -38,6 +38,7 @@ export class DesktopState {
   patch(value: Partial<DesktopSnapshot>) { this.update({ ...this.value, ...value }); }
   fail = (error: unknown) => { const message = error instanceof Error ? error.message : String(error); if (this.value.error !== message) this.patch({ error: message }); };
   clearError = () => this.patch({ error: '' });
+  setSummaryState = (text: string) => this.patch({ summary_state: text });
   async refreshMeetings() {
     const revision = ++this.listRevision;
     const meetings = await this.client.backend_call('meetings.list');
@@ -128,12 +129,13 @@ export class DesktopState {
   }
   async open(item: Pick<MeetingItem, 'directory'>) {
     if (this.value.active) throw new Error('录音进行中，结束后再切换会议');
-    if (this.value.meeting?.directory.toLowerCase() === item.directory.toLowerCase()) return;
     const revision = ++this.openRevision;
+    if (this.value.meeting?.directory.toLowerCase() === item.directory.toLowerCase()) return true;
     const data = await this.client.backend_call('meetings.open', { directory: item.directory });
-    if (revision !== this.openRevision) return;
+    if (revision !== this.openRevision) return false;
     if (this.value.meeting?.metadata.id !== data.metadata.id || this.value.meeting?.directory !== data.directory) this.update(loadMeeting(this.value, data));
     await this.refreshChat();
+    return revision === this.openRevision && this.value.meeting?.directory.toLowerCase() === item.directory.toLowerCase();
   }
   async rename(title: string) { await this.client.backend_call('meetings.rename', { title }); await this.refreshMeetings(); }
   async delete(item: Pick<MeetingItem, 'directory'>) {

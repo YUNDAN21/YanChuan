@@ -1,5 +1,5 @@
 import { lazy, Suspense } from 'react';
-import type { ChatMessage, Configuration, MeetingData } from '../../protocol/types';
+import type { ChatContextState, ChatMessage, ChatPreview, Configuration, MeetingData } from '../../protocol/types';
 import { clipboard_write } from '../../protocol/client';
 import { notify, run } from '../../state/actions';
 
@@ -11,6 +11,8 @@ export interface ChatViewProps {
   connected: boolean;
   messages: ChatMessage[];
   activity: string;
+  context: ChatContextState;
+  preview: ChatPreview | null;
 }
 
 async function copyAnswer(text: string) {

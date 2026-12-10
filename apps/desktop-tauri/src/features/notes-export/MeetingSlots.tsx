@@ -21,7 +21,7 @@ export function MeetingToolbarActions({ meeting }: MeetingActionProps) {
 
 export interface HistoryMeetingActionsProps {
   item: MeetingItem; current: boolean; connected: boolean; locked: boolean;
-  closeMenu: () => void; openMeeting: () => Promise<void>;
+  closeMenu: () => void; openMeeting: () => Promise<boolean>;
 }
 export function HistoryMeetingActions(_props: HistoryMeetingActionsProps) {
   return <>
@@ -34,7 +34,7 @@ export function TranscriptActions(_props: MeetingActionProps) {
   return <IconButton className="ft-notes-card-icon" label="复制全部转写" glyph="" disabled />;
 }
 
-export interface SummaryActionsProps extends MeetingActionProps { summaryBusy: boolean }
+export interface SummaryActionsProps extends MeetingActionProps { summaryBusy: boolean; onSummaryState: (text: string) => void }
 export function SummaryActions({ summaryBusy }: SummaryActionsProps) {
   return <>
     <button className="ui-button ft-notes-summary-action" disabled><i className="ui-glyph" aria-hidden="true">{summaryBusy ? '' : ''}</i>{summaryBusy ? '总结中…' : '立即总结'}</button>

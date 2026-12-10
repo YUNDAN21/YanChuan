@@ -200,4 +200,5 @@ button:where(.ui-button):hover { background: var(--hover); }
   overflow: auto; padding: 12px; background: var(--base); border: 1px solid var(--line);
   border-radius: 8px; box-shadow: 0 5px 20px #0003;
 }
+.ui-flyout-top .ui-flyout-content { top: auto; bottom: calc(100% + 4px); }
 .caption-notice { top: auto; bottom: 56px; }

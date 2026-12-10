@@ -106,6 +106,11 @@ export async function invoke<T>(command: string, args: Fixture): Promise<T> {
     case 'captions_open': window.open('/?captions&theme=' + configuration.appearance, 'captions-preview', 'width=780,height=290'); break;
     case 'captions_close': break;
     case 'clipboard_write': await navigator.clipboard.writeText(args.text); break;
+    case 'open_directory':
+    case 'reveal_file':
+    case 'open_backend_log': break;
+    case 'pick_folder': result = 'TAURI_UI_PREVIEW_FIXTURE/models'; break;
+    case 'pick_model_file': result = 'TAURI_UI_PREVIEW_FIXTURE/models/preview.gguf'; break;
     case 'captions_resize': window.resizeTo(780, args.expanded ? 600 : 290); break;
     case 'captions_presentation': result = args.value ?? {}; break;
     case 'verification_report': document.documentElement.dataset.verification = JSON.stringify(args.value); break;

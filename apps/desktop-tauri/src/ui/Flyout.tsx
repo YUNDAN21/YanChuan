@@ -1,7 +1,7 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
 
-export function Flyout({ label, trigger, children, className = '', disabled }: {
-  label: string; trigger: ReactNode; className?: string; disabled?: boolean;
+export function Flyout({ label, trigger, children, className = '', disabled, placement = 'bottom' }: {
+  label: string; trigger: ReactNode; className?: string; disabled?: boolean; placement?: 'bottom' | 'top';
   children: (close: () => void) => ReactNode;
 }) {
   const id = useId();
@@ -25,7 +25,7 @@ export function Flyout({ label, trigger, children, className = '', disabled }: {
     };
   }, [open]);
 
-  return <div className={`ui-flyout ${className}`} ref={root} onKeyDown={event => {
+  return <div className={`ui-flyout ui-flyout-${placement} ${className}`} ref={root} onKeyDown={event => {
     if (open && event.key === 'Escape' && !event.defaultPrevented) {
       event.preventDefault(); event.stopPropagation(); close();
     }

@@ -18,6 +18,7 @@ export interface SettingsViewProps {
 
 export function SettingsView({ connected, active, busy, devices, selectedDevices, onSelectDevice, onRefreshDevices, onManageProfiles }: SettingsViewProps) {
   return <section className="ft-settings-view">
+    <h2>外观与窗口</h2>
     <h2>音频设备</h2>
     <div className="ft-settings-card"><i className="ui-glyph" aria-hidden="true"></i>
       <div><strong>麦克风</strong><p>录制“麦克风”或“系统 + 麦克风”时使用</p></div>

@@ -6,7 +6,7 @@ import type { AudioSource, CaptionState, Language, StartupInfo } from './protoco
 import { actionState, run } from './state/actions';
 import { requestCaptionClose } from './state/captionClose';
 import { CaptionTranslationSettings } from './features/settings';
-import { compact, matching } from './state/projections';
+import { captionWindowExpanded, compact, matching } from './state/projections';
 
 interface Row { key: string; text: string; time: string; translation?: string; pending?: boolean }
 export default function Caption({ startup }: { startup: StartupInfo }) {
@@ -81,7 +81,7 @@ export default function Caption({ startup }: { startup: StartupInfo }) {
       await captions_presentation({ value: { ready: true, session_id: model.session_id, active: model.active, connected: model.connected, caption_count: model.captions?.length ?? 0, rows: value.map(row => row.text), expanded, width: innerWidth, height: innerHeight } });
     }).catch(value => { if (current === revision.current) fail(value); });
   }, [model, width, expanded]);
-  useEffect(() => { void captions_resize({ expanded }).catch(fail); }, [expanded]);
+  useEffect(() => { void captions_resize({ expanded: captionWindowExpanded(expanded, translationSettingsOpen) }).catch(fail); }, [expanded, translationSettingsOpen]);
   useEffect(() => { if (following.current && history.current) history.current.scrollTop = history.current.scrollHeight; }, [rows]);
   const startLabel = model.active && model.mode === 'captions' ? '停止字幕' : '开始字幕';
   return <div className={'caption-surface ' + (!chrome ? 'watching ' : '') + (expanded ? 'expanded' : '')} onPointerEnter={() => { clearTimeout(leaveTimer.current); setHovered(true); }} onPointerLeave={() => { leaveTimer.current = setTimeout(() => setHovered(false), 180); }}>
