@@ -17,9 +17,10 @@ use std::{
     },
 };
 use tauri::{
-    Emitter, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
+    Emitter, Manager, State, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
     menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    webview::NewWindowResponse,
 };
 
 struct AppState {
@@ -39,6 +40,36 @@ struct AppState {
 }
 fn trace(state: &AppState, stage: &str) {
     state.metrics.record(stage);
+}
+
+fn same_app_origin(url: &Url, app_url: &Url) -> bool {
+    url.scheme() == app_url.scheme()
+        && url.host() == app_url.host()
+        && url.port_or_known_default() == app_url.port_or_known_default()
+        && url.username().is_empty()
+        && url.password().is_none()
+}
+
+fn app_webview<'a>(
+    app: &'a tauri::AppHandle,
+    label: &str,
+) -> WebviewWindowBuilder<'a, tauri::Wry, tauri::AppHandle> {
+    let app_url = if tauri::is_dev() {
+        app.config().build.dev_url.clone()
+    } else {
+        None
+    }
+    .unwrap_or_else(|| {
+        let url = if cfg!(windows) || cfg!(target_os = "android") {
+            "http://tauri.localhost/"
+        } else {
+            "tauri://localhost/"
+        };
+        Url::parse(url).expect("valid Tauri application origin")
+    });
+    WebviewWindowBuilder::new(app, label, WebviewUrl::App("index.html".into()))
+        .on_navigation(move |url| same_app_origin(url, &app_url))
+        .on_new_window(|_, _| NewWindowResponse::Deny)
 }
 
 fn window_check_marker(options: &Options) -> Option<String> {
@@ -367,22 +398,21 @@ async fn captions_open(
         window.set_focus().map_err(|e| e.to_string())?;
         let _ = window.emit("watch-mode", false);
     } else {
-        let mut builder =
-            WebviewWindowBuilder::new(&app, "captions", WebviewUrl::App("index.html".into()))
-                .title("言川 · 实时字幕")
-                .inner_size(780.0, 290.0)
-                .min_inner_size(520.0, 240.0)
-                .center()
-                .background_color(tauri::webview::Color(0, 0, 0, 0))
-                .theme(Some(current_theme(&state)))
-                .transparent(true)
-                .decorations(false)
-                .resizable(true)
-                .shadow(false)
-                .always_on_top(true)
-                .skip_taskbar(true)
-                .additional_browser_args(&platform::configured_browser_args())
-                .data_directory(state.options.launch.data.join("webview2"));
+        let mut builder = app_webview(&app, "captions")
+            .title("言川 · 实时字幕")
+            .inner_size(780.0, 290.0)
+            .min_inner_size(520.0, 240.0)
+            .center()
+            .background_color(tauri::webview::Color(0, 0, 0, 0))
+            .theme(Some(current_theme(&state)))
+            .transparent(true)
+            .decorations(false)
+            .resizable(true)
+            .shadow(false)
+            .always_on_top(true)
+            .skip_taskbar(true)
+            .additional_browser_args(&platform::configured_browser_args())
+            .data_directory(state.options.launch.data.join("webview2"));
         if let Some(script) = window_check_marker(&state.options) {
             builder = builder.initialization_script(script);
         }
@@ -651,19 +681,18 @@ pub fn run() {
                     }
                 }
             });
-            let mut main_builder =
-                WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
-                    .title("言川 · 会议转写")
-                    .inner_size(1360.0, 880.0)
-                    .min_inner_size(1040.0, 640.0)
-                    .visible(false)
-                    .decorations(false)
-                    .resizable(true)
-                    .transparent(true)
-                    .background_color(tauri::webview::Color(0, 0, 0, 0))
-                    .theme(Some(current_theme(&app.state::<AppState>())))
-                    .additional_browser_args(&platform::configured_browser_args())
-                    .data_directory(options.launch.data.join("webview2"));
+            let mut main_builder = app_webview(app.handle(), "main")
+                .title("言川 · 会议转写")
+                .inner_size(1360.0, 880.0)
+                .min_inner_size(1040.0, 640.0)
+                .visible(false)
+                .decorations(false)
+                .resizable(true)
+                .transparent(true)
+                .background_color(tauri::webview::Color(0, 0, 0, 0))
+                .theme(Some(current_theme(&app.state::<AppState>())))
+                .additional_browser_args(&platform::configured_browser_args())
+                .data_directory(options.launch.data.join("webview2"));
             if let Some(script) = window_check_marker(&options) {
                 main_builder = main_builder.initialization_script(script);
             }
@@ -762,6 +791,54 @@ fn test_data_dir() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn webview_navigation_only_allows_the_application_origin() {
+        let app_url = Url::parse("http://tauri.localhost/").unwrap();
+        for allowed in [
+            "http://tauri.localhost/",
+            "http://tauri.localhost:80/index.html#meeting",
+        ] {
+            assert!(
+                same_app_origin(&Url::parse(allowed).unwrap(), &app_url),
+                "{allowed}"
+            );
+        }
+        for denied in [
+            "file:///D:/ui-dist/",
+            r"D:\ui-dist\",
+            "https://example.com/",
+            "http://tauri.localhost.example.com/",
+            "http://tauri.localhost@elsewhere.test/",
+            "http://user@tauri.localhost/",
+            "https://tauri.localhost/",
+            "http://tauri.localhost:5174/",
+            "blob:http://tauri.localhost/id",
+            "about:blank",
+            "mailto:user@example.com",
+        ] {
+            assert!(
+                !same_app_origin(&Url::parse(denied).unwrap(), &app_url),
+                "{denied}"
+            );
+        }
+    }
+
+    #[test]
+    fn development_navigation_matches_the_configured_dev_server_origin() {
+        let dev_url = Url::parse("http://localhost:5174/").unwrap();
+        for (address, allowed) in [
+            ("http://localhost:5174/index.html", true),
+            ("http://localhost:5175/", false),
+            ("http://127.0.0.1:5174/", false),
+        ] {
+            assert_eq!(
+                same_app_origin(&Url::parse(address).unwrap(), &dev_url),
+                allowed
+            );
+        }
+    }
+
     #[test]
     fn main_accepts_recording_preview_and_rejects_internal_methods() {
         for method in ["recordings.preview", "configuration.get", "meetings.delete"] {
