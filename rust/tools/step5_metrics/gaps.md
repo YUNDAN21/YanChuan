@@ -32,7 +32,7 @@
 | 真远端下载、系统代理/证书、双向断点续传 | 短本机回环已有资产范围和取消覆盖。真实 CDN、系统代理/信任链及 Python↔Rust 断点续传仍待测。 | `work/rust/step2/d1/report.md:93`；`work/rust/step2/d2/report.md:66` |
 | 损坏 ONNX 的实际 ORT 错误路径 | 待测，需真实 onnxruntime.dll，白天执行。 | `work/rust/step2/efix/report.md:9,62` |
 | 真后台空闲卸载前 +100 MiB | 已复查，结论是辅助进程现象。两个真后台各转写一次 `asr_zh.wav`，按生产期限空闲 600 s 后卸载，再在同一进程重载成功。Rust 卸载前私有工作集 182.1 MiB、提交量 3169.7 MiB，Python 为 212.6 / 3605.1 MiB；卸载后 Rust 73.0 / 177.7 MiB，Python 101.9 / 719.1 MiB，两侧专用显存均从 1939.2 降到 73.2 MiB。 | `work/rust/step5/d1/runs/20261210-121109/measurements.json`；`work/rust/daytime/d23/report.md:65–70` |
-| 真 WASAPI：单/双路混音、切源、格式回退、热插拔 | 假设备测试通过；须用户实机开设备验证。 | `work/rust/step1/c2/report.md:17,59–60`；`work/rust/step2/e1/report.md:65` |
-| 用户真实会议 | 待用户使用 Rust 版完成一场真实会议。 | `work/rust/step5/r2/brief.md`（D2） |
+| 真 WASAPI：单/双路混音、切源、格式回退、热插拔 | 双路混音（系统声音 + 麦克风）已在用户真实会议中实测 12 分 45 秒，无跳过。切源、格式回退、热插拔仍只有假设备测试。 | `work/rust/step1/c2/report.md:17,59–60`；`work/rust/step2/e1/report.md:65`；`work/rust/step5/meeting/data/desktop-backend/stderr.log` |
+| 用户真实会议 | 已完成。2026-12-10 用户用开发版 WinUI + Rust release 后台开了一场 12 分 45 秒的会议，音源为系统声音 + 麦克风。764.6 s 音频全部识别，跳过 0 s，识别延迟一般在 0.2–0.3 s，最高 0.9 s；12 条转写，3 次本机 Codex 总结都完成，会议正常结束，总结覆盖全部 12 条。日志无报错。此前一场约 11 分钟的会议同样正常，因 Claude 桌面应用重启被一并结束，状态停在 recording；Python 后台对这种中断也不修正状态，两边一致。 | `work/rust/step5/meeting/data/desktop-backend/stderr.log` |
 | WinUI 静默验证及打包版测量 | 开发版 WinUI 分别接 Python 和当前 Rust 后台，启动、录音、字幕、文件四个分支全部通过，截图逐项一致。唯一差别是 Rust 的浅色问答截图里缺上下文用量（深色截图有 2%）：验证流程打开问答页后立即截图，用量要 350 ms 去抖后才刷新。两个后台在转写结束后和重开会议后的 `chat.usage` 返回完全相同。打包版 WinUI 启动和内存测量已由用户裁决取消。 | `work/rust/step5/winui/runs/20261210-122732/`；`work/rust/step5/winui/probe/20261210-123057/usage.json`；`work/rust/step5/decisions.md:41–48` |
 | NSIS 实装、覆盖升级和卸载保留用户数据 | 已生成安装包、通过便携验证，安装/升级/卸载实际操作待用户确认。 | `work/rust/step4/s41b/report.md:31`；`work/rust/step4/s43/report.md:3,19–23` |
