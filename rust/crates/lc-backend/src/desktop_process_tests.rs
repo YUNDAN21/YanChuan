@@ -26,6 +26,7 @@ use super::windows::{PROBE_DEVICE, PROBE_PCM, ProbeChild, TIMEOUT};
 use super::*;
 
 pub(super) const DESKTOP_PROBE: &str = "LC_BACKEND_DESKTOP_PROCESS_TEST";
+pub(super) const REPLAY_PROBE: &str = "LC_BACKEND_TEST_REPLAY";
 const SOURCE_GATE: &str = "allow-microphone";
 const INPUT_READY: &str = "allow-pcm";
 const RUNTIME_CLOSED: &str = "runtime-closed";
@@ -38,10 +39,12 @@ pub(super) fn service(
     observer: Arc<EventObserver>,
 ) -> Result<Arc<dyn ServiceFacade>> {
     let mode = env::var(DESKTOP_PROBE).unwrap();
+    let pcm_frames = PCM_FRAMES * options.verify_loops.unwrap_or(NonZeroU64::MIN).get() as usize;
     let options = options.into_service_options()?;
     let runtime = Arc::new(FakeRuntime {
         root: options.root.clone(),
         capture: options.capture.clone(),
+        pcm_frames,
         switch_sources: mode == "source",
         loaded: AtomicBool::new(false),
     });
@@ -61,6 +64,7 @@ mod fake_agent_fixture;
 struct FakeRuntime {
     root: PathBuf,
     capture: Option<Arc<PcmCaptureFactory>>,
+    pcm_frames: usize,
     switch_sources: bool,
     loaded: AtomicBool,
 }
@@ -81,7 +85,7 @@ impl lc_service::runtime::Runtime for FakeRuntime {
         let capture = self.capture.clone();
         let switch_sources = self.switch_sources;
         Ok(Arc::new(SessionRunner::new(
-            Arc::new(FakeRecognizer(capture.is_some())),
+            Arc::new(FakeRecognizer(capture.as_ref().map(|_| self.pcm_frames))),
             || Ok(Box::new(UnusedSegmenter)),
             move || match &capture {
                 Some(capture) => capture(recording.clone()),
@@ -236,7 +240,7 @@ impl WindowSegmenter for UnusedSegmenter {
     }
 }
 
-struct FakeRecognizer(bool);
+struct FakeRecognizer(Option<usize>);
 
 impl LiveRecognizer for FakeRecognizer {
     fn prepare(&self, _: Option<&StartupObserver<'_>>) -> lc_asr_core::Result<()> {
@@ -249,7 +253,7 @@ impl LiveRecognizer for FakeRecognizer {
         _: Box<dyn WindowSegmenter>,
     ) -> lc_asr_core::Result<Box<dyn EventStream + '_>> {
         Ok(Box::new(FakeStream {
-            verify_pcm: self.0,
+            expected_frames: self.0,
             frames: 0,
             closed: false,
         }))
@@ -257,14 +261,14 @@ impl LiveRecognizer for FakeRecognizer {
 }
 
 struct FakeStream {
-    verify_pcm: bool,
+    expected_frames: Option<usize>,
     frames: usize,
     closed: bool,
 }
 
 impl EventStream for FakeStream {
     fn feed(&mut self, samples: &[f32], _: bool) -> lc_asr_core::Result<Vec<StreamEvent>> {
-        if self.verify_pcm {
+        if self.expected_frames.is_some() {
             for (offset, sample) in samples.iter().enumerate() {
                 let expected = PCM_PATTERN[(self.frames + offset) % PCM_PATTERN.len()];
                 assert_eq!(*sample, f32::from(expected) / 32768.0);
@@ -280,8 +284,8 @@ impl EventStream for FakeStream {
     }
 
     fn finish(&mut self) -> lc_asr_core::Result<Vec<StreamEvent>> {
-        if self.verify_pcm {
-            assert_eq!(self.frames, PCM_FRAMES);
+        if let Some(expected) = self.expected_frames {
+            assert_eq!(self.frames, expected);
         }
         self.closed = true;
         Ok(vec![StreamEvent {
@@ -321,6 +325,9 @@ impl Process {
     fn start(fixture: &Fixture, mode: &str, device: Option<&str>, pcm: Option<&Path>) -> Self {
         let mut child = ProbeChild::start_with(fixture, |command| {
             command.env(DESKTOP_PROBE, mode);
+            if mode == "replay" {
+                command.env(REPLAY_PROBE, "1");
+            }
             if let Some(device) = device {
                 command.env(PROBE_DEVICE, device);
             }
@@ -745,6 +752,60 @@ fn verify_pcm_decodes_wav_and_transcribes_with_and_without_recording() {
         assert_eq!(fs::read(fixture.0.join(RUNTIME_CLOSED)).unwrap(), b"closed");
         assert_closed_meeting(&fixture, &directory);
     }
+}
+
+#[test]
+fn verify_repeat_keeps_three_paced_meetings_in_one_process() {
+    let fixture = Fixture::new();
+    let pcm: Vec<_> = PCM_PATTERN
+        .into_iter()
+        .cycle()
+        .take(PCM_FRAMES)
+        .flat_map(i16::to_le_bytes)
+        .collect();
+    let source = create_wav(&fixture.0, &pcm);
+    let mut process = Process::start(&fixture, "replay", None, Some(&source));
+    process.result("schedule.set", json!({"minutes": 5, "automatic": false}));
+    process.result("recordings.configure", json!({"mode":"all"}));
+    let mut sessions = Vec::new();
+    let mut directories = Vec::new();
+    for _ in 0..3 {
+        let before = process.events.len();
+        let id = start_meeting(&mut process);
+        assert!(!sessions.contains(&id));
+        sessions.push(id.clone());
+        let finished = process.event(before, |event| event["name"] == "finished");
+        assert_eq!(finished["session_id"], id);
+        assert!(process.events[before..].iter().any(|event| {
+            event["name"] == "state"
+                && event["payload"]["state"] == "ended"
+                && event["session_id"] == id
+        }));
+        assert!(
+            !process.events[before..]
+                .iter()
+                .any(|event| event["name"] == "error")
+        );
+
+        let meeting = process.result("snapshot", json!({}))["meeting"].clone();
+        let directory = meeting_directory(&meeting);
+        assert!(!directories.contains(&directory));
+        let recording = fs::read(directory.join("recording.wav")).unwrap();
+        assert_eq!(&recording[44..], pcm.repeat(4));
+        directories.push(directory);
+    }
+    let response = process.call("session.start", json!({"mode":"meeting"}));
+    assert_eq!(response["error"]["message"], "已达到验证会议场数");
+    assert!(!fixture.0.join(RUNTIME_CLOSED).exists());
+    let events = process.shutdown();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event["name"] == "finished")
+            .count(),
+        3
+    );
+    assert_eq!(fs::read(fixture.0.join(RUNTIME_CLOSED)).unwrap(), b"closed");
 }
 
 fn assert_closed_meeting(fixture: &Fixture, directory: &Path) {

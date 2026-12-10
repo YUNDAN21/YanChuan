@@ -1,12 +1,15 @@
 use std::io::{self, BufRead, Write};
+use std::num::NonZeroU64;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded, select_biased, unbounded};
-use lc_service::{EventObserver, Result, ServiceError, ServiceFacade};
+use crossbeam_channel::{
+    Receiver, RecvTimeoutError, Sender, bounded, never, select_biased, unbounded,
+};
+use lc_service::{EventObserver, Result, ServiceError, ServiceEvent, ServiceFacade};
 use serde_json::Value;
 
 use crate::diagnostics::error;
@@ -26,7 +29,27 @@ pub fn serve(
     output: impl Write + Send + 'static,
     factory: impl FnOnce(Arc<EventObserver>) -> Result<Arc<dyn ServiceFacade>>,
 ) -> Result<()> {
+    serve_with_meeting_repeats(input, output, None, factory)
+}
+
+/// Serve JSONL with a limit on sequential verification meetings.
+pub fn serve_with_meeting_repeats(
+    input: impl BufRead + Send + 'static,
+    output: impl Write + Send + 'static,
+    repeats: Option<NonZeroU64>,
+    factory: impl FnOnce(Arc<EventObserver>) -> Result<Arc<dyn ServiceFacade>>,
+) -> Result<()> {
     let (outgoing, messages) = unbounded();
+    let (notify_finished, meeting_finished) = unbounded();
+    let mut repeat = RepeatMeetings {
+        remaining: repeats.map(NonZeroU64::get),
+        finished: if repeats.is_none() {
+            never()
+        } else {
+            meeting_finished
+        },
+        pending: None,
+    };
     let (loss, output_lost) = bounded(1);
     let (stopped, capture_stopped) = bounded::<()>(0);
     let (finished, writer_finished) = bounded::<()>(0);
@@ -36,8 +59,10 @@ pub fn serve(
         let broken = broken.clone();
         Arc::new(move |event| {
             if !broken.load(Ordering::Acquire) {
-                // Facade producers publish while holding their sequence/state lock.
-                let _ = outgoing.send(Outgoing::Event(event.into()));
+                let notify = repeats.is_some().then_some(&notify_finished);
+                forward_event(event, notify, |event| {
+                    let _ = outgoing.send(Outgoing::Event(event));
+                });
             }
         })
     };
@@ -86,7 +111,15 @@ pub fn serve(
             queues.push(request_queue(name, service.clone(), outgoing.clone())?);
         }
         let input = read_lines(input)?;
-        dispatch_lines(&input, &output_lost, &broken, &outgoing, &*service, &queues)
+        dispatch_lines(
+            &input,
+            &output_lost,
+            &broken,
+            &outgoing,
+            &*service,
+            &queues,
+            &mut repeat,
+        )
     })();
 
     // Cancel in-flight API I/O before joining any query queue. Finishing a queue
@@ -116,6 +149,21 @@ pub fn serve(
         let _ = writer.join();
     }
     result.map(|_| ())
+}
+
+fn forward_event(
+    event: ServiceEvent,
+    notify_finished: Option<&Sender<String>>,
+    publish: impl FnOnce(Event),
+) {
+    // Facade producers hold their sequence lock. Enqueue the completion before
+    // the writer can expose the event and the client can submit another start.
+    if event.name == "finished"
+        && let (Some(notify), Some(session_id)) = (notify_finished, &event.session_id)
+    {
+        let _ = notify.send(session_id.clone());
+    }
+    publish(event.into());
 }
 
 fn close(service: &dyn ServiceFacade) {
@@ -193,6 +241,61 @@ fn read_lines(mut input: impl BufRead + Send + 'static) -> Result<Receiver<io::R
     Ok(receiver)
 }
 
+struct RepeatMeetings {
+    remaining: Option<u64>,
+    finished: Receiver<String>,
+    pending: Option<String>,
+}
+
+impl RepeatMeetings {
+    fn complete(&mut self, session_id: String) {
+        if self.pending.as_ref() == Some(&session_id) {
+            self.pending = None;
+        }
+    }
+
+    fn start(
+        &mut self,
+        request: Request,
+        service: &dyn ServiceFacade,
+        outgoing: &Sender<Outgoing>,
+    ) {
+        // A completion can arrive after select_biased! first checks that
+        // channel but before it receives input. Check again before rejecting.
+        while let Ok(session_id) = self.finished.try_recv() {
+            self.complete(session_id);
+        }
+        let remaining = self
+            .remaining
+            .as_mut()
+            .expect("verification repeat enabled");
+        let response = if self.pending.is_some() || *remaining == 0 {
+            let message = if self.pending.is_some() {
+                "请等待当前回放会议结束"
+            } else {
+                "已达到验证会议场数"
+            };
+            Response {
+                id: request.id,
+                outcome: Err(WireError::from_service(
+                    ServiceError::request_failed(message),
+                    |message| service.redact(message),
+                )),
+            }
+        } else {
+            let (response, _) = make_response(request, service);
+            if let Ok(result) = &response.outcome
+                && let Some(session_id) = result["session_id"].as_str()
+            {
+                *remaining -= 1;
+                self.pending = Some(session_id.to_owned());
+            }
+            response
+        };
+        let _ = outgoing.send(Outgoing::Response(response));
+    }
+}
+
 // True means shutdown already attempted the cancellation and close calls.
 fn dispatch_lines(
     input: &Receiver<io::Result<Vec<u8>>>,
@@ -201,10 +304,20 @@ fn dispatch_lines(
     outgoing: &Sender<Outgoing>,
     service: &dyn ServiceFacade,
     queues: &[RequestQueue],
+    repeat: &mut RepeatMeetings,
 ) -> Result<bool> {
     loop {
         let line = select_biased! {
             recv(output_lost) -> _ => return Ok(false),
+            recv(repeat.finished) -> session_id => {
+                if broken.load(Ordering::Acquire) {
+                    return Ok(false);
+                }
+                if let Ok(session_id) = session_id {
+                    repeat.complete(session_id);
+                }
+                continue;
+            },
             recv(input) -> line => match line {
                 Ok(Ok(line)) => line,
                 Ok(Err(_)) => return Err(ServiceError::request_failed("读取协议输入失败")),
@@ -218,6 +331,16 @@ fn dispatch_lines(
             let _ = outgoing.send(Outgoing::Response(Response::invalid_request()));
             continue;
         };
+        if repeat.remaining.is_some()
+            && request.method == "session.start"
+            && request
+                .params
+                .get("mode")
+                .is_none_or(|value| value == "meeting")
+        {
+            repeat.start(request, service, outgoing);
+            continue;
+        }
         let queue = match request.method.as_str() {
             "devices.list" => Some(0),
             "profiles.models" | "profiles.agent_version" | "profiles.agent_catalog" => Some(1),
@@ -246,6 +369,12 @@ fn dispatch_lines(
 }
 
 fn respond(request: Request, service: &dyn ServiceFacade, outgoing: &Sender<Outgoing>) -> bool {
+    let (response, completed) = make_response(request, service);
+    let _ = outgoing.send(Outgoing::Response(response));
+    completed
+}
+
+fn make_response(request: Request, service: &dyn ServiceFacade) -> (Response, bool) {
     let Request { id, method, params } = request;
     let drafts: Vec<&str> = match method.as_str() {
         "profiles.models" => params
@@ -295,8 +424,7 @@ fn respond(request: Request, service: &dyn ServiceFacade, outgoing: &Sender<Outg
             str::to_owned,
         ))
     });
-    let _ = outgoing.send(Outgoing::Response(Response { id, outcome }));
-    completed
+    (Response { id, outcome }, completed)
 }
 
 fn redact(message: &str, service: &dyn ServiceFacade, drafts: &[&str]) -> String {
@@ -465,5 +593,77 @@ mod redaction_tests {
             result,
             json!({"warning": "配置错误 [redacted]", "models": []})
         );
+    }
+}
+
+#[cfg(test)]
+mod repeat_tests {
+    use lc_service::{StartSession, StartedSession};
+    use serde_json::json;
+
+    use super::*;
+
+    struct Replay;
+
+    impl ServiceFacade for Replay {
+        fn redact(&self, message: &str) -> String {
+            message.to_owned()
+        }
+
+        fn start(&self, request: StartSession) -> Result<StartedSession> {
+            Ok(StartedSession {
+                session_id: request.title,
+            })
+        }
+    }
+
+    #[test]
+    fn next_start_is_accepted_as_soon_as_finished_is_written() {
+        let (notify, finished) = unbounded();
+        let mut repeat = RepeatMeetings {
+            remaining: Some(2),
+            finished,
+            pending: None,
+        };
+        let (outgoing, messages) = unbounded();
+        let first =
+            Request::parse(br#"{"id":1,"method":"session.start","params":{"title":"first"}}"#)
+                .unwrap();
+        repeat.start(first, &Replay, &outgoing);
+        assert_eq!(repeat.pending.as_deref(), Some("first"));
+
+        let finished_event = ServiceEvent {
+            sequence: 1,
+            session_id: Some("first".into()),
+            name: "finished".into(),
+            payload: Value::Null,
+        };
+        forward_event(finished_event, Some(&notify), |event| {
+            // Consume the writer's output and handle the next input synchronously
+            // before the observer resumes, regardless of thread scheduling.
+            outgoing.send(Outgoing::Event(event)).unwrap();
+            outgoing.send(Outgoing::Finish).unwrap();
+            let mut stdout = Vec::new();
+            write_lines(&mut stdout, &messages, &Replay).unwrap();
+            let line = stdout.split(|&byte| byte == b'\n').nth(1).unwrap();
+            let event: Value = serde_json::from_slice(line).unwrap();
+            assert_eq!(event["name"], "finished");
+            assert_eq!(event["session_id"], "first");
+
+            let next =
+                Request::parse(br#"{"id":2,"method":"session.start","params":{"title":"second"}}"#)
+                    .unwrap();
+            // Exercise the gate even when input was selected before the
+            // dispatcher consumed the completion from its other channel.
+            repeat.start(next, &Replay, &outgoing);
+            outgoing.send(Outgoing::Finish).unwrap();
+            stdout.clear();
+            write_lines(&mut stdout, &messages, &Replay).unwrap();
+            let response: Value = serde_json::from_slice(&stdout).unwrap();
+            assert_eq!(
+                response,
+                json!({"type": "response", "id": 2, "result": {"session_id": "second"}})
+            );
+        });
     }
 }

@@ -10,6 +10,9 @@ use lc_asr_core::{
 use lc_capture::{Capture, CaptureState, CaptureStatus, RecordingReceiver};
 use lc_pycompat::round_half_even;
 
+mod paced;
+pub use paced::{PacedFile, PacedFileCapture};
+
 /// Decoded PCM is shared across session runners. E2 supplies the decoder and can
 /// pass each meeting's recording receiver when replacing the device capture.
 #[derive(Clone)]
@@ -61,11 +64,7 @@ impl Capture for FileCapture {
             && !self.started.swap(true, Ordering::AcqRel)
         {
             for samples in self.samples.chunks(SAMPLE_RATE as usize) {
-                let pcm: Vec<_> = samples
-                    .iter()
-                    .flat_map(|sample| ((sample.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes())
-                    .collect();
-                if recording.append_pcm(&pcm).is_err() {
+                if recording.append_pcm(&recording_bytes(samples)).is_err() {
                     // The service's recording receiver owns error reporting and WAV finalization.
                     break;
                 }
@@ -92,4 +91,11 @@ impl Capture for FileCapture {
     fn stop(&self) -> Result<()> {
         Ok(())
     }
+}
+
+fn recording_bytes(samples: &[f32]) -> Vec<u8> {
+    samples
+        .iter()
+        .flat_map(|sample| ((sample.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes())
+        .collect()
 }

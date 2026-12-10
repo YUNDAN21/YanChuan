@@ -1,7 +1,8 @@
 use std::ffi::c_void;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::{null, null_mut};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -176,6 +177,22 @@ impl Handle {
     fn raw(&self) -> *mut c_void {
         self.0 as *mut c_void
     }
+
+    fn set_dword_option(&self, option: u32, value: u32) -> NativeResult<()> {
+        // SAFETY: This handle is live, and the caller selected an option that expects a DWORD.
+        if unsafe {
+            WinHttpSetOption(
+                self.raw(),
+                option,
+                (&raw const value).cast(),
+                size_of::<u32>() as u32,
+            )
+        } == 0
+        {
+            return Err(last_failure());
+        }
+        Ok(())
+    }
 }
 
 impl Drop for Handle {
@@ -214,6 +231,21 @@ struct SignalState {
     completion: Option<NativeResult<u32>>,
     stopped: Option<Failure>,
     read_buffer: Vec<u8>,
+    closed: bool,
+    cleanup: Option<Sender<CleanupMessage>>,
+}
+
+impl Signals {
+    fn handle_closed(&self) {
+        let cleanup = {
+            let mut state = self.state.lock();
+            state.closed = true;
+            state.cleanup.take()
+        };
+        if let Some(cleanup) = cleanup {
+            let _ = cleanup.send(CleanupMessage::Closed);
+        }
+    }
 }
 
 impl Control {
@@ -339,7 +371,8 @@ unsafe extern "system" fn status_callback(
         if status == WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING {
             // SAFETY: Installation transferred one Arc to WinHTTP. HANDLE_CLOSING is
             // the handle's final callback and releases that reference exactly once.
-            drop(unsafe { Arc::from_raw(raw) });
+            let signals = unsafe { Arc::from_raw(raw) };
+            signals.handle_closed();
             return;
         }
         let completion = match status {
@@ -385,10 +418,95 @@ impl HttpExchange for Exchange {
     }
 }
 
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+
+struct PendingClose {
+    _connection: Handle,
+    signals: Arc<Signals>,
+    deadline: Instant,
+}
+
+impl PendingClose {
+    fn ready_to_release(&self, now: Instant) -> bool {
+        let mut state = self.signals.state.lock();
+        if state.closed {
+            return true;
+        }
+        if now < self.deadline {
+            return false;
+        }
+        state.cleanup = None;
+        drop(state);
+        cleanup_diagnostic("WinHTTP request HANDLE_CLOSING notification timed out");
+        true
+    }
+}
+
+enum CleanupMessage {
+    Pending(PendingClose),
+    Closed,
+}
+
+fn cleanup_diagnostic(message: &str) {
+    let timestamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S,%3f");
+    let _ = writeln!(
+        io::stderr().lock(),
+        "{timestamp} WARNING livecaptions_meetings.winhttp: {message}"
+    );
+}
+
+fn reap_connections(receiver: Receiver<CleanupMessage>) {
+    let mut pending: Vec<PendingClose> = Vec::new();
+    loop {
+        for message in receiver.try_iter() {
+            if let CleanupMessage::Pending(connection) = message {
+                pending.push(connection);
+            }
+        }
+        let now = Instant::now();
+        pending.retain(|connection| !connection.ready_to_release(now));
+
+        // A new connection or a closing callback can make work ready before
+        // the earliest deadline. Both wake this same receiver.
+        let message = match pending.iter().map(|connection| connection.deadline).min() {
+            Some(deadline) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                match receiver.recv_timeout(remaining) {
+                    Err(RecvTimeoutError::Timeout) => continue,
+                    result => result.ok(),
+                }
+            }
+            None => receiver.recv().ok(),
+        };
+        match message {
+            Some(CleanupMessage::Pending(connection)) => pending.push(connection),
+            Some(CleanupMessage::Closed) => {}
+            None => return,
+        }
+    }
+}
+
+fn cleanup_sender() -> NativeResult<Sender<CleanupMessage>> {
+    static CLEANUP: Mutex<Option<Sender<CleanupMessage>>> = Mutex::new(None);
+    let mut cleanup = CLEANUP.lock();
+    if let Some(sender) = cleanup.as_ref() {
+        return Ok(sender.clone());
+    }
+    let (sender, receiver) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("winhttp-cleanup".into())
+        .spawn(move || {
+            let _ = catch_unwind(AssertUnwindSafe(|| reap_connections(receiver)));
+        })
+        .map_err(|_| Failure::Connection)?;
+    *cleanup = Some(sender.clone());
+    Ok(sender)
+}
+
 struct RunningRequest {
     control: Arc<Control>,
-    _connection: Handle,
-    _session: Handle,
+    connection: Option<Handle>,
+    cleanup: Sender<CleanupMessage>,
     total_deadline: Option<Instant>,
     io_timeout: Duration,
     eof: bool,
@@ -396,8 +514,27 @@ struct RunningRequest {
 
 impl Drop for RunningRequest {
     fn drop(&mut self) {
-        // Close descendants before their parent handles.
+        // Cancellation may already have closed the request. The gate ensures the
+        // close call has returned before the connection handle can be released.
         drop(self.control.gate.lock().handle.take());
+        let connection = self.connection.take().expect("request owns its connection");
+        let mut state = self.control.signals.state.lock();
+        if state.closed {
+            drop(state);
+            drop(connection);
+            return;
+        }
+        state.cleanup = Some(self.cleanup.clone());
+        drop(state);
+        // Waiting for the native callback must not extend the caller's deadline.
+        let pending = PendingClose {
+            _connection: connection,
+            signals: self.control.signals.clone(),
+            deadline: Instant::now() + CLOSE_TIMEOUT,
+        };
+        if self.cleanup.send(CleanupMessage::Pending(pending)).is_err() {
+            cleanup_diagnostic("WinHTTP cleanup worker is unavailable");
+        }
     }
 }
 
@@ -413,46 +550,14 @@ impl Exchange {
             .total_timeout
             .and_then(|timeout| Instant::now().checked_add(timeout));
         self.control.check(total_deadline)?;
-        let agent = USER_AGENT.encode_utf16().chain([0]).collect::<Vec<_>>();
-        // SAFETY: The user agent is NUL-terminated; proxy settings and trust roots are supplied by Windows.
-        let session = Handle::new(unsafe {
-            WinHttpOpen(
-                agent.as_ptr(),
-                WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-                null(),
-                null(),
-                WINHTTP_FLAG_ASYNC,
-            )
-        })?;
-        let connect_ms = millis(self.connect_timeout);
-        let io_ms = millis(self.io_timeout);
-        // SAFETY: session is live, and all timeout arguments are finite milliseconds.
-        if unsafe { WinHttpSetTimeouts(session.raw(), connect_ms, connect_ms, io_ms, io_ms) } == 0 {
-            return Err(last_failure());
-        }
-        // SAFETY: session outlives connection and host is NUL-terminated.
-        let connection = Handle::new(unsafe {
-            WinHttpConnect(session.raw(), self.host.as_ptr(), self.port, 0)
-        })?;
-        let flags = if self.secure { WINHTTP_FLAG_SECURE } else { 0 };
-        // SAFETY: connection remains live, and the method and object name are NUL-terminated.
-        let request = Handle::new(unsafe {
-            WinHttpOpenRequest(
-                connection.raw(),
-                self.method.as_ptr(),
-                self.target.as_ptr(),
-                null(),
-                null(),
-                null(),
-                flags,
-            )
-        })?;
-        set_redirect_policy(&request, self.redirects)?;
+        let cleanup = cleanup_sender()?;
+        let connection = connect(&self.host, self.port)?;
+        let request = self.open_request(&connection)?;
         let context = install_callback(&request, &self.control.signals)?;
         let running = RunningRequest {
             control: self.control,
-            _connection: connection,
-            _session: session,
+            connection: Some(connection),
+            cleanup,
             total_deadline,
             io_timeout: self.io_timeout,
             eof: false,
@@ -509,6 +614,64 @@ impl Exchange {
             body,
         })
     }
+
+    fn open_request(&self, connection: &Handle) -> NativeResult<Handle> {
+        let flags = if self.secure { WINHTTP_FLAG_SECURE } else { 0 };
+        // SAFETY: connection remains live, and the method and object name are NUL-terminated.
+        let request = Handle::new(unsafe {
+            WinHttpOpenRequest(
+                connection.raw(),
+                self.method.as_ptr(),
+                self.target.as_ptr(),
+                null(),
+                null(),
+                null(),
+                flags,
+            )
+        })?;
+        let connect_ms = millis(self.connect_timeout);
+        let io_ms = millis(self.io_timeout);
+        // SAFETY: The request is live. Configure its own timeouts before initiating I/O.
+        if unsafe { WinHttpSetTimeouts(request.raw(), connect_ms, connect_ms, io_ms, io_ms) } == 0 {
+            return Err(last_failure());
+        }
+        // Python's opener does not retain cookies between requests. Keep shared
+        // session state from adding cookies to another request.
+        request.set_dword_option(WINHTTP_OPTION_DISABLE_FEATURE, WINHTTP_DISABLE_COOKIES)?;
+        // Match urllib: never use the user's Windows credentials for the server or proxy.
+        request.set_dword_option(
+            WINHTTP_OPTION_AUTOLOGON_POLICY,
+            WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH,
+        )?;
+        set_redirect_policy(&request, self.redirects)?;
+        Ok(request)
+    }
+}
+
+fn connect(host: &[u16], port: u16) -> NativeResult<Handle> {
+    // Retain a single session for the process lifetime. Closing and reopening
+    // sessions during cancellation leaves native WinHTTP resources behind.
+    static SESSION: Mutex<Option<Handle>> = Mutex::new(None);
+    let raw = {
+        let mut session = SESSION.lock();
+        if session.is_none() {
+            let agent = USER_AGENT.encode_utf16().chain([0]).collect::<Vec<_>>();
+            // SAFETY: The user agent is NUL-terminated; Windows supplies proxy and trust settings.
+            *session = Some(Handle::new(unsafe {
+                WinHttpOpen(
+                    agent.as_ptr(),
+                    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                    null(),
+                    null(),
+                    WINHTTP_FLAG_ASYNC,
+                )
+            })?);
+        }
+        session.as_ref().unwrap().raw()
+    };
+    // SAFETY: Once initialized, SESSION is never closed or replaced, so raw remains
+    // live after unlocking. The host is NUL-terminated.
+    Handle::new(unsafe { WinHttpConnect(raw, host.as_ptr(), port, 0) })
 }
 
 fn millis(duration: Duration) -> i32 {
@@ -652,19 +815,7 @@ fn set_redirect_policy(request: &Handle, redirects: RedirectPolicy) -> NativeRes
         RedirectPolicy::Never => WINHTTP_OPTION_REDIRECT_POLICY_NEVER,
         RedirectPolicy::NoHttpsDowngrade => WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP,
     };
-    // SAFETY: request is live and this option expects a pointer to a DWORD.
-    if unsafe {
-        WinHttpSetOption(
-            request.raw(),
-            WINHTTP_OPTION_REDIRECT_POLICY,
-            (&raw const redirect).cast(),
-            4,
-        )
-    } == 0
-    {
-        return Err(last_failure());
-    }
-    Ok(())
+    request.set_dword_option(WINHTTP_OPTION_REDIRECT_POLICY, redirect)
 }
 
 #[cfg(test)]
@@ -674,10 +825,16 @@ mod tests {
         SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SEM_NOOPENFILEERRORBOX, SetErrorMode,
     };
 
-    #[test]
-    fn sending_includes_the_connection_budget_and_saturates() {
-        let mut exchange = Exchange {
-            host: wide("localhost").unwrap(),
+    fn suppress_error_dialogs() {
+        // SAFETY: All inputs are documented process error-mode flags.
+        unsafe {
+            SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX | SEM_NOGPFAULTERRORBOX)
+        };
+    }
+
+    fn test_exchange() -> Exchange {
+        Exchange {
+            host: wide("127.0.0.1").unwrap(),
             port: 443,
             secure: true,
             target: wide("/").unwrap(),
@@ -689,18 +846,81 @@ mod tests {
             total_timeout: None,
             redirects: RedirectPolicy::NoHttpsDowngrade,
             control: Arc::new(Control::new(Vec::new())),
-        };
+        }
+    }
+
+    #[test]
+    fn sending_includes_the_connection_budget_and_saturates() {
+        let mut exchange = test_exchange();
         assert_eq!(exchange.send_timeout(), Duration::from_secs(1));
         exchange.connect_timeout = Duration::MAX;
         assert_eq!(exchange.send_timeout(), Duration::MAX);
     }
 
     #[test]
-    fn https_redirect_policy_is_set_and_closing_releases_callback_context() {
-        // SAFETY: All inputs are documented process error-mode flags.
-        unsafe {
-            SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX | SEM_NOGPFAULTERRORBOX)
+    fn requests_disable_automatic_windows_logon() {
+        suppress_error_dialogs();
+        let exchange = test_exchange();
+        let connection = connect(&exchange.host, exchange.port).unwrap();
+        let request = exchange.open_request(&connection).unwrap();
+        let mut policy = 0u32;
+        let mut size = size_of::<u32>() as u32;
+        // SAFETY: The request is live and policy is a writable DWORD.
+        let queried = unsafe {
+            WinHttpQueryOption(
+                request.raw(),
+                WINHTTP_OPTION_AUTOLOGON_POLICY,
+                (&raw mut policy).cast(),
+                &mut size,
+            )
         };
+        assert_ne!(queried, 0);
+        assert_eq!(size, size_of::<u32>() as u32);
+        assert_eq!(policy, WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH);
+    }
+
+    #[test]
+    fn cleanup_releases_closed_connections_ahead_of_a_stalled_request() {
+        suppress_error_dialogs();
+        let (sender, receiver) = mpsc::channel();
+        let host = wide("127.0.0.1").unwrap();
+        // A long deadline makes reaching it a test failure, not a way to pass.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let enqueue = |closed: bool| {
+            let signals = Control::new(Vec::new()).signals;
+            signals.state.lock().cleanup = Some(sender.clone());
+            if closed {
+                signals.handle_closed();
+            }
+            let weak = Arc::downgrade(&signals);
+            sender
+                .send(CleanupMessage::Pending(PendingClose {
+                    _connection: connect(&host, 443).unwrap(),
+                    signals,
+                    deadline,
+                }))
+                .unwrap();
+            weak
+        };
+        let stalled = enqueue(false);
+        let worker = std::thread::spawn(move || reap_connections(receiver));
+        let closes_later = enqueue(false);
+        let already_closed = enqueue(true);
+        // When the later, already closed item is released, the worker has
+        // processed both earlier items and is still waiting on their callbacks.
+        wait_until_released(&already_closed);
+        closes_later.upgrade().unwrap().handle_closed();
+        wait_until_released(&closes_later);
+        stalled.upgrade().unwrap().handle_closed();
+        wait_until_released(&stalled);
+
+        drop(sender);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn https_redirect_policy_is_set_and_closing_releases_callback_context() {
+        suppress_error_dialogs();
         let agent = wide(USER_AGENT).unwrap();
         // SAFETY: User agent is NUL-terminated and the remaining arguments request automatic proxy settings.
         let session = Handle::new(unsafe {
@@ -755,11 +975,15 @@ mod tests {
         control.bind(request).unwrap();
         control.cancel();
         drop(control);
+        wait_until_released(&signals);
+    }
+
+    fn wait_until_released(signals: &Weak<Signals>) {
         let deadline = Instant::now() + Duration::from_secs(2);
         while signals.strong_count() != 0 {
             assert!(
                 Instant::now() < deadline,
-                "WinHTTP kept the callback context after handle closure"
+                "context still held after handle closure"
             );
             std::thread::sleep(Duration::from_millis(5));
         }

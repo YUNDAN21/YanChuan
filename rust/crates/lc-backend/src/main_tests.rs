@@ -64,14 +64,66 @@ fn cli_parses_python_flags_and_the_ort_override() {
     assert_eq!(options.ort_library.as_deref(), Some(Path::new("ort.dll")));
     assert_eq!(options.device.as_deref(), Some("Vulkan1"));
     assert_eq!(options.verify_pcm.as_deref(), Some(Path::new("输入.wav")));
+    assert_eq!(options.verify_speed, None);
+    assert_eq!(options.verify_loops, None);
+    assert_eq!(options.verify_repeat, None);
     let abbreviated = parse_args(["--r=fixtures", "--d=cpu"].map(OsString::from))
         .unwrap()
         .unwrap();
     assert_eq!(abbreviated.device.as_deref(), Some("cpu"));
+    assert_eq!(resolve_flag("--ver").unwrap(), "--verify-pcm");
     assert!(parse_args([OsString::from("-h")]).unwrap().is_none());
     assert!(parse_args([]).is_err());
     assert!(parse_args(["--root", "--device", "cpu"].map(OsString::from)).is_err());
     assert!(parse_args(["--root", "fixtures", "--other"].map(OsString::from)).is_err());
+}
+
+#[test]
+fn replay_flags_require_pcm_and_positive_values() {
+    let parse = |flag, value| {
+        parse_args(
+            [
+                "--root",
+                "fixture",
+                "--verify-pcm",
+                "fixture.wav",
+                flag,
+                value,
+            ]
+            .map(OsString::from),
+        )
+    };
+    for value in ["0", "-1", "NaN", "inf", "-inf", ""] {
+        assert!(parse("--verify-speed", value).is_err());
+    }
+    for flag in ["--verify-loops", "--verify-repeat"] {
+        for value in ["0", "-1", "1.5", "18446744073709551616"] {
+            assert!(parse(flag, value).is_err());
+        }
+        assert_eq!(
+            parse_args(["--root", "fixture", flag, "2"].map(OsString::from)).unwrap_err(),
+            "verification options require --verify-pcm"
+        );
+    }
+    let valid = parse_args(
+        [
+            "--root",
+            "fixture",
+            "--verify-loops=10",
+            "--verify-speed",
+            "12.5",
+            "--verify-pcm",
+            "fixture.wav",
+            "--verify-repeat",
+            "3",
+        ]
+        .map(OsString::from),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(valid.verify_loops, NonZeroU64::new(10));
+    assert_eq!(valid.verify_speed, Some(12.5));
+    assert_eq!(valid.verify_repeat, NonZeroU64::new(3));
 }
 
 #[test]
@@ -340,6 +392,11 @@ mod windows {
         }
         if let Some(pcm) = env::var_os(PROBE_PCM) {
             args.extend([OsString::from("--verify-pcm"), pcm]);
+        }
+        if env::var_os(super::desktop::REPLAY_PROBE).is_some() {
+            args.extend(
+                ["--verify-speed=4", "--verify-loops=4", "--verify-repeat=3"].map(OsString::from),
+            );
         }
         let code = run(args, |options, observer| {
             if env::var_os(super::desktop::DESKTOP_PROBE).is_some() {

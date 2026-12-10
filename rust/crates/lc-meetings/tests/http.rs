@@ -490,6 +490,73 @@ fn test_download_redirect_and_206_stream_preserve_range_and_headers() {
 }
 
 #[test]
+fn test_shared_session_keeps_requests_cookie_independent() {
+    let (server, calls) = Server::scripted(vec![
+        Reply::new(200, "").header("Set-Cookie", "fixture=first; Path=/"),
+        Reply::new(200, ""),
+    ]);
+    for _ in 0..2 {
+        let input = request(server.base.clone(), RedirectPolicy::Never);
+        let mut response = WinHttpClient.prepare(input).unwrap().send().unwrap();
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body.read(&mut [0; 1]).unwrap(), 0);
+        assert_eq!(calls.recv_timeout(WAIT).unwrap().header("Cookie"), None);
+    }
+    server.finish();
+}
+
+#[test]
+fn test_shared_session_keeps_concurrent_request_timeouts_independent() {
+    let (long_received, long_ready) = mpsc::channel();
+    let (release_long, wait_long) = mpsc::channel();
+    let long_server = Server::start(move |listener| {
+        let mut stream = accept(&listener);
+        read_request(&mut stream);
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        wait_long.recv_timeout(WAIT).unwrap();
+        stream.write_all(b"ok").unwrap();
+    });
+    let short_server = Server::start(|listener| {
+        let mut stream = accept(&listener);
+        read_request(&mut stream);
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        assert_peer_closed(stream);
+    });
+    let mut long = request(long_server.base.clone(), RedirectPolicy::Never);
+    long.io_timeout = Duration::from_secs(3);
+    long.total_timeout = None;
+    let long_worker = thread::spawn(move || {
+        catch_unwind(AssertUnwindSafe(|| {
+            let mut response = WinHttpClient.prepare(long).unwrap().send().unwrap();
+            long_received.send(()).unwrap();
+            let mut body = String::new();
+            response.body.read_to_string(&mut body).unwrap();
+            body
+        }))
+    });
+    long_ready.recv_timeout(WAIT).unwrap();
+
+    let mut short = request(short_server.base.clone(), RedirectPolicy::Never);
+    short.io_timeout = Duration::from_millis(250);
+    short.total_timeout = None;
+    let mut response = WinHttpClient.prepare(short).unwrap().send().unwrap();
+    let started = Instant::now();
+    assert_eq!(
+        response.body.read(&mut [0; 1]).unwrap_err().kind(),
+        io::ErrorKind::TimedOut
+    );
+    assert!(started.elapsed() < Duration::from_secs(1));
+    release_long.send(()).unwrap();
+    assert_eq!(long_worker.join().unwrap().unwrap(), "ok");
+    short_server.finish();
+    long_server.finish();
+}
+
+#[test]
 fn test_request_body_is_sent_and_error_response_has_status_and_headers() {
     let (server, calls) = Server::scripted(vec![
         Reply::new(401, "sensitive").header("Content-Type", "text/plain"),

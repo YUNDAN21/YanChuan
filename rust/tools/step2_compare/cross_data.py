@@ -257,7 +257,9 @@ def run_stage(backend, root, directories, stage, model_directory):
             )
             _, agent, draft = configuration["api_profiles"]
             check_expected(agent, NULL_AGENT_PROFILE)
-            check_expected(draft, {**NULL_DRAFT_FIELDS, "base_url": "", "protocol": "chat_completions"})
+            check_expected(
+                draft, {**NULL_DRAFT_FIELDS, "base_url": "", "protocol": "chat_completions"}
+            )
             settings_path = root / "data" / "meeting-settings.json"
             before = settings_path.read_bytes()
             result(

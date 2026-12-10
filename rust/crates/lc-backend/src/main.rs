@@ -1,12 +1,15 @@
 use std::env;
 use std::ffi::OsString;
 use std::io::{self, BufReader, Write};
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
 #[cfg(windows)]
-use lc_backend::verification::FilePcm;
+use lc_backend::verification::{FilePcm, PacedFile};
+#[cfg(windows)]
+use lc_capture::MonotonicClock;
 #[cfg(windows)]
 use lc_service::runtime::{PcmCaptureFactory, verification_decoder};
 #[cfg(windows)]
@@ -20,7 +23,8 @@ mod stdio;
 const USAGE: &str = "\
 usage: yanchuan-backend [-h] --root ROOT [--native-library NATIVE_LIBRARY]
                         [--ort-library ORT_LIBRARY] [--device DEVICE]
-                        [--verify-pcm VERIFY_PCM]
+                        [--verify-pcm VERIFY_PCM] [--verify-speed SPEED]
+                        [--verify-loops LOOPS] [--verify-repeat REPEAT]
 
 options:
   -h, --help            show this help message and exit
@@ -31,15 +35,22 @@ options:
                         Override the bundled ONNX Runtime DLL
   --device DEVICE       Override saved device: vulkan, VulkanN or cpu
   --verify-pcm VERIFY_PCM
-                        Silent verification input; never opens devices";
+                        Silent verification input; never opens devices
+  --verify-speed SPEED  Positive playback speed (default: immediately available)
+  --verify-loops LOOPS  Number of seamless passes through the input (default: 1)
+  --verify-repeat REPEAT
+                        Number of sequential meetings driven by session.start";
 
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq)]
 struct BackendOptions {
     root: PathBuf,
     native_library: Option<PathBuf>,
     ort_library: Option<PathBuf>,
     device: Option<String>,
     verify_pcm: Option<PathBuf>,
+    verify_speed: Option<f64>,
+    verify_loops: Option<NonZeroU64>,
+    verify_repeat: Option<NonZeroU64>,
 }
 
 fn main() -> ExitCode {
@@ -106,9 +117,12 @@ fn run(
         diagnostics::error(&format!("{}: {}", error.code, error.message));
         return ExitCode::FAILURE;
     }
-    let result = lc_backend::serve(BufReader::new(io::stdin()), output, |observer| {
-        factory(options, observer)
-    });
+    let result = lc_backend::serve_with_meeting_repeats(
+        BufReader::new(io::stdin()),
+        output,
+        options.verify_repeat,
+        |observer| factory(options, observer),
+    );
     if result.is_err() {
         // Startup may fail before any facade exists to redact credentials.
         diagnostics::error("后台启动或协议处理失败");
@@ -125,8 +139,18 @@ impl BackendOptions {
             .verify_pcm
             .as_deref()
             .map(|source| -> Result<Arc<PcmCaptureFactory>> {
-                let pcm = FilePcm::decode(source, &verification_decoder())?;
-                Ok(Arc::new(move |recording| Ok(pcm.capture(recording))))
+                let decoder = verification_decoder();
+                let loops = self.verify_loops.unwrap_or(NonZeroU64::MIN);
+                if self.verify_speed.is_none() && loops == NonZeroU64::MIN {
+                    let pcm = FilePcm::decode(source, &decoder)?;
+                    return Ok(Arc::new(move |recording| Ok(pcm.capture(recording))));
+                }
+                let pcm = Arc::new(PacedFile::open(source, &decoder, self.verify_speed, loops)?);
+                Ok(Arc::new(move |recording| {
+                    Ok(Arc::new(
+                        pcm.capture(recording, Arc::new(MonotonicClock::default())),
+                    ))
+                }))
             })
             .transpose()?;
         Ok(DesktopServiceOptions {
@@ -220,10 +244,28 @@ fn parse_args(
                 )
             }
             "--verify-pcm" => options.verify_pcm = Some(path_argument(value)),
+            "--verify-speed" => {
+                options.verify_speed = Some(
+                    value
+                        .to_str()
+                        .and_then(|value| value.parse::<f64>().ok())
+                        .filter(|value| value.is_finite() && *value > 0.0)
+                        .ok_or("argument --verify-speed: expected a finite positive number")?,
+                );
+            }
+            "--verify-loops" => options.verify_loops = Some(positive_count(flag, &value)?),
+            "--verify-repeat" => options.verify_repeat = Some(positive_count(flag, &value)?),
             _ => unreachable!("known argument"),
         }
     }
     options.root = root.ok_or("the following arguments are required: --root")?;
+    if options.verify_pcm.is_none()
+        && (options.verify_speed.is_some()
+            || options.verify_loops.is_some()
+            || options.verify_repeat.is_some())
+    {
+        return Err("verification options require --verify-pcm".into());
+    }
     Ok(Some(options))
 }
 
@@ -235,9 +277,16 @@ fn resolve_flag(flag: &str) -> std::result::Result<&'static str, &'static str> {
         "--ort-library",
         "--device",
         "--verify-pcm",
+        "--verify-speed",
+        "--verify-loops",
+        "--verify-repeat",
     ];
     if !flag.starts_with("--") || flag.len() <= 2 {
         return Err("无法识别的参数");
+    }
+    // Existing verification callers can continue using their original abbreviations.
+    if "--verify-pcm".starts_with(flag) {
+        return Ok("--verify-pcm");
     }
     // argparse accepts an unambiguous prefix of a long option.
     let mut matches = FLAGS
@@ -249,6 +298,13 @@ fn resolve_flag(flag: &str) -> std::result::Result<&'static str, &'static str> {
         return Err("参数缩写有歧义");
     }
     Ok(option)
+}
+
+fn positive_count(flag: &str, value: &std::ffi::OsStr) -> std::result::Result<NonZeroU64, String> {
+    value
+        .to_str()
+        .and_then(|value| value.parse().ok())
+        .ok_or_else(|| format!("argument {flag}: expected a positive integer"))
 }
 
 fn path_argument(value: OsString) -> PathBuf {

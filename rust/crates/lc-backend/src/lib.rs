@@ -15,7 +15,7 @@ mod transport;
 pub mod verification;
 
 pub use router::Router;
-pub use transport::serve;
+pub use transport::{serve, serve_with_meeting_repeats};
 
 #[derive(Clone, PartialEq, Serialize)]
 pub struct Request {
