@@ -1,4 +1,4 @@
-.ft-notes-sidebar { flex: 2 1 0; min-height: 0; margin: 12px 0 0 12px; font-size: 12px; color: var(--muted); }
+.ft-notes-sidebar { display: flex; flex-direction: column; flex: 2 1 0; min-height: 0; margin: 12px 0 0 12px; font-size: 12px; color: var(--muted); }
 .ft-notes-sidebar header { display: flex; align-items: center; gap: 2px; }
 .ft-notes-sidebar header > span:first-child { flex: 1; }
 .ft-notes-sidebar p { margin: 8px 0 0; line-height: 1.75; }
@@ -8,4 +8,53 @@
   border: 0; background: transparent; padding: 0; width: 32px;
 }
 .ui-button.ft-notes-summary-action { width: auto; padding: 0 8px; font-size: 12px; }
-.ui-button.ft-notes-schedule { height: 36px; }
+.ft-notes-schedule > .ui-button { height: 36px; }
+.ft-notes-schedule > .ui-flyout-content { width: 260px; padding: 16px; }
+.ft-notes-schedule-fields { display: grid; gap: 16px; }
+.ft-notes-schedule-fields strong { font-size: 16px; }
+.ft-notes-schedule-fields label { display: flex; align-items: center; gap: 8px; }
+.ft-notes-schedule-fields .ui-input { width: 76px; }
+.ft-notes-schedule-fields p, .ft-notes-save-hint { margin: 0; font-size: 12px; color: var(--muted); line-height: 1.6; }
+
+.ft-notes-tree, .ft-notes-tree ul, .ft-notes-dialog-list { margin: 0; padding: 0; list-style: none; }
+.ft-notes-tree, .ft-notes-dialog-list { min-height: 0; overflow: auto; }
+.ft-notes-tree ul { padding-inline-start: 20px; }
+.ui-button.ft-notes-tree-row {
+  justify-content: flex-start; width: 100%; min-height: 30px; padding: 4px 8px;
+  background: transparent; border: 0; font-size: 13px;
+}
+.ft-notes-tree-row span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ui-button.ft-notes-tree-row[aria-current="true"] { background: var(--selected); }
+.ui-button.ft-notes-tree-row:hover:enabled { background: var(--hover); }
+.ft-notes-sidebar > .ui-info-bar { flex-wrap: wrap; padding: 6px; margin: 4px 0; }
+
+.ui-modal.ft-notes-dialog { width: min(1048px, calc(100vw - 48px)); }
+.ft-notes-dialog-body { display: grid; gap: 10px; padding: 4px 24px 16px; }
+.ft-notes-dialog-columns { display: grid; grid-template-columns: minmax(150px, 210px) minmax(0, 1fr); gap: 20px; }
+.ft-notes-dialog-groups, .ft-notes-dialog-editor {
+  display: flex; flex-direction: column; gap: 10px; min-width: 0; min-height: 0;
+  height: clamp(280px, 52dvh, 580px);
+}
+.ft-notes-dialog-groups label { display: grid; gap: 6px; font-size: 13px; }
+.ft-notes-dialog-actions { display: flex; align-items: center; gap: 6px; }
+.ft-notes-dialog-actions .ui-icon-button, .ft-notes-delete > .ui-button { width: 32px; min-height: 32px; padding: 0; }
+.ft-notes-dialog-editor .ui-textarea, .ft-notes-preview {
+  flex: 1; min-height: 0; padding: 10px 12px; border-radius: 6px;
+}
+.ft-notes-dialog-editor .ui-textarea {
+  width: 100%; resize: none; background: var(--card); color: var(--text);
+  border: 1px solid var(--line); font: inherit; line-height: 1.6;
+}
+.ft-notes-preview { overflow: auto; background: var(--card); border: 1px solid var(--line); }
+.ft-notes-preview-toggle[aria-checked="true"] { background: var(--selected); }
+.ft-notes-delete .ui-flyout-content { width: 260px; right: auto; left: 0; }
+.ft-notes-delete p { margin: 0 0 12px; line-height: 1.6; overflow-wrap: anywhere; }
+.ft-notes-delete .ui-flyout-content > .ui-button { display: flex; margin-left: auto; }
+.ft-notes-dialog .ui-modal-footer { justify-content: flex-end; }
+.ft-notes-dialog .ui-modal-footer > button { min-width: 88px; }
+
+@media (max-width: 550px) {
+  .ft-notes-dialog-columns { grid-template-columns: minmax(0, 1fr); gap: 12px; }
+  .ft-notes-dialog-groups { height: auto; }
+  .ft-notes-dialog-list { max-height: 108px; }
+}
