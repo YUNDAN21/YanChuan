@@ -3,7 +3,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { Main } from '../App';
 import Caption from '../Caption';
 import { HistoryMeetingActions } from '../features/notes-export';
-import { applyEvent, initial, loadChat, loadHello, loadMeeting } from '../model';
+import { applyEvent, initial, loadChat, loadHello, loadMeeting, mergeSnapshot } from '../model';
 import type { BackendMethod, BackendParams, BackendResult } from '../protocol/client';
 import type { BackendEventEnvelope, BackendEventName, BackendPayloads, BackendSubscription } from '../protocol/events';
 import type { AudioSourceState, CaptionState, ChatConversation, ChatMessage, Configuration, DeviceInfo, Hello, MeetingData, MeetingItem, Snapshot, StartupInfo, SummaryEntry } from '../protocol/types';
@@ -89,18 +89,84 @@ export async function runChecks() {
     check(late.chat_preview === null && late.chat[0].status === status, '终态之后恢复了已结束的预览');
   }
   check(applyEvent(projectedChat, { seq: projectedChat.sequence + 1, type: 'disconnected', message: '已断开' }).chat_preview === null, '断开连接未清除预览');
+  const bulk = Array.from({ length: 1000 }, (_, index) => message(index + 1, 'completed', String(index + 1)));
+  const merged = loadChat(loadChat(model, { meeting_id: 'm1', messages: [bulk[999]] }), {
+    meeting_id: 'm1', messages: [...bulk, message(999, 'pending', ''), { ...bulk[0], request_id: 'foreign', text: '错配' }],
+  });
+  check(merged.chat.length === 1000 && merged.chat.every((m, i) => m.id === i + 1 && m.text === String(i + 1)), '问答初装与迟到更新丢失、错序或覆盖终态');
+  const loaded = loadMeeting(model, meeting('m1'));
+  const nextSummary = { ...summary, id: 1, meeting_id: 'm1' };
+  const appended = applyEvent(loaded, event(loaded.sequence + 1, 'summary.summary', nextSummary));
+  const repeated = applyEvent(appended, event(appended.sequence + 1, 'summary.summary', nextSummary));
+  const foreign = applyEvent(repeated, event(repeated.sequence + 1, 'summary.summary', { ...nextSummary, meeting_id: 'other', id: 2, first_entry: 2, last_entry: 2 }));
+  check(foreign.meeting?.summaries.length === 1 && foreign.meeting.metadata.summary_cursor === 1 && foreign.meeting.entries === loaded.meeting?.entries, '连续总结重复写入或跨会议覆盖');
+  results.push('千条问答乱序合并与总结增量的重复、跨会话隔离');
   const switched = loadMeeting(projectedChat, meeting('other'));
   check(switched.chat_preview === null && switched.chat_context.revision === 0 && switched.chat.length === 0 && switched.chat_activity === '', '切换会议未清除旧问答状态');
   results.push('问答上下文修订、预览恢复、会议和请求过滤、四种终态及断开清理');
   const captionModel: Parameters<typeof compact>[0] = { configuration: { appearance: 'dark', captions: { enabled: true, display_mode: 'bilingual', target_language: 'en' } }, translation_units: [{ key: 'u1', text: '修订原文', source_language: 'zh', pending: false, start_seconds: 0 }], translations: [{ key: 'u1', source_text: '旧原文', target_language: 'en', state: 'ready', text: 'stale', pending: false, start_seconds: 0, generation: 1, error: '' }] };
-  check(compact(captionModel)?.join('|') === '修订原文|翻译中…', '字幕显示了修订前的译文');
+  check(compact(captionModel)?.join('|') === '修订原文|未提交翻译', '字幕显示了修订前的译文');
   captionModel.configuration.captions.display_mode = 'translated';
-  check(compact(captionModel)?.join('|') === '翻译中…', '仅译文模式回退了原文');
+  check(compact(captionModel)?.join('|') === '未提交翻译', '仅译文模式回退了原文');
   captionModel.translations[0].source_text = '修订原文'; captionModel.translations[0].target_language = 'ja';
-  check(compact(captionModel)?.join('|') === '翻译中…', '切换语言显示了旧结果');
+  check(compact(captionModel)?.join('|') === '未提交翻译', '切换语言显示了旧结果');
+  captionModel.translations[0].target_language = 'en';
+  for (const [state, label] of [['queued', '等待翻译'], ['running', '翻译中…'], ['error', '翻译失败'], ['skipped', '已跳过']]) {
+    captionModel.translations[0].state = state;
+    check(compact(captionModel)?.join('') === label, '字幕翻译进度不符 ' + state);
+  }
+  captionModel.translations[0].state = 'ready';
+  check(compact({ ...captionModel, translations: [], translation_state: '请为字幕翻译选择 HTTP API 配置' })?.join('') === '翻译服务不可用', '没有端点却显示翻译中');
   const groups = meetingGroups([{ directory: 'm1', title: 'HELLO', status: 'ended', started_at: '2026-12-08T23:30:00Z', ended_at: '2026-12-08T23:40:00Z' }], 'hello', 'M1', false, new Date('2026-12-09T01:00:00Z'));
   check(groups[0]?.key === '今天' && groups[0].rows[0].detail === '07:30 · 10 分钟' && groups[0].rows[0].current, '会议分组、搜索或时间投影不一致');
   results.push('译文修订、语言切换、仅译文占位和 UTC+8 会议分组');
+
+  const pendingUnit = { ...captionModel.translation_units[0], key: 'pending:0', pending: true };
+  const pendingResult = { ...captionModel.translations[0], key: pendingUnit.key, pending: true, target_language: 'en', text: '初译' };
+  let captions = loadHello(initial, hello());
+  captions = { ...captions, configuration: { ...captions.configuration, captions: captionModel.configuration.captions } };
+  captions = applyEvent(captions, event(1, 'translation.units', { removed: [], units: [pendingUnit] }));
+  captions = applyEvent(captions, event(2, 'translation', pendingResult));
+  captions = applyEvent(captions, event(3, 'translation', { ...pendingResult, generation: 2, text: '修订译文' }));
+  captions = applyEvent(captions, event(4, 'translation', pendingResult));
+  check(compact(captions)?.join('') === '修订译文', '旧代次译文覆盖了修订');
+  captions = applyEvent(captions, event(5, 'translation.units', { removed: [pendingUnit.key], units: [] }));
+  captions = applyEvent(captions, event(6, 'translation.units', { removed: [], units: [pendingUnit] }));
+  check(compact(captions)?.join('') === '未提交翻译', '复用暂定键时重现已删除的译文');
+  captions = applyEvent(captions, event(7, 'translation.units', { removed: [pendingUnit.key], units: [{ ...pendingUnit, key: '1:1:0', pending: false }] }));
+  captions = applyEvent(captions, event(8, 'translation', { ...pendingResult, key: '1:1:0', pending: false, text: '确认' }));
+  check(compact(captions)?.join('') === '确认' && captions.translation_units.length === 1, '暂定转确认后遗漏或重复');
+  const confirmedResult = captions.translations[0];
+  captions = applyEvent(captions, event(9, 'translation.reset', 3));
+  captions = mergeSnapshot(captions, { ...hello().snapshot, translation_units: captions.translation_units, translations: [] });
+  captions = applyEvent(captions, event(10, 'translation', { ...confirmedResult, generation: 2 }));
+  check(!captions.translations.length, '刷新快照后接收了旧配置的迟到结果');
+  captions = applyEvent(captions, event(11, 'translation.progress', { ...confirmedResult, generation: 3, text: '', state: 'queued' }));
+  check(compact(captions)?.join('') === '等待翻译', '新配置的任务未显示排队状态');
+  captions = applyEvent(captions, event(12, 'translation.progress', { ...confirmedResult, generation: 3, text: '', state: 'running' }));
+  check(compact(captions)?.join('') === '翻译中…', '执行中的翻译没有更新');
+  captions = applyEvent(captions, event(13, 'translation.paused', 4));
+  captions = applyEvent(captions, event(14, 'translation', { ...confirmedResult, generation: 3 }));
+  check(!captions.translations.length, '关窗后旧请求仍在显示');
+  captions = applyEvent(captions, event(15, 'meeting.loaded', meeting('other'), 's3'));
+  check(!captions.translations.length && !captions.translation_units.length, '新会话载入时短暂沿用旧译文');
+  results.push('字幕代次、暂定键复用、确认和会话交接');
+
+  let file = loadHello(initial, hello());
+  const metadata = { ...file.meeting!.metadata, status: 'stopped', file_progress: { processed_ms: 20125, total_ms: 65000 } };
+  file = applyEvent(file, event(1, 'meeting.status', metadata, 'retired'));
+  check(!file.meeting!.metadata.file_progress, '迟到的文件状态写入了当前会议');
+  file = applyEvent(file, event(2, 'meeting.status', metadata));
+  const detail = meetingGroups([{ ...metadata, directory: 'm1' }], '', 'm1', false)[0].rows[0].detail;
+  check(file.meeting!.metadata.status === 'stopped' && detail === '已停止 · 00:00:20.125', '文件历史未显示停止位置');
+  file = applyEvent(file, event(3, 'capture.warning', '音频不连续'));
+  file = applyEvent(file, event(4, 'capture.warning', '音频不连续'));
+  file = applyEvent(file, event(5, 'capture.warning', '缓存不可写'));
+  file = applyEvent(file, event(6, 'capture.warning', '其他会话', 'retired'));
+  check(file.captureWarnings?.join('|') === '音频不连续|缓存不可写', '采集警告重复、遗漏或串会');
+  check(!applyEvent(file, event(7, 'captions.reset', null, 's2')).captureWarnings?.length, '新会话保留了旧警告');
+  check(!loadMeeting(file, meeting('other')).captureWarnings?.length, '打开历史会议保留了上一场采集警告');
+  results.push('文件停止位置、采集警告去重和会话隔离');
 
   let receive: (value: BackendEventEnvelope) => void = () => {};
   const order: string[] = [];
@@ -236,6 +302,36 @@ export async function runChecks() {
 
   state.dispose(); check(order.includes('unlisten'), '监听未释放');
   results.push('异步聊天与总结快照的会议切换保护');
+
+  let failList = true, listReads = 0;
+  const listItem = { ...meeting('m1').metadata, directory: 'm1', title: '改名后' };
+  const historyState = new DesktopState('light', {
+    ...client,
+    async backend_subscribe() { return { hello: hello(), connected: true, events: [] }; },
+    async backend_call<M extends BackendMethod>(method: M, ..._args: {} extends BackendParams<M> ? [BackendParams<M>?] : [BackendParams<M>]) {
+      if (method === 'meetings.list') {
+        listReads++;
+        if (failList) throw new Error('目录读取失败');
+        return [listItem] as BackendResult<M>;
+      }
+      return { meeting_id: 'm1', messages: [] } as BackendResult<M>;
+    },
+  });
+  await historyState.start();
+  check(!historyState.value.meetingsReady && historyState.value.meetingsError, '目录失败被当作空列表');
+  failList = false;
+  await historyState.refreshMeetings();
+  failList = true;
+  await historyState.refreshMeetings();
+  check(historyState.value.meetings[0] === listItem && historyState.value.meetingsError, '刷新失败清空了已有历史');
+  receive(event(1, 'summary.export', '写入失败'));
+  failList = false;
+  receive(event(2, 'summary.export', ''));
+  await Promise.resolve();
+  check(listReads === 4 && historyState.value.meetingsReady && !historyState.value.meetingsError &&
+    historyState.value.meeting?.metadata.id === 'm1' && !historyState.value.meeting.export_error, '修复后未刷新历史或切换了当前会议');
+  historyState.dispose();
+  results.push('目录失败保留列表，导出恢复后刷新并保留当前选择');
 
   const openReplies = [deferred<MeetingData>(), deferred<MeetingData>(), deferred<MeetingData>()];
   const openChatReply = deferred<ChatConversation>();
@@ -402,7 +498,7 @@ async function checkMeetingProfile() {
     check(state.value.captions === captionsBefore, '待定字幕更新复制了整段确认字幕历史');
     profile.pushCaption(4);
     check(state.value.captions.length === 1 && state.value.meeting?.entries.length === 1, '确认字幕或语义原文未投影');
-    await call('session.stop');
+    await call('session.stop', { session_id: state.value.session_id });
     check(!state.value.active && !state.value.preparation && state.value.finishedSession === state.value.session_id &&
       state.value.state === 'ended' && !state.value.pending, '会议结束后仍残留录制、准备或待定字幕状态');
     const { backend } = profile.counts();
@@ -420,6 +516,19 @@ async function checkBrowserMock() {
     const caption = createBrowserMock(new URLSearchParams('captions'), captionChannel);
     const call = <T>(method: BackendMethod, params = {}) => main.invoke<T>('backend_call', { method, params });
     const projectedCaption = deferred<CaptionState | null>();
+    const opened = deferred<boolean>(), closed = deferred<boolean>();
+    check(!(await main.invoke<{ visible: boolean }>('captions_visibility', {})).visible, '字幕窗初始状态应为隐藏');
+    await main.listen<{ visible: boolean }>('caption-visibility', value => {
+      if (value.visible) opened.resolve(true);
+      else closed.resolve(true);
+    });
+    const visibilityTimer = setTimeout(() => { opened.resolve(false); closed.resolve(false); }, 1500);
+    try {
+      await caption.invoke('captions_state', {});
+      check(await opened.promise, '首次显示未请求主窗同步');
+      captionChannel.postMessage({ name: 'caption-state.closed' });
+      check(await closed.promise, '关闭后未停止主窗同步');
+    } finally { clearTimeout(visibilityTimer); }
     const captionSettings = { enabled: false, display_mode: 'original', target_language: 'ja', api_profile_id: null };
     const configEvents: Configuration[] = [];
     await caption.listen<CaptionState>('caption-state', value => {

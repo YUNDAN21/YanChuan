@@ -28,6 +28,12 @@ impl AudioDecoder {
         }
     }
 
+    /// Read the declared duration using the same header checks as decoding.
+    pub fn duration_seconds(&self, source: AudioSource<'_>) -> Result<f64> {
+        let windows = self.open(source, 1.0)?;
+        Ok(windows.frames as f64 / f64::from(windows.rate))
+    }
+
     /// Lazily read and resample one window at a time. Borrowed sources stay open.
     pub fn chunks<'a>(&'a self, source: AudioSource<'a>, chunk_seconds: f64) -> AudioChunks<'a> {
         let mut source = Some(source);

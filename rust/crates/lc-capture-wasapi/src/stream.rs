@@ -326,7 +326,7 @@ impl<D: CaptureDriver> Capture<D> {
                                 })?
                                 == CallbackControl::Stop
                             {
-                                self.stop()?;
+                                self.stop(callback)?;
                             }
                             continue;
                         }
@@ -346,7 +346,7 @@ impl<D: CaptureDriver> Capture<D> {
                     let _ = reply.send(self.start());
                 }
                 Command::Halt(reply) => {
-                    let result = self.stop();
+                    let result = self.stop(callback);
                     let stopped = result.is_ok();
                     let _ = reply.send(result);
                     if !stopped {
@@ -354,7 +354,7 @@ impl<D: CaptureDriver> Capture<D> {
                     }
                 }
                 Command::Close(reply) => {
-                    let _ = reply.send(self.stop());
+                    let _ = reply.send(self.stop(callback));
                     return Ok(());
                 }
             }
@@ -369,11 +369,11 @@ impl<D: CaptureDriver> Capture<D> {
         Ok(())
     }
 
-    fn stop(&mut self) -> io::Result<()> {
+    fn stop(&mut self, callback: &InputCallback) -> io::Result<()> {
         if self.running {
             self.driver.stop()?;
             self.running = false;
-            self.blocks.clear();
+            self.blocks.flush(|event| dispatch(callback, event))?;
             self.driver.reset()?;
         }
         Ok(())

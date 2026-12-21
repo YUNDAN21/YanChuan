@@ -604,6 +604,98 @@ fn python_store_wav_and_sqlite_master_match_disk_bytes() {
 }
 
 #[test]
+fn test_list_reads_committed_metadata_even_when_exports_fail_or_are_missing() {
+    let root = TestDir::new();
+    let store = MeetingStore::create(root.path(), "旧名").unwrap();
+    let directory = store.directory();
+    let json = directory.join("meeting.json");
+    let original = fs::read(&json).unwrap();
+    let entry = store.append("1", 0.0, 1.0, "已保存").unwrap().unwrap();
+    for name in ["transcript.md", "summaries.md", "meeting.json"] {
+        let barrier = directory.join(format!("{name}.tmp"));
+        fs::create_dir(&barrier).unwrap();
+        let title = format!("新名 {name}");
+        let metadata = store.rename(&title).unwrap();
+        assert_eq!(store.export_error(), EXPORT_ERROR);
+        let listed = list_meetings(root.path()).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, metadata.id);
+        assert_eq!(listed[0].title, title);
+        assert_eq!(store.entries(0, None).unwrap(), [entry.clone()]);
+        fs::remove_dir(&barrier).unwrap();
+        assert!(store.retry_export());
+    }
+    store.save_summary(&[entry], "总结", "fixture").unwrap();
+    store.set_status("ended", true).unwrap();
+    let saved = store.metadata().unwrap();
+    store.close().unwrap();
+    for data in [None, Some(b"broken".as_slice()), Some(original.as_slice())] {
+        if let Some(bytes) = data {
+            fs::write(&json, bytes).unwrap();
+        } else {
+            fs::remove_file(&json).unwrap();
+        }
+        let items = list_meetings(root.path()).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].title, saved.title);
+        assert_eq!(items[0].summary_cursor, 1);
+        assert_eq!(items[0].ended_at, saved.ended_at);
+        assert_eq!(items[0].status, "ended");
+        assert_eq!(fs::read(&json).ok().as_deref(), data);
+    }
+}
+
+#[test]
+fn test_list_cache_follows_wal_rename_checkpoint_and_replacement() {
+    let root = TestDir::new();
+    let store = MeetingStore::create(root.path(), "初始").unwrap();
+    store.close().unwrap();
+    let mut cache = lc_meetings::store::MeetingListCache::default();
+    for _ in 0..2 {
+        assert_eq!(cache.list(root.path()).unwrap()[0].title, "初始");
+    }
+    let live = MeetingStore::open(store.directory()).unwrap();
+    let barrier = store.directory().join("meeting.json.tmp");
+    fs::create_dir(&barrier).unwrap();
+    for title in ["改名", "再改"] {
+        live.rename(title).unwrap();
+        assert_eq!(live.export_error(), EXPORT_ERROR);
+        assert_eq!(cache.list(root.path()).unwrap()[0].title, title);
+        cache.invalidate(live.directory());
+        assert_eq!(cache.list(root.path()).unwrap()[0].title, title);
+    }
+    live.close().unwrap();
+    assert_eq!(cache.list(root.path()).unwrap()[0].title, "再改");
+    fs::write(store.directory().join("meeting.sqlite3"), "broken").unwrap();
+    assert!(cache.list(root.path()).unwrap().is_empty());
+}
+
+#[test]
+fn test_list_isolates_bad_database_without_requiring_body_tables() {
+    let root = TestDir::new();
+    let missing = root.path().join("missing");
+    assert!(list_meetings(&missing).unwrap().is_empty());
+    fs::write(&missing, "not a directory").unwrap();
+    assert!(list_meetings(&missing).is_err());
+    let store = MeetingStore::create(root.path(), "元数据").unwrap();
+    store.close().unwrap();
+    let db = Connection::open(store.directory().join("meeting.sqlite3")).unwrap();
+    db.execute_batch("DROP TABLE transcript; DROP TABLE summary; DROP TABLE summary_error;")
+        .unwrap();
+    let bad = root.path().join("bad");
+    fs::create_dir(&bad).unwrap();
+    fs::write(bad.join("meeting.sqlite3"), b"bad database").unwrap();
+    fs::copy(
+        store.directory().join("meeting.json"),
+        bad.join("meeting.json"),
+    )
+    .unwrap();
+    let meetings = list_meetings(root.path()).unwrap();
+    assert_eq!(meetings.len(), 1);
+    assert_eq!(meetings[0].directory, store.directory());
+}
+
+#[test]
 fn test_list_skips_malformed_exports_and_keeps_descending_directory_order() {
     let root = TestDir::new();
     let first = MeetingStore::create(root.path(), "甲").unwrap();

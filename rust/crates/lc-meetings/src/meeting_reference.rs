@@ -12,7 +12,7 @@ pub struct ReferenceChunk {
     pub text: String,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct MeetingReference {
     pub meeting_id: String,
     pub title: String,
@@ -23,7 +23,20 @@ pub struct MeetingReference {
 
 impl MeetingReference {
     pub fn new(meeting_id: &str, title: &str, entries: &[TranscriptEntry]) -> Self {
-        let mut chunks = Vec::new();
+        let mut reference = Self {
+            meeting_id: meeting_id.into(),
+            title: title.into(),
+            through_entry: 0,
+            source_tokens: 0,
+            chunks: Vec::new(),
+        };
+        reference.extend(entries);
+        reference
+    }
+
+    pub(crate) fn extend(&mut self, entries: &[TranscriptEntry]) {
+        let chunks = &mut self.chunks;
+        let start = chunks.len();
         for entry in entries {
             let chars: Vec<_> = entry.text.chars().collect();
             for part in chars.chunks(600) {
@@ -36,16 +49,13 @@ impl MeetingReference {
                 });
             }
         }
-        Self {
-            meeting_id: meeting_id.into(),
-            title: title.into(),
-            through_entry: entries.last().map_or(0, |e| e.id),
-            source_tokens: chunks
-                .iter()
-                .map(|c| crate::chat_context::text_tokens(&c.text))
-                .sum(),
-            chunks,
+        if let Some(last) = entries.last() {
+            self.through_entry = last.id;
         }
+        self.source_tokens += chunks[start..]
+            .iter()
+            .map(|c| crate::chat_context::text_tokens(&c.text))
+            .sum::<usize>();
     }
 
     pub fn overview(&self) -> String {

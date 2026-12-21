@@ -9,8 +9,8 @@ mod spool;
 mod wasapi;
 
 pub use host::{
-    AudioHost, AudioInput, CallbackControl, Clock, Device, DeviceKind, InputCallback, InputEvent,
-    MonotonicClock,
+    AudioHost, AudioInput, CallbackControl, Clock, Device, DeviceKind, INPUT_TAIL, InputCallback,
+    InputEvent, MonotonicClock,
 };
 pub use mixer::{CapturedBlock, mix_samples, overlapping};
 pub use protocols::{

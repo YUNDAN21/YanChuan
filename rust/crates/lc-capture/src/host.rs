@@ -18,6 +18,9 @@ pub struct Device {
     pub channels: u16,
 }
 
+/// A final partial callback delivered synchronously while the input stops.
+pub const INPUT_TAIL: u32 = 1 << 31;
+
 pub enum InputEvent<'a> {
     Pcm {
         interleaved: &'a [f32],

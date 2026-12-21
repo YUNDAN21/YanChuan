@@ -109,7 +109,7 @@ export async function runChecks() {
     question: '跨会议保留的草稿', setQuestion: () => {}, sendingQuestion: false, setSendingQuestion: () => {},
   }));
 
-  await call('chat.send', { question: '第一场会议的问题' });
+  await call('chat.send', { meeting_id: id, question: '第一场会议的问题' });
   timers.shift()?.();
   const preview = state.chat_preview;
   check(preview && markup().includes(preview.text) && markup().includes('停止回答'), '等待回复时缺少预览或停止按钮');
@@ -130,18 +130,18 @@ export async function runChecks() {
   await open('A');
   check(state.chat[1]?.status === 'completed' && !state.chat_preview && markup().includes('加入笔记'), '原会议未恢复已完成的回答');
 
-  const cancelled = await call('chat.send', { question: '稍后停止' });
+  const cancelled = await call('chat.send', { meeting_id: id, question: '稍后停止' });
   timers.shift()?.();
-  check(await call('chat.cancel', { request_id: cancelled.request_id }), '无法停止当前请求');
+  check(await call('chat.cancel', { meeting_id: id, request_id: cancelled.request_id }), '无法停止当前请求');
   settle();
   const cancelledAnswer = state.chat.find(item => item.request_id === cancelled.request_id && item.role === 'assistant');
   check(cancelledAnswer?.status === 'cancelled' && !state.chat_preview && markup().includes('重新提问'), '取消后仍写入回复或无法重试');
   const retried = retryQuestion(state.chat, cancelled.request_id);
   check(retried === '稍后停止' && !answerState(cancelledAnswer).includes('请求 ID'), '取消文案或原问题归属不一致');
-  const retry = await call('chat.send', { question: retried });
+  const retry = await call('chat.send', { meeting_id: id, question: retried });
   settle();
   check(retry.request_id !== cancelled.request_id && state.chat.some(item => item.request_id === retry.request_id && item.role === 'assistant' && item.status === 'completed'), '重试未创建新的问答');
-  const failed = await call('chat.send', { question: '#失败' });
+  const failed = await call('chat.send', { meeting_id: id, question: '#失败' });
   settle();
   check(!state.chat_preview && markup().includes(`请求 ID ${failed.request_id}`), '失败回复仍显示预览或缺少请求 ID');
   const interrupted = { ...cancelledAnswer, status: 'interrupted', error: '已中断' };
@@ -153,7 +153,7 @@ export async function runChecks() {
     && !isSendShortcut({ ...enter, ctrlKey: true, nativeEvent: { isComposing: true } }), 'Ctrl + Enter、换行或输入法事件处理不一致');
 
   await expectFailure(() => call('chat.compress', { meeting_id: 'A' }), '问答轮数不足时仍可压缩');
-  await call('chat.send', { question: '第三轮成功' }); settle();
+  await call('chat.send', { meeting_id: id, question: '第三轮成功' }); settle();
   await call('chat.configure', { context_tokens: 8192 });
   await call('chat.configure', { api_profile_id: 'fixture', model: 'fixture-chat', reasoning_effort: 'high' });
   check(markup().includes('fixture-chat · 高'), '应用的问答模型与思考强度没有更新按钮');
@@ -161,14 +161,14 @@ export async function runChecks() {
   await call('chat.compress', { meeting_id: 'A' }); settle();
   const saved = state.chat_context;
   check(saved.through_message > 0 && saved.summary && contextNotice(saved) === '早期聊天已压缩，原记录保留', '成功压缩没有推进检查点');
-  await call('chat.send', { question: '#压缩失败' }); settle();
+  await call('chat.send', { meeting_id: id, question: '#压缩失败' }); settle();
   const compression = await call('chat.compress', { meeting_id: 'A' }); settle();
   const failedContext = state.chat_context;
   check(compression.request_id === failedContext.request_id && failedContext.status === 'failed'
     && failedContext.through_message === saved.through_message && failedContext.summary === saved.summary
     && contextNotice(failedContext) === '模拟压缩聊天历史失败', '压缩失败替换了摘要或推进检查点');
   const cancelling = await call('chat.compress', { meeting_id: 'A' });
-  await call('chat.cancel', { request_id: cancelling.request_id }); settle();
+  await call('chat.cancel', { meeting_id: id, request_id: cancelling.request_id }); settle();
   const stopped = state.chat_context;
   check(stopped.status === 'cancelled' && stopped.through_message === saved.through_message && stopped.summary === saved.summary, '取消压缩仍推进了检查点');
   const messageCount = state.chat.length;

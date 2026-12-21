@@ -6,7 +6,7 @@ use std::thread;
 use std::time::Duration;
 
 use lc_asr_core::{AsrError, AudioData, Result};
-use lc_pycompat::round_ndigits;
+use lc_pycompat::round_half_even_i64;
 use parking_lot::{Condvar, Mutex};
 
 use crate::protocols::{SourceCompletion, no_capture};
@@ -19,7 +19,10 @@ use crate::{
 const DEVICE_TIMEOUT: Duration = Duration::from_secs(12);
 const OWNER_INTERVAL: Duration = Duration::from_millis(50);
 const INPUTS: [DeviceKind; 2] = [DeviceKind::Microphone, DeviceKind::System];
-const OVERFLOW: &str = "设备录音缓冲曾溢出，可能存在少量丢帧。";
+const OVERFLOW: &str = "设备音频不连续，可能发生缓冲溢出或丢帧。";
+const TAIL_LOST: &str = "停流或切换音源时部分尾帧未能写入，末尾音频可能不完整。";
+const CACHE_FAILED: &str = "临时音频缓存读写失败，超出内存缓冲的音频可能无法补读。";
+const IDLE_STOP: &str = "识别长时间未响应，录音已自动停止，请核对末尾内容。";
 const ENDING: &str = "录音正在结束";
 
 static OWNED: Mutex<bool> = Mutex::new(false);
@@ -138,6 +141,14 @@ struct State {
     requests: VecDeque<(Source, SourceCompletion)>,
 }
 
+impl State {
+    fn warn(&mut self, message: &str) {
+        if !self.warnings.iter().any(|item| item == message) {
+            self.warnings.push(message.to_owned());
+        }
+    }
+}
+
 enum Failure {
     Device(String),
     Domain(AsrError),
@@ -167,7 +178,7 @@ impl From<AsrError> for Failure {
 enum Route {
     Pending,
     Active(f64),
-    Retired,
+    Retired { since: f64, until: f64 },
     Failed(String),
 }
 
@@ -312,7 +323,7 @@ impl Recording {
         CaptureStatus {
             state: status,
             source: Some(state.source.as_str().into()),
-            duration_seconds: round_ndigits(self.inner.duration(&state), 2),
+            duration_seconds: self.inner.duration(&state),
             limit_seconds: self.inner.options.limit_seconds,
             buffer_seconds: Some(self.inner.options.buffer_seconds),
             buffered_blocks: state.tracks.iter().map(VecDeque::len).sum(),
@@ -321,7 +332,17 @@ impl Recording {
     }
 
     pub fn warnings(&self) -> Vec<String> {
-        self.inner.state.lock().warnings.clone()
+        let mut warnings = self.inner.state.lock().warnings.clone();
+        if self
+            .inner
+            .options
+            .backlog
+            .as_ref()
+            .is_some_and(|spool| spool.failed())
+        {
+            warnings.push(CACHE_FAILED.into());
+        }
+        warnings
     }
 
     pub fn request_stop(&self) {
@@ -382,14 +403,16 @@ impl Recording {
     pub fn window(&self, start: f64, end: f64) -> Result<AudioData> {
         let duration = self.inner.duration(&self.inner.state.lock());
         let earliest = (duration - self.inner.options.buffer_seconds + 0.1).max(0.0);
-        if start < earliest {
+        if round_half_even_i64(start * 16000.0) < round_half_even_i64(earliest * 16000.0) {
             if let Some(sink) = self.inner.sink()
-                && end <= sink.duration() + 0.01
+                && end <= sink.duration() + 1e-9
             {
-                return AudioData::from_pcm16k(
-                    sink.samples(start, end.min(sink.duration()))?,
-                    None,
-                );
+                let samples = sink.samples(start, end)?;
+                if samples.len() as i64
+                    == round_half_even_i64(end * 16000.0) - round_half_even_i64(start * 16000.0)
+                {
+                    return AudioData::from_pcm16k(samples, None);
+                }
             }
             return Err(AsrError::new(
                 "capture_backlog",
@@ -422,6 +445,30 @@ impl Drop for Recording {
 }
 
 impl Capture for Recording {
+    fn warnings(&self) -> Vec<String> {
+        Recording::warnings(self)
+    }
+
+    fn backlog_end(&self) -> f64 {
+        self.inner.sink().map_or(0.0, AudioSink::duration)
+    }
+
+    fn consumed_through(&self, seconds: f64) {
+        if let Some(spool) = &self.inner.options.backlog {
+            spool.release_before((seconds - crate::BACKLOG_MARGIN_SECONDS).max(0.0));
+        }
+    }
+
+    fn interruption(&self) -> Option<AsrError> {
+        self.inner
+            .state
+            .lock()
+            .warnings
+            .iter()
+            .any(|item| item == IDLE_STOP)
+            .then(|| AsrError::new("capture_failed", IDLE_STOP))
+    }
+
     fn start(&self) -> Result<()> {
         self.start()
     }
@@ -477,13 +524,14 @@ impl RecordingInner {
     }
 
     fn duration(&self, state: &State) -> f64 {
-        if state.done {
+        let duration = if state.done {
             state.duration
         } else {
-            state
-                .started
-                .map_or(0.0, |started| (self.clock.now() - started).max(0.0))
-        }
+            state.started.map_or(0.0, |started| {
+                (state.stop_at.unwrap_or_else(|| self.clock.now()) - started).max(0.0)
+            })
+        };
+        round_half_even_i64(duration * 16000.0) as f64 / 16000.0
     }
 
     fn open_input(self: &Arc<Self>, devices: &[Device], kind: DeviceKind) -> io::Result<Entry> {
@@ -539,7 +587,7 @@ impl RecordingInner {
                 state.stopping = true;
                 self.changed.notify_all();
             }
-            Route::Retired | Route::Failed(_) => {}
+            Route::Retired { .. } | Route::Failed(_) => {}
         }
     }
 
@@ -551,13 +599,7 @@ impl RecordingInner {
         channels: u16,
         event: InputEvent<'_>,
     ) -> CallbackControl {
-        let started = {
-            let state = self.state.lock();
-            if state.stopping {
-                return CallbackControl::Stop;
-            }
-            state.started
-        };
+        let started = self.state.lock().started;
         let InputEvent::Pcm {
             interleaved,
             frames,
@@ -595,25 +637,57 @@ impl RecordingInner {
             None
         };
         let mut state = self.state.lock();
-        if let Some((offset, samples)) = prepared
-            && !state.stopping
-            && let Route::Active(since) = *route.lock()
-            && self
+        let tail = flags & crate::INPUT_TAIL != 0;
+        if flags & !crate::INPUT_TAIL != 0 {
+            state.warn(OVERFLOW);
+        }
+        if state.done || state.stopping && !tail {
+            if !state.done {
+                state.warn(TAIL_LOST);
+            }
+            return CallbackControl::Stop;
+        }
+        if let Some((mut offset, samples)) = prepared {
+            let (since, until) = match *route.lock() {
+                Route::Active(since) => (since, state.stopping.then_some(state.duration)),
+                Route::Retired { since, until } if tail => (since, Some(until)),
+                _ => return CallbackControl::Continue,
+            };
+            let index = usize::from(kind == DeviceKind::System);
+            if let Some(until) = until {
+                // Halt callbacks run after the stop/switch request. Never extend
+                // the session or overlap data already delivered by this input.
+                offset = until - frames as f64 / f64::from(rate);
+                let floor = state.tracks[index]
+                    .back()
+                    .map_or(since, |block| since.max(block.end_seconds()));
+                let trim = round_half_even_i64((floor - offset) * f64::from(rate)).max(0) as usize;
+                if trim > 0 {
+                    state.warn(TAIL_LOST);
+                }
+                if trim < samples.len() {
+                    let start = offset + trim as f64 / f64::from(rate);
+                    state.tracks[index].push_back(Arc::new(CapturedBlock::new(
+                        start,
+                        rate,
+                        samples[trim..].to_vec(),
+                    )));
+                }
+            } else if self
                 .options
                 .limit_seconds
                 .is_none_or(|limit| offset < limit)
-        {
-            let trim = ((since - offset) * f64::from(rate)).ceil().max(0.0) as usize;
-            if trim < samples.len() {
-                let block_offset = offset + trim as f64 / f64::from(rate);
-                let index = usize::from(kind == DeviceKind::System);
-                let block = CapturedBlock::new(block_offset, rate, samples[trim..].to_vec());
-                state.tracks[index].push_back(Arc::new(block));
-                self.prune(&mut state, block_offset);
+            {
+                // The callback and switch clocks can differ by a fraction of a
+                // sample even at the same boundary. Match tail and mixer rounding.
+                let trim = round_half_even_i64((since - offset) * f64::from(rate)).max(0) as usize;
+                if trim < samples.len() {
+                    let block_offset = (offset + trim as f64 / f64::from(rate)).max(since);
+                    let block = CapturedBlock::new(block_offset, rate, samples[trim..].to_vec());
+                    state.tracks[index].push_back(Arc::new(block));
+                    self.prune(&mut state, block_offset);
+                }
             }
-        }
-        if flags != 0 && !state.warnings.iter().any(|warning| warning == OVERFLOW) {
-            state.warnings.push(OVERFLOW.into());
         }
         CallbackControl::Continue
     }
@@ -654,14 +728,25 @@ impl RecordingInner {
             if source.includes(entry.kind) {
                 streams.push(entry);
             } else {
-                *entry.route.lock() = Route::Retired;
+                let mut route = entry.route.lock();
+                if let Route::Active(since) = *route {
+                    *route = Route::Retired {
+                        since,
+                        until: boundary,
+                    };
+                }
+                drop(route);
                 removed.push(entry);
             }
         }
         streams.extend(added);
         state.source = source;
         drop(state);
-        drop(removed);
+        for mut entry in removed {
+            if entry.stop().is_err() {
+                self.state.lock().warn(TAIL_LOST);
+            }
+        }
         Ok(())
     }
 
@@ -821,7 +906,7 @@ impl RecordingInner {
             }
             let mut state = self.state.lock();
             if self.clock.now() - state.heartbeat > self.options.idle_seconds {
-                state.warnings.push("客户端失联，录音已自动停止。".into());
+                state.warn(IDLE_STOP);
                 break;
             }
         }

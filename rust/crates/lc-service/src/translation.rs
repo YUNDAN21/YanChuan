@@ -35,11 +35,19 @@ pub struct CaptionTranslation {
     worker: Mutex<Option<Arc<TranslationWorker>>>,
     observer: Arc<TranslationObserver>,
     options: TranslationWorkerOptions,
+    report_running: bool,
 }
 
 impl CaptionTranslation {
     pub fn new(observer: Arc<TranslationObserver>) -> Self {
         Self::with_options(observer, TranslationWorkerOptions::default())
+    }
+
+    pub(crate) fn reporting_progress(observer: Arc<TranslationObserver>) -> Self {
+        Self {
+            report_running: true,
+            ..Self::new(observer)
+        }
     }
 
     pub fn with_options(
@@ -50,6 +58,7 @@ impl CaptionTranslation {
             worker: Mutex::new(None),
             observer,
             options,
+            report_running: false,
         }
     }
 
@@ -75,8 +84,14 @@ impl CaptionTranslation {
                 clock: self.options.clock.clone(),
             };
             *worker = Some(Arc::new(
-                TranslationWorker::new(translator, target_language, self.observer.clone(), options)
-                    .map_err(ServiceError::request_failed)?,
+                TranslationWorker::with_progress(
+                    translator,
+                    target_language,
+                    self.observer.clone(),
+                    options,
+                    self.report_running,
+                )
+                .map_err(ServiceError::request_failed)?,
             ));
             Ok(Some(0))
         } else {
@@ -123,6 +138,13 @@ impl CaptionTranslation {
         }
     }
 
+    pub(crate) fn enqueue(
+        &self,
+        unit: TranslationUnit,
+    ) -> Option<(TranslationResult, Option<TranslationResult>)> {
+        self.worker.lock().as_ref()?.enqueue(unit)
+    }
+
     pub fn generation(&self) -> Option<i64> {
         self.worker
             .lock()
@@ -146,8 +168,7 @@ struct Fingerprint {
     profile: Option<ApiProfile>,
 }
 
-/// State owned by the service's state lock. All submission is performed after
-/// releasing that lock, since the worker may report an eviction synchronously.
+/// State owned by the service's state lock.
 pub struct CaptionTranslationState {
     pub source_language: String,
     pub units: Vec<TranslationUnit>,
@@ -156,6 +177,7 @@ pub struct CaptionTranslationState {
     fingerprint: Option<Fingerprint>,
     watched: bool,
     available: bool,
+    pending_revision: u64,
 }
 
 impl Default for CaptionTranslationState {
@@ -168,6 +190,7 @@ impl Default for CaptionTranslationState {
             fingerprint: None,
             watched: false,
             available: false,
+            pending_revision: 0,
         }
     }
 }
@@ -184,8 +207,16 @@ impl CaptionTranslationState {
         self.source_language = source_language.to_owned();
         self.units.clear();
         self.translations.clear();
-        self.status.clear();
+        if self.available {
+            self.status.clear();
+        }
         Ok(())
+    }
+
+    pub(crate) fn retry_unavailable(&mut self) {
+        if !self.available && !self.status.is_empty() {
+            self.fingerprint = None;
+        }
     }
 
     pub fn observe_language(&mut self, language: &str) {
@@ -240,16 +271,40 @@ impl CaptionTranslationState {
         pending: Option<&CaptionEntry>,
     ) -> Result<TranslationUnitsUpdate> {
         let previous = self.pending_keys();
-        let update = CaptionTranslation::project_units(
+        let mut update = CaptionTranslation::project_units(
             confirmed,
             pending,
             &self.source_language,
             &previous,
         )?;
+        // Preserve unchanged cues within the same pending segment. A removed
+        // or revised cue gets a fresh identity even if the text changes back.
+        for unit in update.units.iter_mut().filter(|unit| unit.pending) {
+            if let Some(old) = self
+                .units
+                .iter()
+                .rev()
+                .take_while(|old| old.pending)
+                .find(|old| {
+                    old.key
+                        .rsplit_once('@')
+                        .is_some_and(|(base, _)| base == unit.key)
+                        && old.source_language == unit.source_language
+                        && old.text == unit.text
+                        && old.start_seconds == unit.start_seconds
+                })
+            {
+                unit.key.clone_from(&old.key);
+            } else {
+                self.pending_revision += 1;
+                unit.key.push_str(&format!("@{}", self.pending_revision));
+            }
+        }
         self.units.retain(|unit| !unit.pending);
         for unit in &update.units {
             upsert(&mut self.units, unit.clone(), |unit| &unit.key);
         }
+        let old_count = self.translations.len();
         self.translations.retain(|result| {
             !update.removed.contains(&result.key)
                 || self
@@ -257,6 +312,15 @@ impl CaptionTranslationState {
                     .iter()
                     .any(|unit| unit.key == result.key && unit.text == result.source_text)
         });
+        if old_count != self.translations.len()
+            && self.available
+            && !self
+                .translations
+                .iter()
+                .any(|item| item.error == self.status)
+        {
+            self.status.clear();
+        }
         Ok(update)
     }
 
@@ -280,7 +344,7 @@ impl CaptionTranslationState {
         }
     }
 
-    /// Return units to submit after releasing the state lock.
+    /// Opening the caption view only schedules the recent tail.
     pub fn watch(
         &mut self,
         worker: &CaptionTranslation,
@@ -290,6 +354,10 @@ impl CaptionTranslationState {
     ) -> Result<Vec<TranslationUnit>> {
         if !enabled && mode != "captions" {
             worker.configure(None, target_language)?;
+            self.translations.retain(|item| item.state == "ready");
+            if self.available {
+                self.status.clear();
+            }
         }
         self.watched = enabled;
         Ok(if enabled {
@@ -306,10 +374,11 @@ impl CaptionTranslationState {
         redact: impl FnOnce(&str) -> String,
     ) -> Option<TranslationResult> {
         if worker.generation() != Some(result.generation)
-            || !self
-                .units
-                .iter()
-                .any(|unit| unit.key == result.key && unit.text == result.source_text)
+            || !self.units.iter().any(|unit| {
+                unit.key == result.key
+                    && unit.text == result.source_text
+                    && unit.pending == result.pending
+            })
             || !self
                 .fingerprint
                 .as_ref()
@@ -318,7 +387,16 @@ impl CaptionTranslationState {
             return None;
         }
         result.error = redact(&result.error);
-        self.status.clone_from(&result.error);
+        if result.state == "queued"
+            && self
+                .translations
+                .iter()
+                .any(|previous| previous.key == result.key && previous.error == self.status)
+        {
+            self.status.clear();
+        } else if !matches!(result.state.as_str(), "queued" | "running") {
+            self.status.clone_from(&result.error);
+        }
         upsert(&mut self.translations, result.clone(), |result| &result.key);
         Some(result)
     }
@@ -381,8 +459,11 @@ impl Translator for ApiTranslator {
             },
         )
         .map_err(|error| error.to_string())?;
-        self.client
-            .generate(&content)
-            .map_err(|error| self.client.redact(&error.message).replace("总结", "翻译"))
+        self.client.generate(&content).map_err(|error| {
+            self.client
+                .redact(&error.message)
+                .replace("总结", "翻译")
+                .replace("AI 服务", "翻译服务")
+        })
     }
 }

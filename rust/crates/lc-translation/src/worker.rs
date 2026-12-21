@@ -25,6 +25,7 @@ struct Shared {
     changed: Condvar,
     on_update: Arc<TranslationObserver>,
     options: TranslationWorkerOptions,
+    report_running: bool,
 }
 
 struct State {
@@ -41,6 +42,7 @@ struct State {
 }
 
 struct CachedTranslation {
+    pending_start: Option<f64>,
     source_language: String,
     source_text: String,
     text: String,
@@ -52,6 +54,16 @@ impl TranslationWorker {
         target_language: &str,
         on_update: Arc<TranslationObserver>,
         options: TranslationWorkerOptions,
+    ) -> Result<Self, String> {
+        Self::with_progress(translator, target_language, on_update, options, false)
+    }
+
+    pub fn with_progress(
+        translator: Arc<dyn Translator>,
+        target_language: &str,
+        on_update: Arc<TranslationObserver>,
+        options: TranslationWorkerOptions,
+        report_running: bool,
     ) -> Result<Self, String> {
         if !supported(target_language) || options.queue_limit == 0 {
             return Err("翻译语言或队列预算无效".into());
@@ -72,6 +84,7 @@ impl TranslationWorker {
             changed: Condvar::new(),
             on_update,
             options,
+            report_running,
         });
         let worker = Arc::clone(&shared);
         let thread = thread::Builder::new()
@@ -140,55 +153,73 @@ impl TranslationWorker {
     }
 
     pub fn submit(&self, unit: TranslationUnit) {
-        if strip(&unit.text).is_empty() {
-            return;
-        }
-        let skipped = {
-            let mut state = self.shared.state.lock();
-            if state.closing || state.is_latest(&unit) {
-                return;
-            }
-            state
-                .latest
-                .insert(unit.key.clone(), (unit.text.clone(), unit.pending));
-            let skipped = if unit.pending {
-                state.pending_keys.insert(unit.key.clone());
-                let now = (self.shared.options.clock)();
-                if let Some(slot) = state
-                    .partials
-                    .iter_mut()
-                    .find(|(previous, _)| previous.key == unit.key)
-                {
-                    *slot = (unit, now);
-                } else {
-                    state.partials.push((unit, now));
-                }
-                None
-            } else {
-                state.pending_keys.remove(&unit.key);
-                let dropped = if state.queue.len() >= self.shared.options.queue_limit {
-                    state.queue.pop_front()
-                } else {
-                    None
-                };
-                state.queue.push_back(unit);
-                dropped.map(|dropped| {
-                    result(
-                        dropped,
-                        state.target.clone(),
-                        state.generation,
-                        "skipped",
-                        String::new(),
-                        "翻译积压，已优先处理较新的字幕".into(),
-                    )
-                })
-            };
-            self.shared.changed.notify_one();
-            skipped
-        };
-        if let Some(skipped) = skipped {
+        if let Some((_, Some(skipped))) = self.enqueue(unit) {
             self.shared.notify(skipped);
         }
+    }
+
+    /// Caller publishes the accepted submission and any eviction in its own
+    /// ordered event stream. No observer is called synchronously here.
+    pub fn enqueue(
+        &self,
+        unit: TranslationUnit,
+    ) -> Option<(TranslationResult, Option<TranslationResult>)> {
+        if strip(&unit.text).is_empty() {
+            return None;
+        }
+
+        let mut state = self.shared.state.lock();
+        if state.closing || state.is_latest(&unit) {
+            return None;
+        }
+        let queued = result(
+            unit.clone(),
+            state.target.clone(),
+            state.generation,
+            "queued",
+            String::new(),
+            String::new(),
+        );
+        state
+            .latest
+            .insert(unit.key.clone(), (unit.text.clone(), unit.pending));
+        let skipped = if unit.pending {
+            state.pending_keys.insert(unit.key.clone());
+            let now = (self.shared.options.clock)();
+            if let Some(slot) = state
+                .partials
+                .iter_mut()
+                .find(|(previous, _)| previous.key == unit.key)
+            {
+                *slot = (unit, now);
+            } else {
+                state.partials.push((unit, now));
+            }
+            None
+        } else {
+            state.pending_keys.remove(&unit.key);
+            let dropped = if state.queue.len() >= self.shared.options.queue_limit {
+                state.queue.pop_front()
+            } else {
+                None
+            };
+            state.queue.push_back(unit);
+            dropped.map(|dropped| {
+                if state.is_latest(&dropped) {
+                    state.latest.remove(&dropped.key);
+                }
+                result(
+                    dropped,
+                    state.target.clone(),
+                    state.generation,
+                    "skipped",
+                    String::new(),
+                    "翻译积压，已优先处理较新的字幕".into(),
+                )
+            })
+        };
+        self.shared.changed.notify_one();
+        Some((queued, skipped))
     }
 
     pub fn generation(&self) -> i64 {
@@ -271,8 +302,13 @@ impl Shared {
                 let cached = state
                     .cache
                     .iter()
+                    .rev()
                     .find(|entry| {
-                        entry.source_language == unit.source_language
+                        !unit.pending
+                            && entry
+                                .pending_start
+                                .is_none_or(|start| start == unit.start_seconds)
+                            && entry.source_language == unit.source_language
                             && entry.source_text == unit.text
                     })
                     .map(|entry| entry.text.clone());
@@ -285,6 +321,16 @@ impl Shared {
                 )
             };
             let cache_hit = cached.is_some();
+            if self.report_running && !cache_hit {
+                self.notify(result(
+                    unit.clone(),
+                    target.clone(),
+                    generation,
+                    "running",
+                    String::new(),
+                    String::new(),
+                ));
+            }
             let translated = cached
                 .map_or_else(
                     || {
@@ -305,7 +351,7 @@ impl Shared {
                 });
             let update = {
                 let mut state = self.state.lock();
-                if state.closing || generation != state.generation {
+                if state.closing || generation != state.generation || !state.is_latest(&unit) {
                     continue;
                 }
                 if !cache_hit && let Ok(text) = &translated {
@@ -313,13 +359,14 @@ impl Shared {
                         state.cache.pop_front();
                     }
                     state.cache.push_back(CachedTranslation {
+                        pending_start: unit.pending.then_some(unit.start_seconds),
                         source_language: unit.source_language.clone(),
                         source_text: unit.text.clone(),
                         text: text.clone(),
                     });
                 }
-                if !state.is_latest(&unit) {
-                    continue;
+                if translated.is_err() {
+                    state.latest.remove(&unit.key);
                 }
                 let (status, text, error) = match translated {
                     Ok(text) => ("ready", text, String::new()),

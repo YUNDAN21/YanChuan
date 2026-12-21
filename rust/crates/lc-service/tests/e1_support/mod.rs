@@ -75,6 +75,7 @@ pub fn request(mode: &str) -> StartSession {
         title: "测试会议".into(),
         selection: InputSelection::default(),
         file: None,
+        resume: None,
     }
 }
 
@@ -158,6 +159,7 @@ pub struct FakeRuntime {
     pub configured: Mutex<Option<ModelSettings>>,
     pub capture_factory: Mutex<Option<Arc<PcmCaptureFactory>>>,
     pub prepare_gate: Mutex<Option<Gate>>,
+    pub file_recognizer: Mutex<Option<lc_asr_pipeline::Recognizer>>,
     pub close_gate: Mutex<Option<Gate>>,
     pub stop_gate: Arc<Mutex<Option<Gate>>>,
     pub status_gate: Arc<Mutex<Option<Gate>>>,
@@ -230,12 +232,26 @@ impl Runtime for FakeRuntime {
 
     fn transcribe_file(&self, session: FileSession<'_>) -> Result<Option<TranscriptionResult>> {
         self.load();
+        if let Some(gate) = self.prepare_gate.lock().take() {
+            gate.block();
+        }
         if session.stop.is_set() {
             return Ok(None);
         }
         (session.ready)()?;
         if let Some(failure) = self.failure.lock().clone() {
             return Err(failure.into());
+        }
+        if let Some(recognizer) = self.file_recognizer.lock().as_ref() {
+            return Ok(Some(recognizer.transcribe_file_from(
+                lc_asr_core::AudioSource::Reader(session.input),
+                Some(session.language),
+                "",
+                Some(session.on_segment),
+                Some(session.stop),
+                None,
+                session.cursor,
+            )?));
         }
         let sections: Vec<_> = (1..=3).map(sentence).collect();
         for (index, sentence) in sections.iter().enumerate() {

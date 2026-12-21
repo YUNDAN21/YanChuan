@@ -26,6 +26,8 @@ struct CaptureDouble {
     duration: f64,
     buffer: Option<f64>,
     read_spool: bool,
+    cached_prefix: f64,
+    interrupted: bool,
     start_error: bool,
     status_error: bool,
     control_gate: Mutex<Option<(Sender<()>, Receiver<()>)>>,
@@ -45,6 +47,8 @@ impl CaptureDouble {
             duration,
             buffer: None,
             read_spool: false,
+            cached_prefix: 0.0,
+            interrupted: false,
             start_error: false,
             status_error: false,
             control_gate: Mutex::default(),
@@ -95,12 +99,29 @@ impl Capture for CaptureDouble {
 
     fn heartbeat(&self) {}
 
+    fn backlog_end(&self) -> f64 {
+        self.cached_prefix
+    }
+
+    fn warnings(&self) -> Vec<String> {
+        if self.interrupted {
+            vec!["音频不连续".into(), "录音已自动停止".into()]
+        } else {
+            vec![]
+        }
+    }
+
+    fn interruption(&self) -> Option<AsrError> {
+        (self.interrupted).then(|| AsrError::new("capture_failed", "录音已自动停止"))
+    }
+
     fn window(&self, start: f64, end: f64) -> Result<AudioData> {
         self.windows.lock().push((start, end));
         if let Some(error) = &self.window_error {
             return Err(error.clone());
         }
         if !self.read_spool
+            && end > self.cached_prefix
             && self
                 .buffer
                 .is_some_and(|buffer| start < self.duration - buffer + 0.1)
@@ -587,11 +608,12 @@ fn test_timed_out_stop_is_not_retried_during_cleanup() {
     assert!(trace.ends_with(&["device.stop", "stream.cancel", "device.close"]));
 }
 
-fn backlog_run(read_spool: bool) -> ((usize, usize), Vec<String>, Vec<String>) {
+fn backlog_run(read_spool: bool, prefix: f64) -> ((usize, usize), Vec<String>, Vec<String>) {
     let stop = Arc::new(StopSignal::default());
     let mut capture = CaptureDouble::new(200.0, false);
     capture.buffer = Some(90.0);
     capture.read_spool = read_spool;
+    capture.cached_prefix = prefix;
     capture.start_stop = Some(stop.clone());
     let capture = Arc::new(capture);
     let recognizer = Arc::new(RecognizerDouble::new(&capture));
@@ -618,22 +640,22 @@ fn backlog_run(read_spool: bool) -> ((usize, usize), Vec<String>, Vec<String>) {
 
 #[test]
 fn test_backlog_skips_lost_audio_and_keeps_the_timeline() {
-    let (counts, warnings, logs) = backlog_run(false);
-    assert_eq!(counts, (200 * 16000, 1841600));
+    let (counts, warnings, logs) = backlog_run(false, 0.0);
+    assert_eq!(counts, (200 * 16000, 1761600));
     assert_eq!(warnings.len(), 1);
-    assert!(warnings[0].contains("115"));
+    assert!(warnings[0].contains("110.10"));
     assert!(
         logs.iter()
-            .any(|log| log.contains("fell behind the capture buffer at=0.0s skipped=115.1s"))
+            .any(|log| log.contains("fell behind the capture buffer at=0.0s skipped=110.1s"))
     );
     assert!(logs.iter().any(|log| {
-        log.contains("capture ended audio=200.0s recognized=200.0s lag=0.0s skipped=115.1s")
+        log.contains("capture ended audio=200.0s recognized=200.0s lag=0.0s skipped=110.1s")
     }));
 }
 
 #[test]
 fn test_backlog_read_from_disk_is_announced_once_and_loses_nothing() {
-    let (counts, warnings, logs) = backlog_run(true);
+    let (counts, warnings, logs) = backlog_run(true, 0.0);
     assert_eq!(counts, (200 * 16000, 0));
     assert_eq!(warnings.len(), 1);
     assert!(warnings[0].contains("暂存"));
@@ -642,6 +664,14 @@ fn test_backlog_read_from_disk_is_announced_once_and_loses_nothing() {
             .any(|log| log.contains("reading the disk backlog"))
     );
     assert!(logs.iter().any(|log| log.contains("skipped=0.0s")));
+}
+
+#[test]
+fn partial_cache_failure_keeps_the_last_half_second_and_only_fills_the_hole() {
+    let (counts, warnings, _) = backlog_run(false, 0.5);
+    assert_eq!(counts, (200 * 16000, 1761600 - 8000));
+    assert_eq!(warnings.len(), 2);
+    assert!(warnings[1].contains("0.50–110.10"));
 }
 
 #[test]
@@ -823,4 +853,56 @@ fn test_startup_observer_is_forwarded_to_both_factories_for_each_run() {
             );
         }
     }
+}
+
+#[test]
+fn repeated_warnings_are_delivered_once_and_automatic_stop_drains_before_error() {
+    let mut capture = CaptureDouble::new(121.25, true);
+    capture.interrupted = true;
+    let capture = Arc::new(capture);
+    let recognizer = Arc::new(RecognizerDouble::new(&capture));
+    let mut warnings = Vec::new();
+    let mut warn = |message: &str| warnings.push(message.to_owned());
+    let mut events = |_| {};
+    let mut state = |_| {};
+    let mut callbacks = SessionCallbacks::new(&mut events, &mut state);
+    callbacks.on_warning = Some(&mut warn);
+    let error = runner(&capture, &recognizer)
+        .run(
+            "auto",
+            &StopSignal::default(),
+            &StopSignal::default(),
+            callbacks,
+        )
+        .unwrap_err();
+    assert_eq!(error.code, "capture_failed");
+    assert_eq!(warnings, ["音频不连续", "录音已自动停止"]);
+    assert_eq!(recognizer.counts.lock().0, 1940000);
+    assert!(capture.trace.lock().contains(&"stream.finish"));
+}
+
+#[test]
+fn cancelling_a_large_gap_stops_silence_after_one_window() {
+    let mut capture = CaptureDouble::new(3600.0, true);
+    capture.buffer = Some(90.0);
+    let capture = Arc::new(capture);
+    let recognizer = Arc::new(RecognizerDouble::new(&capture));
+    let (entered, release) = recognizer.gate();
+    let cancel = StopSignal::default();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            entered.recv_timeout(TIMEOUT).unwrap();
+            cancel.set();
+            release.send(()).unwrap();
+        });
+        runner(&capture, &recognizer)
+            .run(
+                "auto",
+                &StopSignal::default(),
+                &cancel,
+                SessionCallbacks::new(&mut |_| {}, &mut |_| {}),
+            )
+            .unwrap();
+    });
+    assert_eq!(*recognizer.counts.lock(), (16000, 16000));
 }

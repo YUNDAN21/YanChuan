@@ -9,18 +9,22 @@ export interface DesktopSnapshot extends Omit<Snapshot, 'audio_source' | 'transl
   backendSequence: number;
   connected: boolean;
   connectionReady: boolean;
+  needsRefresh?: boolean;
   status: string;
   preparation?: { text: string; started: number };
   error: string;
   configuration: Configuration;
   meetings: MeetingItem[];
   meetingsReady: boolean;
+  meetingsError?: boolean;
   devices: DeviceInfo[];
   selectedDevices: { microphone_id: string | null; system_id: string | null };
   sourceSending: boolean;
   audio_source: AudioSourceState;
   translation_units: TranslationUnit[];
   translations: TranslationResult[];
+  retiredTranslationGeneration?: number;
+  captureWarnings?: string[];
   translation_state: string;
   chat: ChatMessage[];
   chat_activity: string;
@@ -57,6 +61,8 @@ export function mergeSnapshot(old: DesktopSnapshot, snapshot: Snapshot): Desktop
     audio_source: snapshot.audio_source ?? old.audio_source,
     translation_units: snapshot.translation_units ?? [],
     translations: snapshot.translations ?? [],
+    retiredTranslationGeneration: snapshot.session_id === old.session_id ? old.retiredTranslationGeneration : undefined,
+    captureWarnings: snapshot.session_id === old.session_id && snapshot.meeting?.metadata.id === old.meeting?.metadata.id ? old.captureWarnings : [],
     translation_state: snapshot.translation_state ?? '',
     summary_state: snapshot.summary_state || summaryHint,
     preparation: snapshot.state === 'preparing' && snapshot.session_id === old.session_id ? old.preparation : undefined,
@@ -68,13 +74,14 @@ export function time(seconds = 0) {
   return [Math.floor(total / 3600) % 24, Math.floor(total / 60) % 60, total % 60].map(value => String(value).padStart(2, '0')).join(':');
 }
 export function loadMeeting(old: DesktopSnapshot, meeting: MeetingData | null): DesktopSnapshot {
-  return { ...old, meeting, chat: [], chat_activity: '', chat_context: emptyChatContext, chat_preview: null, summary_busy: false, summary_state: summaryHint };
+  return { ...old, meeting, captureWarnings: old.meeting?.metadata.id === meeting?.metadata.id ? old.captureWarnings : [], chat: [], chat_activity: '', chat_context: emptyChatContext, chat_preview: null, summary_busy: false, summary_state: summaryHint };
 }
 export function loadHello(old: DesktopSnapshot, hello: Hello): DesktopSnapshot {
   const snapshot = hello.snapshot;
   return {
     ...mergeSnapshot(loadMeeting(old, snapshot.meeting), snapshot), configuration: hello.configuration,
-    connected: true, error: '', status: labels[snapshot.state] ?? snapshot.state,
+    retiredTranslationGeneration: undefined,
+    connected: true, needsRefresh: false, error: '', status: labels[snapshot.state] ?? snapshot.state,
   };
 }
 function awaitingAnswer(messages: ChatMessage[], requestId: string | undefined) {
@@ -88,11 +95,21 @@ function applyChatPreview(old: DesktopSnapshot, preview: ChatPreview): DesktopSn
 export function loadChat(old: DesktopSnapshot, data: ChatConversation): DesktopSnapshot {
   if (data.meeting_id !== old.meeting?.metadata.id) return old;
   const messages: ChatMessage[] = [...old.chat];
+  const positions = new Map(messages.map((message, index) => [message.id, index]));
+  let reorder = false;
   for (const message of data.messages) {
-    const index = messages.findIndex(item => item.id === message.id);
-    if (index < 0) messages.push(message);
-    else if (!(messages[index].status !== 'pending' && message.status === 'pending')) messages[index] = message;
+    const index = positions.get(message.id);
+    if (index === undefined) {
+      if (messages.length && messages[messages.length - 1].id > message.id) reorder = true;
+      positions.set(message.id, messages.length);
+      messages.push(message);
+    } else {
+      const previous = messages[index];
+      if (previous.request_id !== message.request_id || previous.role !== message.role) continue;
+      if (previous.status === 'pending' || message.status !== 'pending') messages[index] = message;
+    }
   }
+  if (reorder) messages.sort((a, b) => a.id - b.id);
   const next: DesktopSnapshot = {
     ...old, chat: messages,
     chat_context: data.context && data.context.revision >= old.chat_context.revision ? data.context : old.chat_context,
@@ -102,11 +119,21 @@ export function loadChat(old: DesktopSnapshot, data: ChatConversation): DesktopS
   };
   return data.preview ? applyChatPreview(next, data.preview) : next;
 }
-const scoped = new Set(['transcript', 'captions', 'translation.units', 'translation', 'translation.reset', 'translation.status', 'session.source', 'finished', 'progress', 'file.progress']);
+const scoped = new Set(['transcript', 'captions', 'translation.units', 'translation.progress', 'translation.paused', 'translation', 'translation.reset', 'translation.status', 'capture.warning', 'captions.cleared', 'meeting.status', 'session.source', 'finished', 'progress', 'file.progress']);
+function resetCaptions(value: DesktopSnapshot, session_id = value.session_id): DesktopSnapshot {
+  return { ...value, session_id, captureWarnings: [], captions: [], pending: null, translation_units: [], translations: [], translation_state: '', retiredTranslationGeneration: undefined };
+}
+function resetTranslations(value: DesktopSnapshot, generation?: number | null): DesktopSnapshot {
+  const retiredTranslationGeneration = value.translations.reduce((latest, item) =>
+    Math.max(latest, item.generation), Math.max(value.retiredTranslationGeneration ?? -1, (generation ?? 0) - 1));
+  return { ...value, translations: [], translation_state: '', retiredTranslationGeneration };
+}
 export function applyEvent(old: DesktopSnapshot, event: BackendEventEnvelope, now = Date.now()): DesktopSnapshot {
   if (event.seq <= old.sequence) return old;
   const next: DesktopSnapshot = { ...old, sequence: event.seq };
-  if (event.type === 'disconnected') return { ...next, connected: false, connectionReady: false, active: false, summary_busy: false, chat_preview: null, preparation: undefined, status: '后端已断开', error: event.message };
+  if (event.type === 'timeout') return { ...next, needsRefresh: true, error: event.message };
+  if (event.type === 'disconnected') return { ...next, connected: false, connectionReady: false, active: false, summary_busy: false,
+    translations: next.translations.filter(item => !['running', 'queued'].includes(item.state)), chat_preview: null, preparation: undefined, status: '后端已断开', error: event.message };
   if (event.type === 'connected') return loadHello(next, event.hello);
   const { session_id: session, seq: backendSequence } = event.data;
   if (backendSequence !== undefined && backendSequence <= old.backendSequence) return next;
@@ -118,15 +145,20 @@ export function applyEvent(old: DesktopSnapshot, event: BackendEventEnvelope, no
     case 'state': {
       const p = event.data.payload;
       const session_id = session === undefined ? old.session_id : session;
-      return { ...next, ...p, session_id, status: labels[p.state] ?? p.state,
+      return { ...(session_id === old.session_id ? next : resetCaptions(next, session_id)), ...p, status: p.mode === 'file' && p.state === 'draining' ? '正在停止文件转写，等待当前片段结束…' : labels[p.state] ?? p.state,
         preparation: p.state === 'preparing' && session_id === old.session_id ? old.preparation : undefined };
     }
-    case 'meeting.loaded': return { ...loadMeeting(next, event.data.payload), session_id: session === undefined ? old.session_id : session };
+    case 'meeting.cleared': return next.meeting?.metadata.id === event.data.payload ? loadMeeting(next, null) : next;
+    case 'meeting.loaded': {
+      const loaded = loadMeeting(next, event.data.payload);
+      return session !== undefined && session !== old.session_id ? resetCaptions(loaded, session) : loaded;
+    }
     case 'meeting.recording': {
       const p = event.data.payload;
       return next.meeting && next.meeting.metadata.id === p.meeting_id
         ? { ...next, meeting: { ...next.meeting, recording_path: p.recording_path } } : next;
     }
+    case 'meeting.status':
     case 'meeting.renamed': {
       const p = event.data.payload;
       return next.meeting && next.meeting.metadata.id === p.id
@@ -136,27 +168,79 @@ export function applyEvent(old: DesktopSnapshot, event: BackendEventEnvelope, no
     case 'transcript': {
       const p = event.data.payload;
       if (!next.meeting || !next.active || next.mode === 'captions') return next;
-      return { ...next, meeting: { ...next.meeting, entries: [...next.meeting.entries.filter(item => item.id !== p.id), p] } };
+      const entries = next.meeting.entries.slice();
+      if (!entries.length || entries[entries.length - 1].id < p.id) entries.push(p);
+      else {
+        const index = entries.findIndex(item => item.id >= p.id);
+        if (entries[index].id === p.id) entries[index] = p;
+        else entries.splice(index, 0, p);
+      }
+      return { ...next, meeting: { ...next.meeting, entries } };
     }
     case 'captions': {
       const p = event.data.payload;
       return { ...next, captions: p.confirmed.length ? [...next.captions, ...p.confirmed] : next.captions, pending: p.pending };
     }
-    case 'captions.reset': return { ...next, session_id: session === undefined ? old.session_id : session, captions: [], pending: null, translation_units: [], translations: [], translation_state: '' };
-    case 'translation.units': { const p = event.data.payload; return { ...next, translation_units: [...next.translation_units.filter(item => !p.removed.includes(item.key) && !p.units.some(unit => unit.key === item.key)), ...p.units] }; }
+    case 'captions.cleared':
+    case 'captions.reset': return resetCaptions(next, session);
+    case 'translation.units': {
+      const { units, removed } = event.data.payload;
+      const changed = new Map(units.map(unit => [unit.key, unit]));
+      const retired = new Set(removed);
+      const retained = next.translation_units.filter(item => {
+        if (changed.has(item.key)) retired.add(item.key);
+        return !retired.has(item.key);
+      });
+      // A pending key can be reused. Once its text changes or disappears,
+      // never revive an earlier translation when the same text recurs.
+      const translations = retired.size ? next.translations.filter(item => {
+        const unit = changed.get(item.key);
+        return !retired.has(item.key) || (unit?.text === item.source_text && unit.pending === item.pending);
+      }) : next.translations;
+      const cleared = next.translations.length !== translations.length && !translations.some(r => r.error === next.translation_state);
+      return { ...next, translation_units: [...retained, ...units], translations, translation_state: cleared ? '' : next.translation_state };
+    }
+    case 'translation.progress':
     case 'translation': {
       const p = event.data.payload;
-      const previous = next.translations.find(item => item.key === p.key);
-      if (previous && previous.generation > p.generation) return next;
-      return { ...next, translations: [...next.translations.filter(item => item.key !== p.key), p], translation_state: p.error };
+      if (p.target_language !== next.configuration.captions.target_language ||
+        p.generation <= (next.retiredTranslationGeneration ?? -1)) return next;
+      if (!next.translation_units.some(unit => unit.key === p.key && unit.text === p.source_text && unit.pending === p.pending)) return next;
+      const index = next.translations.findIndex(item => item.key === p.key);
+      if (index >= 0 && next.translations[index].generation > p.generation) return next;
+      const translations = next.translations.slice();
+      translations[index < 0 ? translations.length : index] = p;
+      const retry = p.state === 'queued' && next.translations[index]?.error === next.translation_state;
+      return { ...next, translations, translation_state: event.name === 'translation.progress' && !retry ? next.translation_state : p.error };
     }
-    case 'translation.reset': return { ...next, translations: [], translation_state: '' };
+    case 'translation.reset': return resetTranslations(next, event.data.payload);
+    case 'translation.paused': return {
+      ...resetTranslations(next, event.data.payload),
+      translations: next.translations.filter(item => item.state === 'ready'),
+      translation_state: next.translations.length ? '' : next.translation_state,
+    };
     case 'translation.status': return { ...next, translation_state: event.data.payload };
-    case 'configuration': return { ...next, configuration: event.data.payload };
+    case 'configuration': {
+      const configuration = event.data.payload;
+      const before = old.configuration.captions, after = configuration.captions;
+      // Profile edits can publish configuration before translation.reset.
+      const changed = before.target_language !== after.target_language ||
+        (before.api_profile_id || old.configuration.selected_api_profile) !== (after.api_profile_id || configuration.selected_api_profile);
+      return { ...(changed && next.translations.length ? resetTranslations(next) : next), configuration };
+    }
     case 'appearance': return { ...next, configuration: { ...next.configuration, appearance: event.data.payload } };
     case 'session.source': { const p = event.data.payload; return { ...next, audio_source: p, error: p.error || next.error }; }
-    // Merge summary entries from a meeting-checked snapshot in the controller.
-    case 'summary.summary': return { ...next, summary_state: '总结已保存' };
+    // Apply contiguous updates here. The controller repairs gaps using a checked snapshot.
+    case 'summary.summary': {
+      const p = event.data.payload;
+      const meeting = next.meeting;
+      if (!meeting || p.meeting_id !== meeting.metadata.id) return next;
+      const last = meeting.summaries[meeting.summaries.length - 1];
+      if (p.id !== (last?.id ?? 0) + 1 || p.first_entry !== (last?.last_entry ?? 0) + 1 ||
+          p.last_entry < p.first_entry || p.last_entry < meeting.metadata.summary_cursor) return next;
+      return { ...next, summary_state: '总结已保存', meeting: { ...meeting,
+        metadata: { ...meeting.metadata, summary_cursor: p.last_entry }, summaries: [...meeting.summaries, p] } };
+    }
     case 'summary.busy': return { ...next, summary_busy: event.data.payload, summary_state: event.data.payload ? '正在总结…' : next.summary_state };
     case 'summary.error': return { ...next, summary_state: event.data.payload || '总结失败' };
     case 'summary.export': return next.meeting ? { ...next, meeting: { ...next.meeting, export_error: event.data.payload } } : next;
@@ -164,6 +248,10 @@ export function applyEvent(old: DesktopSnapshot, event: BackendEventEnvelope, no
     case 'chat.preview': return applyChatPreview(next, event.data.payload);
     case 'chat.activity': { const p = event.data.payload; return p.meeting_id === next.meeting?.metadata.id && awaitingAnswer(next.chat, p.request_id) ? { ...next, chat_activity: p.activity } : next; }
     case 'finished': return { ...next, finishedSession: session ?? next.session_id, pending: null, preparation: undefined, audio_source: { ...next.audio_source, switching: false, requested_source: null } };
+    case 'capture.warning': {
+      const message = event.data.payload;
+      return { ...next, captureWarnings: [...new Set([...(next.captureWarnings ?? []), message])].slice(-5) };
+    }
     case 'error': return { ...next, error: event.data.payload || '操作失败' };
     case 'progress': {
       const p = event.data.payload;
@@ -171,8 +259,14 @@ export function applyEvent(old: DesktopSnapshot, event: BackendEventEnvelope, no
       const status = stage + ' · ' + (p.state === 'reused' ? '已复用' : p.state === 'completed' ? Number(p.seconds).toFixed(1) + 's' : '进行中…');
       return { ...next, status, preparation: old.state === 'preparing' ? { text: status, started: now } : undefined };
     }
-    case 'file.progress': return { ...next, status: '已转写 ' + time(event.data.payload.processed_seconds) };
+    case 'file.progress': {
+      const seconds = event.data.payload.processed_seconds;
+      const meeting = next.meeting, progress = meeting?.metadata.file_progress;
+      return { ...next, status: next.state === 'draining' ? next.status : '已转写 ' + time(seconds),
+        meeting: meeting && progress ? { ...meeting, metadata: { ...meeting.metadata,
+          file_progress: { ...progress, processed_ms: Math.round(seconds * 1000) } } } : meeting };
+    }
     default: return next;
   }
 }
-export const stageLabels: Record<string, string> = { startup_total: '准备完成', capture_import: '导入采集依赖', recognizer_import: '导入识别接口', endpoint_import: '导入检测接口', segmentation_prepare: '准备分段模型', vad_prepare: '加载 Silero', endpoint_prepare: '加载 Smart Turn', recognizer_prepare: '准备识别模型', engine_load: '加载识别模型', native_model_validate: '校验 GGUF 格式', native_library: '加载原生运行库', native_weights: '将模型装入设备', native_model: '复用原生模型', warmup: '首次推理预热', stream_setup: '创建识别会话', audio_start: '打开音频设备' };
+export const stageLabels: Record<string, string> = { file_decode: '解码录音', startup_total: '准备完成', capture_import: '导入采集依赖', recognizer_import: '导入识别接口', endpoint_import: '导入检测接口', segmentation_prepare: '准备分段模型', vad_prepare: '加载 Silero', endpoint_prepare: '加载 Smart Turn', recognizer_prepare: '准备识别模型', engine_load: '加载识别模型', native_model_validate: '校验 GGUF 格式', native_library: '加载原生运行库', native_weights: '将模型装入设备', native_model: '复用原生模型', warmup: '首次推理预热', stream_setup: '创建识别会话', audio_start: '打开音频设备' };

@@ -34,7 +34,11 @@ export class DesktopState {
   snapshot = () => this.value;
   update(value: DesktopSnapshot) {
     if (this.disposed) return;
-    if (value.meeting?.metadata.id !== this.value.meeting?.metadata.id) this.snapshotRevision++;
+    if (value.meeting?.metadata.id !== this.value.meeting?.metadata.id || value.connected !== this.value.connected) {
+      this.snapshotRevision++;
+      this.chatRevision++;
+      this.chatRequest = this.loadedChat = undefined;
+    }
     this.value = value;
     this.observers.forEach(notify => notify());
   }
@@ -44,15 +48,32 @@ export class DesktopState {
   setSummaryState = (text: string) => this.patch({ summary_state: text });
   async refreshMeetings() {
     const revision = ++this.listRevision;
-    const meetings = await this.client.backend_call('meetings.list');
-    if (revision === this.listRevision) this.patch({ meetings, meetingsReady: true });
+    const connection = this.connectionRevision;
+    const current = () => revision === this.listRevision && connection === this.connectionRevision;
+    try {
+      const meetings = await this.client.backend_call('meetings.list');
+      if (current()) this.patch({ meetings, meetingsReady: true, meetingsError: false });
+    } catch {
+      // Retain the last successful list and current selection. An unreadable
+      // directory must not look like a successful first run with no history.
+      if (current()) this.patch({ meetingsReady: false, meetingsError: true });
+    }
   }
-  async refreshChat() {
+  private chatRequest?: Promise<void>;
+  private loadedChat?: Promise<void>;
+  refreshChat() {
+    if (this.chatRequest) return this.chatRequest;
+    const task = this.fetchChat().finally(() => { if (this.chatRequest === task) this.chatRequest = undefined; });
+    return this.chatRequest = task;
+  }
+  private chatRevision = 0;
+  private async fetchChat() {
+    const revision = this.chatRevision;
     const id = this.value.meeting?.metadata.id;
     if (!id) return;
     const connection = this.connectionRevision;
     const chat = await this.client.backend_call('chat.list');
-    if (connection === this.connectionRevision && this.value.meeting?.metadata.id === id) this.update(loadChat(this.value, chat));
+    if (revision === this.chatRevision && connection === this.connectionRevision && this.value.meeting?.metadata.id === id) this.update(loadChat(this.value, chat));
   }
   private async refreshSnapshot(summarySequence?: number) {
     const revision = ++this.snapshotRevision;
@@ -63,7 +84,7 @@ export class DesktopState {
     if (snapshot.sequence < (summarySequence ?? this.value.backendSequence)) return;
     if (summarySequence !== undefined) {
       const meeting = this.value.meeting;
-      if (meeting && snapshot.meeting) {
+      if (meeting && snapshot.meeting && snapshot.meeting.metadata.summary_cursor >= meeting.metadata.summary_cursor && snapshot.meeting.summaries.length >= meeting.summaries.length) {
         this.patch({
           meeting: {
             ...meeting, summaries: snapshot.meeting.summaries,
@@ -78,7 +99,7 @@ export class DesktopState {
   private receive = (event: BackendEventEnvelope) => {
     const old = this.value;
     if (this.disposed || event.seq <= old.sequence) return;
-    if (event.type !== 'event') this.connectionRevision++;
+    if (event.type === 'connected' || event.type === 'disconnected') this.connectionRevision++;
     this.update(applyEvent(old, event));
     publishEvent(event);
     if (event.type === 'connected') {
@@ -94,9 +115,18 @@ export class DesktopState {
         void this.client.startup_stage?.({ name: 'first_caption' }).catch(() => {});
       }
     }
-    if (event.name === 'meeting.loaded') void this.refreshChat().catch(this.fail);
-    if (['meeting.loaded', 'meeting.deleted', 'meeting.renamed', 'finished'].includes(event.name) || event.name === 'state' && old.state !== 'recording' && this.value.state === 'recording' && this.value.mode !== 'captions') void this.refreshMeetings().catch(this.fail);
-    if (event.name === 'summary.summary') void this.refreshSnapshot(event.data.seq).catch(this.fail);
+    if (event.name === 'captions.reset') this.openRevision++;
+    if (event.name === 'meeting.loaded') this.loadedChat = this.refreshChat().catch(this.fail);
+    const exportRecovered = event.name === 'summary.export' && !event.data.payload && old.meeting?.export_error;
+    if (exportRecovered || ['meeting.loaded', 'meeting.deleted', 'meeting.renamed', 'finished'].includes(event.name) ||
+      event.name === 'state' && old.state !== 'recording' && this.value.state === 'recording' && this.value.mode !== 'captions') void this.refreshMeetings();
+    if (event.name === 'summary.summary') {
+      const p = event.data.payload;
+      const meeting = this.value.meeting;
+      if (meeting && (!p.meeting_id || p.meeting_id === meeting.metadata.id && (meeting.summaries[meeting.summaries.length - 1]?.id ?? 0) < p.id)) {
+        void this.refreshSnapshot(event.data.seq).catch(this.fail);
+      }
+    }
     else if (['transcript', 'state', 'session.source'].includes(event.name) && session === undefined) {
       void this.refreshSnapshot().catch(this.fail);
     }
@@ -128,6 +158,7 @@ export class DesktopState {
     if (connection === this.connectionRevision && this.value.connected) this.patch({ connectionReady: true });
   }
   async connect(reconnect = true) {
+    if (this.connecting) return;
     const connection = ++this.connectionRevision;
     this.patch({ status: '正在连接本地后端…', error: '', connectionReady: false });
     this.connecting = true;
@@ -142,13 +173,37 @@ export class DesktopState {
     if (this.value.active) throw new Error('录音进行中，结束后再切换会议');
     const revision = ++this.openRevision;
     if (this.value.meeting?.directory.toLowerCase() === item.directory.toLowerCase()) return true;
-    const data = await this.client.backend_call('meetings.open', { directory: item.directory });
-    if (revision !== this.openRevision) return false;
-    if (this.value.meeting?.metadata.id !== data.metadata.id || this.value.meeting?.directory !== data.directory) this.update(loadMeeting(this.value, data));
-    await this.refreshChat();
-    return revision === this.openRevision && this.value.meeting?.directory.toLowerCase() === item.directory.toLowerCase();
+    const connection = this.connectionRevision;
+    const current = () => revision === this.openRevision && connection === this.connectionRevision && !this.disposed;
+    const data = await this.client.backend_call('meetings.open', { directory: item.directory, event_only: true });
+    if (!current()) return false;
+    const loaded = () => this.value.meeting?.metadata.id === data.metadata.id && this.value.meeting.directory === data.directory;
+    if (!loaded() && !('entries' in data)) {
+      // The bridge may deliver the acknowledgement before the event.
+      await new Promise<void>(resolve => {
+        const done = () => { clearTimeout(timer); unsubscribe(); resolve(); };
+        const timer = setTimeout(done, 350);
+        const unsubscribe = this.subscribe(() => { if (!current() || loaded()) done(); });
+      });
+      if (!current()) return false;
+      if (!loaded()) {
+        const snapshot = await this.client.backend_call('snapshot');
+        if (!current() || snapshot.sequence < this.value.backendSequence || snapshot.meeting?.metadata.id !== data.metadata.id) return false;
+        this.update(mergeSnapshot(loadMeeting(this.value, snapshot.meeting), snapshot));
+        this.loadedChat = this.refreshChat();
+      }
+    } else if (!loaded() && 'entries' in data) {
+      this.update(loadMeeting(this.value, data));
+      this.loadedChat = this.refreshChat();
+    }
+    await this.loadedChat;
+    return current() && this.value.meeting?.directory.toLowerCase() === item.directory.toLowerCase();
   }
-  async rename(title: string) { await this.client.backend_call('meetings.rename', { title }); await this.refreshMeetings(); }
+  async rename(title: string, meeting_id = this.value.meeting?.metadata.id) {
+    if (!meeting_id) throw new Error('请先打开会议');
+    await this.client.backend_call('meetings.rename', { title, meeting_id });
+    await this.refreshMeetings();
+  }
   async delete(item: Pick<MeetingItem, 'directory'>) {
     if (this.value.active) throw new Error('请先结束录音，再删除会议。');
     const deleted = await this.client.backend_call('meetings.delete', { directory: item.directory });

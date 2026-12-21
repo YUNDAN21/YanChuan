@@ -74,6 +74,7 @@ impl Mock {
                 ended_at: None,
                 status: "recording".into(),
                 summary_cursor: 0,
+                file_progress: None,
             },
             entries: vec![TranscriptEntry {
                 id: 1,
@@ -437,6 +438,77 @@ impl Harness {
         });
         (harness, receive.recv_timeout(TIMEOUT).unwrap())
     }
+}
+
+#[test]
+fn addressed_controls_bypass_export_but_other_commands_stay_serial() {
+    struct SlowExport {
+        entered: Sender<&'static str>,
+        release: Receiver<()>,
+    }
+
+    impl ServiceFacade for SlowExport {
+        fn export_meeting(&self) -> Result<ExportStatus> {
+            self.entered.send("export").unwrap();
+            self.release.recv_timeout(TIMEOUT).unwrap();
+            Ok(ExportStatus {
+                success: true,
+                error: String::new(),
+            })
+        }
+
+        fn chat_cancel_request(&self, meeting: &str, request: &str) -> Result<bool> {
+            assert_eq!((meeting, request), ("A", "answer"));
+            self.entered.send("cancel").unwrap();
+            Ok(true)
+        }
+
+        fn stop_session(&self, session: &str, cancel: bool) -> Result<()> {
+            assert_eq!(session, "one");
+            assert!(!cancel);
+            self.entered.send("stop").unwrap();
+            Ok(())
+        }
+
+        fn list_meetings(&self) -> Result<Vec<MeetingListItem>> {
+            self.entered.send("list").unwrap();
+            Ok(Vec::new())
+        }
+
+        fn close(&self) -> Result<()> {
+            Ok(())
+        }
+        fn redact(&self, text: &str) -> String {
+            text.to_owned()
+        }
+    }
+
+    let (entered, events) = unbounded();
+    let (resume, release) = bounded(1);
+    let mut h = Harness::start(move |_| Arc::new(SlowExport { entered, release }));
+    h.send(1, "meetings.export", json!({}));
+    assert_eq!(events.recv_timeout(TIMEOUT).unwrap(), "export");
+    h.send(2, "meetings.list", json!({}));
+    h.send(
+        3,
+        "chat.cancel",
+        json!({"meeting_id":"A","request_id":"answer"}),
+    );
+    h.send(4, "session.stop", json!({"session_id":"one"}));
+    let mut seen = [
+        events.recv_timeout(TIMEOUT).unwrap(),
+        events.recv_timeout(TIMEOUT).unwrap(),
+    ];
+    seen.sort();
+    assert_eq!(seen, ["cancel", "stop"]);
+    let responses = [h.read(), h.read()];
+    assert!(responses.iter().all(|r| r["result"] == true));
+    assert!(events.is_empty());
+    resume.send(()).unwrap();
+    assert_eq!(h.response(1)["result"]["success"], true);
+    assert_eq!(h.response(2)["result"], json!([]));
+    assert_eq!(h.call(5, "shutdown", json!({}))["result"]["closed"], true);
+    h.finish();
 }
 
 #[test]

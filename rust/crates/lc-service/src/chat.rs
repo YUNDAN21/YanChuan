@@ -178,6 +178,13 @@ impl DesktopChat {
         ))
     }
 
+    pub fn cancel_request(&self, meeting_id: &str, request_id: &str) -> Result<bool> {
+        if request_id.is_empty() {
+            return Ok(false);
+        }
+        Ok(self.coordinator.cancel(meeting_id, Some(request_id))?)
+    }
+
     pub fn cancel(&self, store: Option<&MeetingStore>, request_id: &Value) -> Result<bool> {
         let Some(store) = store else {
             return Ok(false);

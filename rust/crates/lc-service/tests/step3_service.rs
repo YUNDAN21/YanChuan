@@ -144,6 +144,40 @@ fn test_record_summary_export_reopen_and_caption_mode_reuses_runtime() {
 }
 
 #[test]
+fn round2_standalone_detaches_without_losing_summary_or_stopping_next_session() {
+    let root = Scratch::new();
+    let (gate, hold) = Gate::setup();
+    let (service, _, events) = fixture(&root, summary_factories(Some(gate)));
+    service
+        .set_api_profiles(vec![profile("test", "model")], "test")
+        .unwrap();
+    service.configure_schedule(5, false).unwrap();
+    let first = historical_meeting(root.path(), "原会");
+    let id = service.open_meeting(&first).unwrap().metadata.id;
+    assert!(service.summary_request().unwrap());
+    hold.entered();
+    let old = service.start(request("captions")).unwrap();
+    recording(&service);
+    let detached = events.try_iter().any(|e| e.name == "meeting.cleared");
+    assert!(service.snapshot().unwrap().meeting.is_none());
+    end(&service, false);
+    let next = service.start(request("captions")).unwrap();
+    recording(&service);
+    service.stop_session(&old.session_id, true).unwrap();
+    assert_eq!(service.snapshot().unwrap().state, "recording");
+    service.stop_session(&next.session_id, false).unwrap();
+    end(&service, false);
+    let reopened = service.open_meeting(&first).unwrap();
+    assert_eq!(reopened.metadata.id, id);
+    hold.release();
+    event(&events, "summary.summary");
+    let saved = service.snapshot().unwrap().meeting.unwrap();
+    assert_eq!(saved.metadata.id, id);
+    assert_eq!(saved.metadata.summary_cursor, 1);
+    assert!(detached);
+}
+
+#[test]
 fn test_manual_summary_and_failure_checkpoint() {
     let root = Scratch::new();
     let (service, _, events) = fixture(&root, summary_factories(None));
@@ -399,11 +433,23 @@ fn test_service_translation_pairing_settings_and_original_preservation() {
 
     assert!(service.watch_captions(true).unwrap());
     hold.entered();
+    until(|| {
+        service
+            .snapshot()
+            .unwrap()
+            .translations
+            .iter()
+            .any(|item| item.state == "running")
+    });
+    let tasks = service.snapshot().unwrap().translations;
+    assert_eq!(tasks.iter().filter(|r| r.state == "queued").count(), 2);
+    assert_eq!(tasks.iter().filter(|r| r.state == "running").count(), 1);
     assert_eq!(
         calls.recv_timeout(LIMIT).unwrap(),
         (TRANSCRIPT.into(), "zh".into(), "en".into())
     );
     assert!(!service.watch_captions(false).unwrap());
+    assert!(service.snapshot().unwrap().translations.is_empty());
     assert!(service.configure_captions(captions("invalid")).is_err());
     assert_eq!(
         service.configuration().unwrap().captions.target_language,
@@ -567,7 +613,11 @@ fn test_chat_preview_is_bound_to_the_pending_request() {
             Some("test")
         );
         if outcome == "cancelled" {
-            assert!(service.chat_cancel(&request["request_id"]).unwrap());
+            let meeting = request["meeting_id"].as_str().unwrap();
+            let answer = request["request_id"].as_str().unwrap();
+            assert!(!service.chat_cancel_request("another", answer).unwrap());
+            assert!(!service.chat_cancel_request(meeting, "old").unwrap());
+            assert!(service.chat_cancel_request(meeting, answer).unwrap());
         }
         hold.release();
         let terminal = loop {
@@ -758,6 +808,7 @@ fn test_chat_rename_while_recording_and_meeting_switch() {
     let request = service.chat_send(&question).unwrap();
     assert_eq!(request["estimated_tokens"], usage["estimated_tokens"]);
     hold.entered();
+    assert!(!service.chat_cancel_request(&renamed.id, "stale").unwrap());
     assert_eq!(
         service.chat_usage(&json!("")).unwrap()["question_tokens"],
         usage["question_tokens"]
@@ -937,5 +988,205 @@ fn test_chat_can_override_an_empty_profile_model_without_changing_summary() {
     assert_eq!(
         service.summary_request().unwrap_err().message,
         "总结模型、密钥和超时时间需要有效配置"
+    );
+}
+
+#[test]
+fn round7_translation_retire_and_profile_switch_fence_late_responses() {
+    let root = Scratch::new();
+    let (sent, calls) = unbounded();
+    let (gate, hold) = Gate::setup();
+    let gate = Arc::new(Mutex::new(Some(gate)));
+    let factories = DesktopServiceFactories {
+        translation: Some(Arc::new(move |_| {
+            Ok(Arc::new(TestTranslator {
+                calls: sent.clone(),
+                gate: gate.clone(),
+            }))
+        })),
+        ..Default::default()
+    };
+    let (desktop, _, events) = fixture(&root, factories);
+    desktop.configure_schedule(5, false).unwrap();
+    desktop
+        .set_api_profiles(vec![profile("same", "first")], "same")
+        .unwrap();
+    desktop.start(file_request(root.path())).unwrap();
+    assert!(desktop.wait(LIMIT));
+    desktop.watch_captions(true).unwrap();
+    hold.entered();
+    let old = desktop.snapshot().unwrap().translations[0].generation;
+    desktop
+        .set_api_profiles(vec![profile("same", "replacement")], "same")
+        .unwrap();
+    let replacement = desktop.snapshot().unwrap();
+    assert_eq!(replacement.translations.len(), 3);
+    assert!(
+        replacement
+            .translations
+            .iter()
+            .all(|item| item.generation > old && item.state == "queued")
+    );
+    let other = historical_meeting(root.path(), "另一场会议");
+    desktop.open_meeting(&other).unwrap();
+    let snapshot = desktop.snapshot().unwrap();
+    assert!(
+        snapshot.captions.is_empty()
+            && snapshot.translation_units.is_empty()
+            && snapshot.translations.is_empty()
+    );
+    hold.release();
+    desktop.start(file_request(root.path())).unwrap();
+    assert!(desktop.wait(LIMIT));
+    until(|| {
+        desktop
+            .snapshot()
+            .unwrap()
+            .translations
+            .iter()
+            .filter(|item| item.state == "ready")
+            .count()
+            == 3
+    });
+    assert!(
+        events
+            .try_iter()
+            .filter(|event| event.name == "translation")
+            .all(|event| event.payload["generation"].as_i64().unwrap() > old)
+    );
+    assert!(calls.try_iter().count() >= 2);
+    desktop.close().unwrap();
+}
+
+#[test]
+fn round7_translation_retries_errors_on_resave_without_resending_ready_units() {
+    struct Recovering(Arc<AtomicBool>, Sender<()>);
+    impl Translator for Recovering {
+        fn translate(&self, _: &str, _: &str, _: &str) -> Result<String, String> {
+            self.1.send(()).unwrap();
+            if self.0.load(Ordering::SeqCst) {
+                Ok("已恢复".into())
+            } else {
+                Err("翻译服务连接失败".into())
+            }
+        }
+    }
+    let root = Scratch::new();
+    let available = Arc::new(AtomicBool::new(false));
+    let flag = available.clone();
+    let (sent, calls) = unbounded();
+    let (desktop, _, events) = fixture(
+        &root,
+        DesktopServiceFactories {
+            translation: Some(Arc::new(move |_| {
+                Ok(Arc::new(Recovering(flag.clone(), sent.clone())))
+            })),
+            ..Default::default()
+        },
+    );
+    desktop.configure_schedule(5, false).unwrap();
+    desktop
+        .set_api_profiles(vec![profile("same", "fixture")], "same")
+        .unwrap();
+    desktop.start(file_request(root.path())).unwrap();
+    assert!(desktop.wait(LIMIT));
+    desktop.watch_captions(true).unwrap();
+    let settled = |state: &str| {
+        let results = desktop.snapshot().unwrap().translations;
+        results.len() == 3 && results.iter().all(|item| item.state == state)
+    };
+    until(|| settled("error"));
+    assert_eq!(calls.try_iter().count(), 3);
+    assert_eq!(
+        desktop.snapshot().unwrap().translation_state,
+        "翻译服务连接失败"
+    );
+    let phases = events
+        .try_iter()
+        .filter(|e| e.name == "translation.progress" || e.name == "translation")
+        .map(|e| e.payload["state"].as_str().unwrap().to_owned())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        phases,
+        [
+            "queued", "queued", "queued", "running", "error", "running", "error", "running",
+            "error"
+        ]
+    );
+    available.store(true, Ordering::SeqCst);
+    desktop
+        .configure_captions(CaptionSettings::default())
+        .unwrap();
+    until(|| settled("ready"));
+    assert!(desktop.snapshot().unwrap().translation_state.is_empty());
+    assert_eq!(calls.try_iter().count(), 1); // Three identical confirmed strings.
+    desktop
+        .configure_captions(CaptionSettings::default())
+        .unwrap();
+    assert!(settled("ready"));
+    assert!(calls.try_recv().is_err());
+    desktop.close().unwrap();
+}
+
+#[test]
+fn round7_translation_adapter_handles_offline_endpoint_and_retry_to_chinese() {
+    use lc_meetings::http_transport::{
+        HttpCancellation, HttpCancellationScope, HttpClient, HttpExchange, HttpRequest,
+        HttpResponse,
+    };
+    use lc_service::translation::ApiTranslator;
+    struct Offline(AtomicBool);
+    struct Reply(&'static str);
+    impl HttpClient for Offline {
+        fn cancellation_scope(&self) -> Arc<dyn HttpCancellationScope> {
+            Arc::new(Scope::default())
+        }
+        fn prepare(&self, request: HttpRequest) -> lc_meetings::Result<Box<dyn HttpExchange>> {
+            if !self.0.swap(true, Ordering::SeqCst) {
+                return Err(MeetingError::new("http_connection_failed", "offline"));
+            }
+            let body: Value = serde_json::from_slice(&request.body).unwrap();
+            let prompt: Value =
+                serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
+            assert_eq!(prompt["target_language"], "简体中文");
+            let result = match (prompt["source_language"].as_str(), prompt["text"].as_str()) {
+                (Some("ja"), Some("おはよう")) => "早上好",
+                (Some("en"), Some("Thank you")) => "谢谢",
+                _ => panic!("unexpected translation input"),
+            };
+            Ok(Box::new(Reply(result)))
+        }
+    }
+    impl HttpExchange for Reply {
+        fn cancellation(&self) -> Arc<dyn HttpCancellation> {
+            Arc::new(Scope::default())
+        }
+        fn send(self: Box<Self>) -> lc_meetings::Result<HttpResponse> {
+            let body = json!({"choices":[{"finish_reason":"stop","message":{"content":self.0}}]});
+            Ok(HttpResponse {
+                status: 200,
+                headers: vec![],
+                body: Box::new(io::Cursor::new(body.to_string().into_bytes())),
+            })
+        }
+    }
+    let translator = ApiTranslator::new(
+        &profile("test", "fake"),
+        Arc::new(Offline(AtomicBool::new(false))),
+    )
+    .unwrap();
+    assert!(
+        translator
+            .translate("おはよう", "ja", "zh")
+            .unwrap_err()
+            .contains("翻译服务连接失败")
+    );
+    assert_eq!(
+        translator.translate("おはよう", "ja", "zh").unwrap(),
+        "早上好"
+    );
+    assert_eq!(
+        translator.translate("Thank you", "en", "zh").unwrap(),
+        "谢谢"
     );
 }

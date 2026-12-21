@@ -291,7 +291,7 @@ fn test_turning_translation_off_invalidates_inflight_pending() {
     config.enabled = false;
     assert!(sync(&mut state, &worker, &config, &*factory()));
     assert!(!state.should_submit("captions"));
-    assert_eq!(state.pending_keys(), vec!["pending:0"]);
+    assert_eq!(state.pending_keys(), vec!["pending:0@1"]);
     release.send(()).unwrap();
     wait_for_worker_to_pass_old_result(&worker, &rx);
     assert!(state.translations.is_empty());
@@ -320,6 +320,7 @@ fn caption_translation_passes_clock_and_debounce_to_worker() {
         let update = state
             .project(&[], Some(&caption("pending", text, true)))
             .unwrap();
+        worker.reset_pending(&state.pending_keys());
         submit(&worker, update.units);
     }
     millis.store(149, Ordering::SeqCst);
@@ -424,11 +425,11 @@ fn recent_units_are_bounded_and_pending_queue_is_reset() {
     assert_eq!(state.recent_units("captions").len(), 8);
     assert_eq!(state.recent_units("captions")[0].key, "c3:0");
     let pending = state.pending_keys();
-    assert_eq!(pending, vec!["partial:0"]);
+    assert_eq!(pending, vec!["partial:0@1"]);
     worker.reset_pending(&pending);
     let generation = worker.generation().unwrap();
     let result = TranslationResult {
-        key: "partial:0".into(),
+        key: pending[0].clone(),
         source_text: "暂态".into(),
         text: "译文".into(),
         target_language: "zh".into(),
@@ -442,5 +443,81 @@ fn recent_units_are_bounded_and_pending_queue_is_reset() {
     worker.reset_pending(&state.pending_keys());
     assert!(state.apply_result(&worker, result, str::to_owned).is_none());
     assert!(rx.try_recv().is_err());
+    worker.close();
+}
+
+#[test]
+fn pending_revisions_and_late_identical_results_never_reuse_a_translation() {
+    let (worker, rx) = worker();
+    let (slow, started, release) = slow();
+    let mut state = CaptionTranslationState::default();
+    sync(&mut state, &worker, &CaptionSettings::default(), &*slow);
+    let first = caption("pending", "こんにちは", true);
+    let original = state.project(&[], Some(&first)).unwrap().units;
+    submit(&worker, original.clone());
+    started.recv_timeout(WAIT).unwrap();
+    for text in ["good morning", "こんにちは"] {
+        let update = state
+            .project(&[], Some(&caption("pending", text, true)))
+            .unwrap();
+        worker.reset_pending(&state.pending_keys());
+        assert_ne!(update.units[0].key, original[0].key);
+        submit(&worker, update.units);
+    }
+    release.send(()).unwrap();
+    let ready = receive(&mut state, &worker, &rx);
+    assert_eq!(ready.text, "zh:こんにちは");
+    state.project(&[], None).unwrap();
+    worker.reset_pending(&[]);
+    let next = state.project(&[], Some(&first)).unwrap();
+    assert_ne!(next.units[0].key, ready.key);
+    assert!(state.apply_result(&worker, ready, str::to_owned).is_none());
+    worker.close();
+}
+
+#[test]
+fn japanese_and_english_retry_only_after_an_explicit_resubmission() {
+    struct Endpoint(AtomicU64);
+    impl Translator for Endpoint {
+        fn translate(&self, text: &str, source: &str, target: &str) -> Result<String, String> {
+            assert_eq!(target, "zh");
+            if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err("端点暂不可用".into());
+            }
+            Ok(match (source, text) {
+                ("ja", "こんにちは") => "你好",
+                ("en", "good morning") => "早上好",
+                _ => panic!(),
+            }
+            .into())
+        }
+    }
+    let endpoint = Arc::new(Endpoint(AtomicU64::new(0)));
+    let (worker, rx) = worker();
+    let mut state = CaptionTranslationState::default();
+    sync(&mut state, &worker, &CaptionSettings::default(), &{
+        let endpoint = endpoint.clone();
+        move |_| Ok(endpoint.clone())
+    });
+    for (source, text, expected) in [
+        ("ja", "こんにちは", "你好"),
+        ("en", "good morning", "早上好"),
+    ] {
+        state.observe_language(source);
+        let units = state
+            .project(&[caption(source, text, false)], None)
+            .unwrap()
+            .units;
+        submit(&worker, units);
+        if source == "ja" {
+            assert_eq!(receive(&mut state, &worker, &rx).state, "error");
+            submit(
+                &worker,
+                state.watch(&worker, true, "meeting", "zh").unwrap(),
+            );
+        }
+        assert_eq!(receive(&mut state, &worker, &rx).text, expected);
+    }
+    assert_eq!(endpoint.0.load(Ordering::SeqCst), 3);
     worker.close();
 }

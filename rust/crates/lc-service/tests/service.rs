@@ -293,7 +293,7 @@ fn test_file_chunks_project_semantic_captions_and_reuse_model() {
         assert_eq!(
             projected,
             [
-                &["captions.reset", "captions"],
+                &["captions.reset", "translation.status", "captions"],
                 batch.as_slice(),
                 &batch,
                 &batch,

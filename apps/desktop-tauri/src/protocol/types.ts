@@ -21,7 +21,9 @@ export interface CaptionSettings {
   enabled: boolean; display_mode: 'original' | 'bilingual' | 'translated';
   target_language: string; api_profile_id?: string | null;
 }
+export interface FileProgress { processed_ms: number; total_ms: number | null; committed_chunks?: number; eof?: boolean }
 export interface MeetingMetadata {
+  file_progress?: FileProgress;
   id: string; title: string; started_at: string; ended_at: string | null;
   status: string; summary_cursor: number;
 }
@@ -33,6 +35,8 @@ export interface MeetingRecordingInfo { meeting_id: string; recording_path: stri
 export interface RecordingRetentionPreview { token: string; deletion_count: number; total_bytes: number }
 export interface DeletedMeeting { id: string; directory: string; title: string; current: boolean }
 export interface MeetingItem {
+  file_progress?: FileProgress;
+  id?: string;
   directory: string; title: string; started_at: string; status: string; ended_at?: string | null;
 }
 export interface MeetingContent { text: string }
@@ -104,7 +108,9 @@ export interface StartupInfo {
   theme: Theme; verify_startup: boolean; verify_exit: boolean; verify_pcm: string | null;
   scene?: 'meeting' | 'captions' | null; accent?: { light: string; dark: string }; version: string;
 }
+export interface CaptionVisibility { visible: boolean; epoch: number; revision: number }
 export interface CaptionState {
+  captionEpoch?: number; captionRevision?: number;
   state: string; active: boolean; connected: boolean; mode: SessionMode; status: string; error: string;
   session_id: string | null; audio_source: AudioSourceState; captions: CaptionEntry[];
   pending: CaptionEntry | null; translation_units: TranslationUnit[]; translations: TranslationResult[];

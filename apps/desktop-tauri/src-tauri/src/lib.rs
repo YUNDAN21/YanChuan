@@ -1,4 +1,5 @@
 mod bridge;
+mod caption;
 mod diagnostics;
 mod metrics;
 mod options;
@@ -30,10 +31,8 @@ struct AppState {
     exiting: AtomicBool,
     finished: AtomicBool,
     close_to_tray: AtomicBool,
-    caption: Mutex<Value>,
+    caption: Mutex<caption::CaptionFeed>,
     theme: Mutex<String>,
-    caption_visible: AtomicBool,
-    watching: Mutex<bool>,
     caption_presentation: Mutex<Value>,
     accent: Value,
     _instance_lock: fs::File,
@@ -172,33 +171,17 @@ fn connected(app: &tauri::AppHandle, state: &AppState, hello: &Value) -> Result<
     sync_tray(app, state)
 }
 fn quit(app: tauri::AppHandle) {
-    let state = app.state::<AppState>();
-    if state.exiting.swap(true, Ordering::SeqCst) {
+    // Tray exit, the native close button and ExitRequested share the main
+    // editor's save barrier. A tray hide never enters this path.
+    if app.state::<AppState>().exiting.load(Ordering::SeqCst) {
         return;
     }
-    let _ = sync_tray(&app, &state);
-    if let Some(captions) = app.get_webview_window("captions") {
-        let _ = captions.destroy();
+    restore(&app);
+    if app.emit_to("main", "exit-requested", ()).is_err() {
+        app.state::<AppState>().bridge.inbox.push(json!({
+            "type": "timeout", "message": "无法通知编辑器保存，已取消退出。"
+        }));
     }
-    state.caption_visible.store(false, Ordering::SeqCst);
-    tauri::async_runtime::spawn(async move {
-        if let Some(main) = app.get_webview_window("main") {
-            let _ = main.set_title("言川 · 正在保存并退出…");
-        }
-        if let Err(message) = app.state::<AppState>().bridge.close().await {
-            let state = app.state::<AppState>();
-            state.exiting.store(false, Ordering::SeqCst);
-            let _ = sync_tray(&app, &state);
-            state.bridge.inbox.disconnected(&message);
-            restore(&app);
-            return;
-        }
-        trace(&app.state::<AppState>(), "backend_closed");
-        app.state::<AppState>()
-            .finished
-            .store(true, Ordering::SeqCst);
-        app.exit(0);
-    });
 }
 const WINDOW_DENIED: &str = "此窗口无权执行该操作";
 
@@ -226,10 +209,14 @@ async fn backend_connect(
     reconnect: bool,
 ) -> Result<Value, String> {
     require_main(window.label())?;
+    if state.exiting.load(Ordering::SeqCst) {
+        return Err("应用正在退出".into());
+    }
     let (value, fresh) = state.bridge.connect(reconnect).await?;
     if fresh {
         connected(&app, &state, &value)?;
-        if state.caption_visible.load(Ordering::SeqCst) {
+        let visible = state.caption.lock().unwrap().visible;
+        if visible {
             state
                 .bridge
                 .call("captions.watch", json!({"enabled":true}))
@@ -394,12 +381,11 @@ async fn captions_open(
         window
             .set_ignore_cursor_events(false)
             .map_err(|e| e.to_string())?;
-        window.show().map_err(|e| e.to_string())?;
-        window.set_focus().map_err(|e| e.to_string())?;
         let _ = window.emit("watch-mode", false);
     } else {
         let mut builder = app_webview(&app, "captions")
             .title("言川 · 实时字幕")
+            .visible(false)
             .inner_size(780.0, 290.0)
             .min_inner_size(520.0, 240.0)
             .center()
@@ -419,9 +405,10 @@ async fn captions_open(
         let window = builder.build().map_err(|e| e.to_string())?;
         fit_window(&window, 780.0, 290.0)?;
     }
-    state.caption_visible.store(true, Ordering::SeqCst);
-    *state.watching.lock().unwrap() = false;
-    publish_caption(&app, &state);
+    *state.caption_presentation.lock().unwrap() = json!({});
+    let visibility = state.caption.lock().unwrap().transition(true);
+    app.emit_to("main", "caption-visibility", visibility)
+        .map_err(|e| e.to_string())?;
     state
         .bridge
         .call("captions.watch", json!({"enabled":true}))
@@ -442,7 +429,8 @@ async fn hide_captions(app: &tauri::AppHandle, state: &AppState) -> Result<(), S
         platform::memory_target(&window, true);
         window.hide().map_err(|e| e.to_string())?;
     }
-    state.caption_visible.store(false, Ordering::SeqCst);
+    let visibility = state.caption.lock().unwrap().transition(false);
+    let _ = app.emit_to("main", "caption-visibility", visibility);
     state
         .bridge
         .call("captions.watch", json!({"enabled":false}))
@@ -465,17 +453,50 @@ fn captions_set_watch(
             .emit("watch-mode", enabled)
             .map_err(|e| e.to_string())?;
     }
-    *state.watching.lock().unwrap() = enabled;
-    publish_caption(&app, &state);
+    let mut caption = state.caption.lock().unwrap();
+    caption.watch(enabled);
+    if caption.visible && caption.current.is_object() {
+        let _ = app.emit_to("captions", "caption-state", &caption.current);
+    }
     Ok(())
 }
-fn publish_caption(app: &tauri::AppHandle, state: &AppState) -> Value {
-    let mut current = state.caption.lock().unwrap();
-    current["watching"] = json!(*state.watching.lock().unwrap());
-    if state.caption_visible.load(Ordering::SeqCst) {
-        let _ = app.emit_to("captions", "caption-state", &*current);
+#[tauri::command]
+fn captions_visibility(window: WebviewWindow, state: State<'_, AppState>) -> Result<Value, String> {
+    require_main(window.label())?;
+    Ok(state.caption.lock().unwrap().visibility())
+}
+#[tauri::command]
+fn captions_ready(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    epoch: u64,
+) -> Result<(), String> {
+    if window.label() != "captions" {
+        return Err(WINDOW_DENIED.into());
     }
-    current.clone()
+    // Only reveal the retained WebView after it has accepted this open.
+    let current = {
+        let feed = state.caption.lock().unwrap();
+        feed.visible && feed.epoch == epoch && feed.current.is_object()
+    };
+    if current {
+        window.show().map_err(|e| e.to_string())?;
+        window.set_focus().map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+#[tauri::command]
+fn captions_status(
+    window: WebviewWindow,
+    app: tauri::AppHandle,
+    status: String,
+) -> Result<(), String> {
+    require_main(window.label())?;
+    if let Some(tray) = app.tray_by_id("main-tray") {
+        let text: String = format!("言川 · {status}").chars().take(120).collect();
+        let _ = tray.set_tooltip(Some(text));
+    }
+    Ok(())
 }
 #[tauri::command]
 fn captions_state(
@@ -485,29 +506,19 @@ fn captions_state(
     value: Option<Value>,
 ) -> Result<Value, String> {
     require_app_window(window.label())?;
-    if let Some(mut value) = value {
+    if let Some(value) = value {
         require_main(window.label())?;
         if !value.is_object() {
             return Err("字幕状态必须是对象".into());
         }
-        let mut current = state.caption.lock().unwrap();
-        value["watching"] = json!(*state.watching.lock().unwrap());
-        if value["status"] != current["status"]
-            && let Some(status) = value["status"].as_str()
-            && let Some(tray) = app.tray_by_id("main-tray")
-        {
-            let text: String = format!("言川 · {status}").chars().take(120).collect();
-            let _ = tray.set_tooltip(Some(text));
+        let mut feed = state.caption.lock().unwrap();
+        if feed.replace(value) {
+            app.emit_to("captions", "caption-state", &feed.current)
+                .map_err(|e| e.to_string())?;
         }
-        *current = value;
-        if state.caption_visible.load(Ordering::SeqCst) {
-            let _ = app.emit_to("captions", "caption-state", &*current);
-        }
-        return Ok(current.clone());
+        return Ok(Value::Null);
     }
-    let mut current = state.caption.lock().unwrap().clone();
-    current["watching"] = json!(*state.watching.lock().unwrap());
-    Ok(current)
+    Ok(state.caption.lock().unwrap().current.clone())
 }
 #[tauri::command]
 fn captions_resize(window: tauri::WebviewWindow, expanded: bool) -> Result<(), String> {
@@ -541,6 +552,7 @@ fn captions_presentation(
             return Err("字幕呈现状态必须是对象。".into());
         }
         *state.caption_presentation.lock().unwrap() = value;
+        return Ok(Value::Null);
     }
     Ok(state.caption_presentation.lock().unwrap().clone())
 }
@@ -564,9 +576,25 @@ fn verification_report(
     Ok(())
 }
 #[tauri::command]
-fn app_exit(window: WebviewWindow, app: tauri::AppHandle) -> Result<(), String> {
+async fn app_exit(window: WebviewWindow, app: tauri::AppHandle) -> Result<(), String> {
     require_main(window.label())?;
-    quit(app);
+    let state = app.state::<AppState>();
+    if state.exiting.swap(true, Ordering::SeqCst) {
+        return Ok(());
+    }
+    let _ = sync_tray(&app, &state);
+    if let Err(message) = state.bridge.close().await {
+        state.exiting.store(false, Ordering::SeqCst);
+        let _ = sync_tray(&app, &state);
+        restore(&app);
+        return Err(message);
+    }
+    // Let the normal app exit tear down both WebViews together. Destroying the
+    // caption window separately can race the exit request after a file session.
+    state.caption.lock().unwrap().transition(false);
+    trace(&state, "backend_closed");
+    state.finished.store(true, Ordering::SeqCst);
+    app.exit(0);
     Ok(())
 }
 
@@ -596,10 +624,8 @@ pub fn run() {
         exiting: AtomicBool::new(false),
         finished: AtomicBool::new(false),
         close_to_tray: AtomicBool::new(false),
-        caption: Mutex::new(json!({})),
+        caption: Mutex::default(),
         theme: Mutex::new(cached_theme(&options.launch.data)),
-        caption_visible: AtomicBool::new(false),
-        watching: Mutex::new(false),
         caption_presentation: Mutex::new(json!({})),
         accent: platform::accent_colors().unwrap_or_else(|error| {
             eprintln!("读取系统强调色失败: {error}");
@@ -624,6 +650,9 @@ pub fn run() {
             captions_close,
             captions_set_watch,
             captions_state,
+            captions_visibility,
+            captions_ready,
+            captions_status,
             captions_resize,
             captions_presentation,
             verification_report,
@@ -730,16 +759,23 @@ pub fn run() {
                 }
                 api.prevent_close();
                 if window.label() == "captions" {
+                    // Capture the displayed session before any asynchronous hide/watch work.
+                    let session = {
+                        let feed = state.caption.lock().unwrap();
+                        let caption = &feed.current;
+                        (caption["active"] == true && caption["mode"] == "captions")
+                            .then(|| caption["session_id"].clone())
+                    };
                     let handle = window.app_handle().clone();
                     tauri::async_runtime::spawn(async move {
                         let state = handle.state::<AppState>();
-                        let _ = hide_captions(&handle, &state).await;
-                        if let Ok(snapshot) = state.bridge.call("snapshot", json!({})).await
-                            && snapshot["active"] == true
-                            && snapshot["mode"] == "captions"
-                        {
-                            let _ = state.bridge.call("session.stop", json!({})).await;
+                        if let Some(id) = session {
+                            let _ = state
+                                .bridge
+                                .call("session.stop", json!({"session_id": id}))
+                                .await;
                         }
+                        let _ = hide_captions(&handle, &state).await;
                     });
                 } else if !state.options.verifying() && state.close_to_tray.load(Ordering::SeqCst) {
                     if let Some(tray) = window.app_handle().tray_by_id("main-tray") {

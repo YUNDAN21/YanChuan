@@ -260,3 +260,33 @@ fn tee_finishes_the_receiver_even_when_the_backlog_fails() {
     assert_eq!(tee.close().unwrap_err().to_string(), "close failed");
     assert_eq!(*writer.finished.lock(), 2);
 }
+
+#[test]
+fn consumed_parts_are_reclaimed_without_rebasing_backlog_or_cutting_recording() {
+    let dir = TempDir::new();
+    let writer = Arc::new(Writer::default());
+    let tee = RecordingBacklog::new(
+        Arc::new(PcmSpool::new(Some(dir.path().into()))),
+        writer.clone(),
+    );
+    let parts = || dir.path().read_dir().unwrap().count();
+    for second in 0..185 {
+        tee.append(&vec![if second % 2 == 0 { 0.25 } else { -0.5 }; 16000])
+            .unwrap();
+    }
+    assert_eq!(parts(), 4);
+    tee.release_before(94.0);
+    assert_eq!(parts(), 3);
+    assert_eq!(tee.duration(), 185.0);
+    assert!(tee.samples(59.0, 60.0).is_err());
+    let pcm = tee.samples(119.5, 120.5).unwrap();
+    assert!(pcm[..8000].iter().all(|x| (*x + 0.5).abs() < 1e-4));
+    assert!(pcm[8000..].iter().all(|x| (*x - 0.25).abs() < 1e-4));
+    tee.release_before(180.0);
+    assert_eq!(parts(), 1);
+    tee.append(&[0.0; 16000]).unwrap();
+    tee.finish().unwrap();
+    assert_eq!(writer.bytes.lock().len(), 186 * 32000);
+    tee.close().unwrap();
+    assert_eq!(parts(), 0);
+}

@@ -38,6 +38,20 @@ pub trait ServiceFacade: Send + Sync {
         Err(ServiceError::not_implemented())
     }
 
+    /// Targeted controls can bypass serialized storage commands. Never fall back to
+    /// an unconditional stop/cancel when a caller supplied a stale identity.
+    fn stop_session(&self, _session_id: &str, _cancel: bool) -> Result<()> {
+        Err(ServiceError::not_implemented())
+    }
+
+    fn chat_cancel_request(&self, _meeting_id: &str, _request_id: &str) -> Result<bool> {
+        Err(ServiceError::not_implemented())
+    }
+
+    fn check_meeting_id(&self, _meeting_id: &str) -> Result<()> {
+        Err(ServiceError::not_implemented())
+    }
+
     fn list_meetings(&self) -> Result<Vec<MeetingListItem>> {
         Err(ServiceError::not_implemented())
     }

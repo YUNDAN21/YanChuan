@@ -13,6 +13,11 @@ pub trait AudioSink: Send + Sync {
 }
 
 pub trait Backlog: AudioSink {
+    /// Release only data strictly before this absolute session position.
+    fn release_before(&self, _seconds: f64) {}
+    fn failed(&self) -> bool {
+        false
+    }
     fn close(&self) -> io::Result<()>;
 }
 
@@ -62,6 +67,17 @@ pub trait Capture: Send + Sync {
     fn start(&self) -> Result<()>;
     fn status(&self) -> CaptureStatus;
     fn heartbeat(&self);
+    fn consumed_through(&self, _seconds: f64) {}
+    /// Absolute end of the successfully stored prefix, even after a failed write.
+    fn backlog_end(&self) -> f64 {
+        0.0
+    }
+    fn warnings(&self) -> Vec<String> {
+        Vec::new()
+    }
+    fn interruption(&self) -> Option<AsrError> {
+        None
+    }
     fn window(&self, start: f64, end: f64) -> Result<AudioData>;
     fn stop(&self) -> Result<()>;
 

@@ -117,7 +117,7 @@ impl CaptionHistory {
             return None;
         }
         Some(CaptionEntry {
-            key: "pending".into(),
+            key: format!("pending:{}:{}", self.session, first.id),
             text,
             start_seconds: first.start_seconds,
             pending: true,

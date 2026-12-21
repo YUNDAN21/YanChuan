@@ -29,6 +29,7 @@ export async function verifyPcm(state: DesktopState, file: string) {
   const started = performance.now(), stages: Record<string, number> = {};
   const mark = (name: string) => { stages[name] ??= (performance.now() - started) / 1000; };
   const report: Record<string, unknown> = { success: false, mode: 'pcm', timing_origin: 'verification_started', silent: true, stages };
+  let session: string | undefined;
   let stopObserve: (() => void) | undefined;
   let step = '打开并连接字幕窗';
   try {
@@ -36,7 +37,6 @@ export async function verifyPcm(state: DesktopState, file: string) {
     await waitCaption(value => value.connected);
     mark('captions_opened');
     step = '开始文件转写';
-    let session: string | undefined;
     stopObserve = state.subscribe(() => {
       const current = state.value;
       if (session && current.session_id !== session) return;
@@ -59,7 +59,7 @@ export async function verifyPcm(state: DesktopState, file: string) {
     }
     report.backend_session_mode = finished.mode;
     step = '核对已保存转写';
-    await call('session.stop'); mark('stopped');
+    await call('session.stop', { session_id: session }); mark('stopped');
     const snapshot = await call('snapshot');
     if (snapshot.state !== 'ended' || !snapshot.meeting?.entries.length) throw new Error('真实文件没有保存转写结果');
     const meeting = snapshot.meeting;
@@ -88,7 +88,7 @@ export async function verifyPcm(state: DesktopState, file: string) {
   } catch (error) { report.error = step + '失败'; state.fail(error); }
   finally {
     stopObserve?.();
-    try { if (state.value.active) await call('session.stop'); }
+    try { if (session && state.value.active) await call('session.stop', { session_id: session }); }
     catch (error) { report.success = false; report.stop_error = '无法停止文件转写'; state.fail(error); }
     mark('total');
     await verification_report({ value: report });

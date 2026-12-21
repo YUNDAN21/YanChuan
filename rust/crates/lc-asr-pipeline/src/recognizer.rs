@@ -54,6 +54,13 @@ impl RecognizerOptions {
     }
 }
 
+/// Exact decoder position. Rounded transcript timestamps are display-only.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct FileCursor {
+    pub chunks: u64,
+    pub end_seconds: f64,
+}
+
 pub type FileProgressCallback<'a> = dyn FnMut(FileProgress) -> Result<()> + 'a;
 
 /// One inference path shared by live windows and sequential file chunks.
@@ -215,9 +222,33 @@ impl Recognizer {
         source: AudioSource<'_>,
         language: Option<&str>,
         context: &str,
+        on_segment: Option<&mut FileProgressCallback<'_>>,
+        cancel: Option<&dyn Cancellation>,
+        grouper: Option<&mut dyn SentenceGrouper>,
+    ) -> Result<TranscriptionResult> {
+        self.transcribe_file_from(
+            source,
+            language,
+            context,
+            on_segment,
+            cancel,
+            grouper,
+            FileCursor::default(),
+        )
+    }
+
+    /// Replay decoder windows only. This preserves silence cuts, FLAC buffering
+    /// and resampling. Returned segments describe the suffix, with absolute IDs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn transcribe_file_from(
+        &self,
+        source: AudioSource<'_>,
+        language: Option<&str>,
+        context: &str,
         mut on_segment: Option<&mut FileProgressCallback<'_>>,
         cancel: Option<&dyn Cancellation>,
         grouper: Option<&mut dyn SentenceGrouper>,
+        cursor: FileCursor,
     ) -> Result<TranscriptionResult> {
         let normalized = normalize_language(language)?;
         let started = Instant::now();
@@ -229,6 +260,13 @@ impl Recognizer {
         let mut silent = true;
         let mut detected = "unknown".to_owned();
         let mut duration = 0.0;
+        let mut skipped = 0;
+        let mismatch = || {
+            AsrError::new(
+                "invalid_checkpoint",
+                "原文件的分段与断点不一致，已停止续写。",
+            )
+        };
         let _admission = self.admit()?;
         // Reconstruct the source for the iterator's borrow of the decoder.
         let chunk_seconds = self.options.chunk_seconds;
@@ -247,10 +285,26 @@ impl Recognizer {
             }
             let decoding = Instant::now();
             let Some(chunk) = iterator.next() else {
+                if skipped != cursor.chunks || (skipped > 0 && segments.is_empty()) {
+                    return Err(mismatch());
+                }
                 break;
             };
             let chunk = chunk?;
             timing.decode_seconds += decoding.elapsed().as_secs_f64();
+            if skipped < cursor.chunks {
+                if chunk.start != duration || chunk.boundary == "end" {
+                    return Err(mismatch());
+                }
+                skipped += 1;
+                duration = chunk.end;
+                continue;
+            }
+            if segments.is_empty()
+                && (duration != cursor.end_seconds || skipped > 0 && chunk.start != duration)
+            {
+                return Err(mismatch());
+            }
             let (recognition, chunk_timing) =
                 self.infer(&chunk.audio, normalized, context, cancel)?;
             timing.queue_seconds += chunk_timing.queue_seconds;
@@ -261,11 +315,12 @@ impl Recognizer {
             if !chunk.audio.is_silent() {
                 detected.clone_from(&recognition.language);
             }
+            let final_chunk = chunk.boundary == "end";
             let segment = Segment {
                 language: recognition.language,
                 boundary: chunk.boundary,
                 ..Segment::new(
-                    segments.len() as u64,
+                    cursor.chunks + segments.len() as u64,
                     round_ndigits(chunk.start, 4),
                     round_ndigits(chunk.end, 4),
                     recognition.text,
@@ -277,12 +332,17 @@ impl Recognizer {
                 sections.extend(completed.iter().cloned());
                 callback(FileProgress {
                     processed_seconds: duration,
-                    chunks_completed: segments.len() as u64,
+                    chunks_completed: cursor.chunks + segments.len() as u64,
                     segment,
                     semantic_sections: completed,
                 })?;
             } else {
                 sections.extend(completed);
+            }
+            // A stop arriving during the final inference cannot revoke an
+            // already committed end-of-file window. Flush its semantic tail.
+            if final_chunk {
+                break;
             }
         }
         drop(iterator);
@@ -305,7 +365,7 @@ impl Recognizer {
         );
         Ok(TranscriptionResult {
             recognition,
-            chunks_completed: segments.len() as u64,
+            chunks_completed: cursor.chunks + segments.len() as u64,
             segments,
             semantic_sections: sections,
         })

@@ -31,3 +31,4 @@ crossbeam-channel.workspace = true
 uuid.workspace = true
 chrono.workspace = true
 windows-sys.workspace = true
+windows = { workspace = true, features = ["Win32_Media_MediaFoundation"] }

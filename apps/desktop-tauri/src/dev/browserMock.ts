@@ -7,7 +7,7 @@ import { createMockRegistry, type EmitMockEvent } from './mock';
 
 type Fixture = Record<string, any>;
 type CaptionMessage = { name: 'caption-state'; value: CaptionState }
-  | { name: 'caption-state.request' }
+  | { name: 'caption-state.request' | 'caption-state.closed' }
   | { name: 'captions.configure'; id: string; value: CaptionSettings }
   | { name: 'captions.configured'; id: string; success: boolean };
 type MockEvent = { [K in BackendEventName]: { name: K; payload: BackendPayloads[K] } }[BackendEventName];
@@ -20,6 +20,7 @@ export function createBrowserMock(query: URLSearchParams, channel: Pick<Broadcas
   const commands = new Map<string, number>();
   const clone = <T,>(value: T): T => structuredClone(value);
   let seq = 0, backendSeq = 0, deviceReads = 0, watching = query.has('watch');
+  let captionVisibility = { visible: false, epoch: 0, revision: 0 };
   const today = new Date(); today.setHours(10, 30, 0, 0);
   const started = today.toISOString(), ended = new Date(today.getTime() + 4 * 1000).toISOString();
   const markdown = [
@@ -52,8 +53,9 @@ export function createBrowserMock(query: URLSearchParams, channel: Pick<Broadcas
     if (isCaption) {
       if (data.name === 'caption-state') { caption = { ...data.value, watching }; emit('caption-state', caption); }
       if (data.name === 'captions.configured') captionRequests.get(data.id)?.(data.success);
-    } else if (data.name === 'caption-state.request') {
-      post({ name: 'caption-state', value: caption });
+    } else if (data.name === 'caption-state.request' || data.name === 'caption-state.closed') {
+      captionVisibility = { visible: data.name === 'caption-state.request', epoch: captionVisibility.epoch + 1, revision: 0 };
+      emit('caption-visibility', captionVisibility);
     } else if (data.name === 'captions.configure') {
       void backend('captions.configure', captionSettings(data.value)).then(
         () => post({ name: 'captions.configured', id: data.id, success: true }),
@@ -198,10 +200,14 @@ export function createBrowserMock(query: URLSearchParams, channel: Pick<Broadcas
         break;
       case 'set_theme': configuration.appearance = args.mode; break;
       case 'startup_stage': document.documentElement.dataset[args.name] = 'ready'; break;
+      case 'captions_visibility': result = clone(captionVisibility); break;
+      case 'captions_ready':
+      case 'captions_status': break;
       case 'captions_state':
         if (!isCaption && args.value) {
           caption = { ...clone(args.value), watching };
           post({ name: 'caption-state', value: caption });
+          result = null; break;
         } else if (isCaption) post({ name: 'caption-state.request' });
         result = clone(caption); break;
       case 'captions_set_watch': watching = args.enabled; caption.watching = watching; emit('caption-state', caption); break;
@@ -251,7 +257,10 @@ export function createBrowserMock(query: URLSearchParams, channel: Pick<Broadcas
 
 let browserMock: ReturnType<typeof createBrowserMock> | undefined;
 function currentMock() {
-  return browserMock ??= createBrowserMock(new URLSearchParams(location.search), new BroadcastChannel('yanchuan-tauri-ui-preview'));
+  if (browserMock) return browserMock;
+  const query = new URLSearchParams(location.search), channel = new BroadcastChannel('yanchuan-tauri-ui-preview');
+  if (query.has('captions')) addEventListener('pagehide', () => channel.postMessage({ name: 'caption-state.closed' }));
+  return browserMock = createBrowserMock(query, channel);
 }
 export const invoke: ReturnType<typeof createBrowserMock>['invoke'] = (command, args) => currentMock().invoke(command, args);
 export const listen: ReturnType<typeof createBrowserMock>['listen'] = (name, handler) => currentMock().listen(name, handler);

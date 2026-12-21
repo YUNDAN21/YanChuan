@@ -203,6 +203,11 @@ pub fn verification_clipboard(
     if state.options.launch.pcm.is_none() {
         return Err("此窗口无权执行该操作".into());
     }
+    if std::env::var_os("YANCHUAN_VERIFY_SKIP_CLIPBOARD").as_deref()
+        == Some(std::ffi::OsStr::new("1"))
+    {
+        return Ok(Some("本次无声验证已跳过系统剪贴板。".into()));
+    }
     #[cfg(windows)]
     return clipboard::verify(&window, &text);
     #[cfg(not(windows))]
@@ -362,7 +367,24 @@ pub async fn recording_open(window: WebviewWindow) -> Result<Option<PathBuf>, St
         .dialog()
         .file()
         .set_parent(&window)
-        .add_filter("录音", &["wav", "flac"])
+        .add_filter(
+            "录音和视频",
+            &[
+                "wav", "flac", "mp3", "m4a", "aac", "wma", "m4b", "mp4", "mov", "3gp", "ogg",
+                "oga", "opus", "webm", "mka", "mkv", "amr", "aiff", "aif", "ape",
+            ],
+        )
+        .add_filter(
+            "常用录音",
+            &["wav", "flac", "mp3", "m4a", "aac", "wma", "m4b"],
+        )
+        .add_filter("视频中的音频", &["mp4", "mov", "3gp", "webm", "mkv"])
+        .add_filter(
+            "更多格式（需要 FFmpeg）",
+            &[
+                "ogg", "oga", "opus", "webm", "mka", "mkv", "amr", "aiff", "aif", "ape",
+            ],
+        )
         .pick_file(move |file| {
             let _ = send.send(dialog_result(file));
         });

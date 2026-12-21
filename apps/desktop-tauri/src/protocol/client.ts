@@ -1,7 +1,7 @@
 import { invoke } from '../bridge';
 import type { BackendSubscription } from './events';
 import type {
-  ApiProfile, AudioSource, AudioSourceState, CaptionPresentation, CaptionSettings, CaptionState,
+  ApiProfile, AudioSource, AudioSourceState, CaptionPresentation, CaptionSettings, CaptionState, CaptionVisibility,
   ChatContextState, ChatContextUsage, ChatConversation, Configuration, DeletedMeeting, DeviceInfo,
   ExportStatus, Hello, InputSelection, MeetingContent, MeetingData, MeetingItem, MeetingMetadata,
   ModelDownload, ModelInventory, ModelPreferences, NoteEntry, NoteGroup, ProfileModelCatalog,
@@ -16,7 +16,7 @@ export interface BackendMethods {
   'appearance.set': Method<{ mode: Theme }, boolean>;
   'captions.configure': Method<CaptionSettings, boolean>;
   'captions.watch': Method<{ enabled: boolean }, boolean>;
-  'chat.cancel': Method<{ request_id?: string | null }, boolean>;
+  'chat.cancel': Method<{ meeting_id: string; request_id: string }, boolean>;
   'chat.compress': Method<{ meeting_id: string }, { meeting_id: string; request_id: string }>;
   'chat.configure': Method<{
     api_profile_id?: string | null; context_tokens?: number | null;
@@ -24,16 +24,16 @@ export interface BackendMethods {
   }, boolean>;
   'chat.context.reset': Method<{ meeting_id: string }, ChatContextState>;
   'chat.list': Method<NoParams, ChatConversation>;
-  'chat.send': Method<{ question: string }, { request_id: string; meeting_id: string; estimated_tokens: number }>;
+  'chat.send': Method<{ meeting_id: string; question: string }, { request_id: string; meeting_id: string; estimated_tokens: number }>;
   'chat.usage': Method<{ question?: string }, ChatContextUsage>;
   'configuration.get': Method<NoParams, Configuration>;
   'devices.list': Method<NoParams, DeviceInfo[]>;
-  'meetings.content': Method<{ kind?: 'all' | 'transcript' | 'summaries' }, MeetingContent>;
+  'meetings.content': Method<{ meeting_id: string; kind?: 'all' | 'transcript' | 'summaries' }, MeetingContent>;
   'meetings.delete': Method<{ directory: string }, DeletedMeeting>;
-  'meetings.export': Method<NoParams, ExportStatus>;
+  'meetings.export': Method<{ meeting_id?: string }, ExportStatus>;
   'meetings.list': Method<NoParams, MeetingItem[]>;
-  'meetings.open': Method<{ directory: string }, MeetingData>;
-  'meetings.rename': Method<{ title: string }, MeetingMetadata>;
+  'meetings.open': Method<{ directory: string; event_only?: boolean }, MeetingData | Pick<MeetingData, 'directory' | 'metadata'>>;
+  'meetings.rename': Method<{ meeting_id: string; title: string }, MeetingMetadata>;
   'models.cancel': Method<NoParams, boolean>;
   'models.configure': Method<Omit<ModelPreferences, 'device' | 'source'> & { device?: string; source?: string }, ModelInventory>;
   'models.download': Method<NoParams, ModelDownload>;
@@ -55,11 +55,11 @@ export interface BackendMethods {
   'recordings.preview': Method<Retention, RecordingRetentionPreview>;
   'schedule.set': Method<{ minutes: number; automatic: boolean }, boolean>;
   'session.source': Method<{ source: AudioSource; session_id: string | null }, AudioSourceState>;
-  'session.start': Method<{ mode?: 'meeting' | 'file' | 'captions'; title?: string; file?: string | null; selection?: InputSelection }, { session_id: string }>;
-  'session.stop': Method<{ cancel?: boolean }, boolean>;
+  'session.start': Method<{ mode?: 'meeting' | 'file' | 'captions'; title?: string; resume?: { meeting_id: string; committed_chunks: number }; file?: string | null; selection?: InputSelection }, { session_id: string }>;
+  'session.stop': Method<{ session_id: string | null; cancel?: boolean }, boolean>;
   snapshot: Method<NoParams, Snapshot>;
   'subtitle.split': Method<{ text: string; width: number; glyph_widths?: Record<string, number> }, string[]>;
-  'summary.request': Method<NoParams, boolean>;
+  'summary.request': Method<{ meeting_id?: string }, boolean>;
   'templates.defaults': Method<NoParams, PromptTemplate[]>;
   'templates.save': Method<{ templates: PromptTemplate[]; selected_id: string }, boolean>;
   'window.configure': Method<{ close_to_tray: boolean }, boolean>;
@@ -84,9 +84,14 @@ export const set_theme = (args: { mode: Theme }) => invoke<null>('set_theme', ar
 export const captions_open = () => invoke<null>('captions_open');
 export const captions_close = () => invoke<null>('captions_close');
 export const captions_set_watch = (args: { enabled: boolean }) => invoke<null>('captions_set_watch', args);
-export const captions_state = (args?: { value?: CaptionState }) => invoke<Partial<CaptionState>>('captions_state', args);
+export const captions_visibility = () => invoke<CaptionVisibility>('captions_visibility');
+export const captions_status = (args: { status: string }) => invoke<null>('captions_status', args);
+export const captions_ready = (args: { epoch: number }) => invoke<null>('captions_ready', args);
+export const captions_state = () => invoke<CaptionState | null>('captions_state');
+export const publishCaption = (value: CaptionState & { captionEpoch: number; captionRevision: number }) => invoke<null>('captions_state', { value });
 export const captions_resize = (args: { expanded: boolean }) => invoke<null>('captions_resize', args);
-export const captions_presentation = (args?: { value?: CaptionPresentation }) => invoke<CaptionPresentation | { ready?: false }>('captions_presentation', args);
+export const captions_presentation = () => invoke<CaptionPresentation | { ready?: false }>('captions_presentation');
+export const reportCaption = (value: CaptionPresentation) => invoke<null>('captions_presentation', { value });
 export const recording_open = () => invoke<string | null>('recording_open');
 export const verification_report = (args: { value: Record<string, unknown> }) => invoke<null>('verification_report', args);
 export const verification_clipboard = (args: { text: string }) => invoke<string | null>('verification_clipboard', args);

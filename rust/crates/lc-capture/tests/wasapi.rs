@@ -465,7 +465,10 @@ fn heartbeat_expiration_and_persist_overrun_are_reported() {
     assert_eq!(idle.status().state, CaptureState::Recording);
     host.time(100.5);
     wait_until(|| idle.status().state == CaptureState::Stopped);
-    assert_eq!(idle.warnings(), ["客户端失联，录音已自动停止。"]);
+    assert_eq!(
+        idle.warnings(),
+        ["识别长时间未响应，录音已自动停止，请核对末尾内容。"]
+    );
 
     let capture = host.recording(
         "system",
@@ -635,4 +638,113 @@ fn device_enumeration_terminates_the_host_after_success_and_error() {
             ]
         );
     }
+}
+
+#[test]
+fn stop_preserves_partial_tail_at_sample_precision_and_reports_cache_failure() {
+    let _serial = RECORDING_TEST.lock();
+    let host = FakeHost::default();
+    let dir = TempDir::new();
+    let writer = Arc::new(Writer::default());
+    let tee = Arc::new(RecordingBacklog::new(
+        Arc::new(PcmSpool::new(Some(dir.path().join("missing")))),
+        writer.clone(),
+    ));
+    let capture = host.recording(
+        "system",
+        RecordingOptions {
+            backlog: Some(tee),
+            ..Default::default()
+        },
+    );
+    capture.start().unwrap();
+    let input = host.latest(System);
+    host.emit_at(100.1, || {
+        input.pcm(&[0.2; 1600], 2);
+    });
+    host.emit_at(100.2, || {
+        input.pcm(&[0.3; 1600], 2);
+    });
+    let (entered, release) = host.gate("stop", System);
+    host.time(100.2 + 127.0 / 16000.0);
+    capture.request_stop();
+    entered.recv_timeout(WAIT).unwrap();
+    host.time(101.0);
+    input.pcm(&[0.7; 127], lc_capture::INPUT_TAIL);
+    release.send(()).unwrap();
+    capture.stop().unwrap();
+    assert_eq!(capture.status().duration_seconds, 3327.0 / 16000.0);
+    let bytes = writer.bytes.lock();
+    assert_eq!(bytes.len(), 3327 * 2);
+    assert!(
+        bytes[6400..]
+            .chunks_exact(2)
+            .all(|s| i16::from_le_bytes([s[0], s[1]]) == (0.7 * 32767.0) as i16)
+    );
+    let warnings = capture.warnings();
+    assert_eq!(warnings.len(), 2);
+    assert!(warnings[0].contains("不连续"));
+    assert!(warnings[1].contains("缓存读写失败"));
+    capture.close().unwrap();
+}
+
+#[test]
+fn switch_clips_only_the_overlapping_tail_and_warns_once() {
+    let _serial = RECORDING_TEST.lock();
+    let host = FakeHost::default();
+    let capture = active_system(&host);
+    let input = host.latest(System);
+    host.time(100.1);
+    input.emit(0.2, 0.1);
+    let (entered, release) = host.gate("stop", System);
+    host.time(100.105);
+    let change = capture.set_source("microphone").unwrap();
+    entered.recv_timeout(WAIT).unwrap();
+    host.time(100.205);
+    input.pcm(&[0.7; 127], lc_capture::INPUT_TAIL);
+    host.latest(Microphone).emit(0.4, 0.1);
+    release.send(()).unwrap();
+    assert_eq!(change.wait_timeout(WAIT).unwrap().unwrap(), "microphone");
+    capture.stop().unwrap();
+    assert_window(&capture, 0.0, 0.1, 0.2);
+    assert_window(&capture, 0.1, 0.105, 0.7);
+    assert_window(&capture, 0.105, 0.205, 0.4);
+    assert_eq!(capture.warnings().len(), 1);
+    assert!(capture.warnings()[0].contains("尾帧"));
+    capture.close().unwrap();
+}
+
+#[test]
+fn backlog_keeps_unread_audio_at_89_and_91_seconds_and_releases_after_consume() {
+    use lc_capture::Capture;
+    let _serial = RECORDING_TEST.lock();
+    let host = FakeHost::default();
+    let dir = TempDir::new();
+    let spool = Arc::new(PcmSpool::new(Some(dir.path().into())));
+    let capture = host.recording(
+        "system",
+        RecordingOptions {
+            backlog: Some(spool.clone()),
+            ..Default::default()
+        },
+    );
+    capture.start().unwrap();
+    for second in [1, 30, 60, 89, 91] {
+        host.emit_at(100.0 + f64::from(second), || {
+            host.latest(System).emit(0.5, 1.0);
+        });
+        capture.heartbeat();
+        wait_until(|| spool.duration() >= f64::from(second) - 0.3);
+        if second >= 89 {
+            assert_pcm(capture.window(0.0, 1.0).unwrap().samples(), 0.5, 1e-4);
+        }
+    }
+    capture.stop().unwrap();
+    capture.consumed_through(64.9);
+    assert_eq!(dir.path().read_dir().unwrap().count(), 2);
+    capture.consumed_through(65.0);
+    assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+    assert_pcm(&spool.samples(90.0, 91.0).unwrap(), 0.5, 1e-4);
+    capture.close().unwrap();
+    assert_eq!(dir.path().read_dir().unwrap().count(), 0);
 }

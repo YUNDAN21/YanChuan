@@ -79,11 +79,11 @@ async function checkMeetingActions(meeting: MeetingData) {
     write: async ({ text }: { text: string }) => { clipboard.push(text); return null; },
     notify: (text: string) => { notices.push(text); },
   };
-  for (const kind of ['all', 'transcript', 'summaries'] as const) await copyMeetingContent(kind, io);
+  for (const kind of ['all', 'transcript', 'summaries'] as const) await copyMeetingContent(kind, 'fixture', io);
   check(notices.join(',') === '已复制会议全部内容,已复制全部转写,已复制全部总结', '复制通知不同于 WinUI');
   check(clipboard.join('') === '原文 all\n原文 transcript\n原文 summaries\n', '更改了后台返回的原文');
-  await copyMeetingContent('all', { ...io, content: async () => ({ text: ' \n' }) });
-  await rejected(() => copyMeetingContent('all', { ...io, write: async () => { throw new Error('剪贴板写入失败'); } }), '剪贴板写入失败');
+  await copyMeetingContent('all', 'fixture', { ...io, content: async () => ({ text: ' \n' }) });
+  await rejected(() => copyMeetingContent('all', 'fixture', { ...io, write: async () => { throw new Error('剪贴板写入失败'); } }), '剪贴板写入失败');
   check(notices.length === 3 && clipboard.length === 3, '空内容或写入异常仍提示复制成功');
 
   const transcriptCard = renderToStaticMarkup(createElement(TranscriptActions, { meeting, connected: true, busy: false }));
@@ -154,7 +154,7 @@ export async function runChecks() {
   check(warning().includes('无法写入导出文件') && !buttonDisabled(warning(), '重试导出'), '导出失败未展示警告和重试');
   check((await call('meetings.export')).success && warning() === '', '重试成功后警告未消失');
   check(!await call('summary.request'), '已成功总结的转写再次产生总结');
-  check((await call('meetings.content', { kind: 'summaries' })).text.includes('独立转写 A'), '模拟总结未保存到对应会议');
+  check((await call('meetings.content', { meeting_id: model.meeting!.metadata.id, kind: 'summaries' })).text.includes('独立转写 A'), '模拟总结未保存到对应会议');
 
   const stopNotes = bus.subscribe('notes.changed', ({ action }) => {
     actions.push(action);

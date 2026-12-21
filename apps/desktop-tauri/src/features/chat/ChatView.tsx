@@ -79,12 +79,12 @@ function MeetingChat({ meeting, configuration, connected, messages, activity, co
   }
 
   function send(text: string, clearDraft: boolean) {
-    if (!canSend || !text.trim()) return;
+    if (!meetingId || !canSend || !text.trim()) return;
     clearActionError();
     void perform(async () => {
       if (clearDraft) setSendingQuestion(true);
       try {
-        await backend_call('chat.send', { question: text });
+        await backend_call('chat.send', { meeting_id: meetingId, question: text });
         if (clearDraft) setQuestion(draft => draft === text ? '' : draft);
       } catch (error) {
         showActionError(errorText(error));
@@ -101,7 +101,8 @@ function MeetingChat({ meeting, configuration, connected, messages, activity, co
 
   function cancel() {
     const requestId = compressing ? context.request_id : pending?.request_id;
-    void perform(() => backend_call('chat.cancel', requestId ? { request_id: requestId } : {}));
+    if (!meetingId || !requestId) return;
+    void perform(() => backend_call('chat.cancel', { meeting_id: meetingId, request_id: requestId }));
   }
 
   return <section className="ft-chat-view" aria-label="会议问答">

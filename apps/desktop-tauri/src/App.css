@@ -98,8 +98,15 @@ button:where(.ui-button):hover { background: var(--hover); }
 .card > header strong { font-size: 15px; font-weight: 600; }
 .card > header small { flex: 1; color: var(--muted); font-size: 12px; }
 .card-content { overflow: auto; min-height: 0; flex: 1; scrollbar-gutter: stable; }
+.transcript-hit-area { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+/* Route native drag hit testing back through the scrolling text, even over the footer. */
+.shell:has(.transcript-hit-area:active) { overflow: clip; }
+.transcript-card:has(.transcript-hit-area:active) { overflow: visible; }
+.transcript-hit-area:active { z-index: 51; margin: -100vh -100vw; padding: 100vh 100vw; }
 .transcript-content { padding: 8px 20px; }
 .transcript-block { content-visibility: auto; contain-intrinsic-block-size: auto 672px; }
+/* The growing tail can shift the viewport after a resize, even when following is paused. */
+.transcript-block:last-child { overflow-anchor: none; }
 .transcript { display: grid; grid-template-columns: 64px minmax(0, 1fr); column-gap: 12px; padding: 8px 0; }
 :is(.transcript, .summary, .caption-history) time { color: var(--tertiary); font-size: 12px; line-height: 26px; }
 .transcript p { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 15px; line-height: 26px; user-select: text; }

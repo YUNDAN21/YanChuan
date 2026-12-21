@@ -7,9 +7,12 @@ import type {
 export interface BackendPayloads {
   state: Pick<Snapshot, 'state' | 'mode' | 'active'>;
   'session.source': AudioSourceState;
+  'capture.warning': string;
   'meeting.loaded': MeetingData;
+  'meeting.cleared': string;
   'meeting.recording': MeetingRecordingInfo;
   'meeting.renamed': MeetingMetadata;
+  'meeting.status': MeetingMetadata;
   'meeting.deleted': DeletedMeeting;
   'chat.updated': ChatConversation;
   'chat.activity': ChatActivityUpdate;
@@ -17,11 +20,14 @@ export interface BackendPayloads {
   transcript: TranscriptEntry;
   captions: { confirmed: CaptionEntry[]; pending: CaptionEntry | null };
   'captions.reset': null;
+  'captions.cleared': null;
   'translation.units': { units: TranslationUnit[]; removed: string[] };
   translation: TranslationResult;
-  'translation.reset': null;
+  'translation.progress': TranslationResult;
+  'translation.reset': number | null;
+  'translation.paused': number | null;
   'translation.status': string;
-  'summary.summary': SummaryEntry;
+  'summary.summary': SummaryEntry & { meeting_id?: string };
   'summary.busy': boolean;
   'summary.error': string;
   'summary.export': string;
@@ -49,7 +55,7 @@ export type ConnectedEvent = { seq: number; type: 'connected'; hello: Hello };
 export type DisconnectedEvent = { seq: number; type: 'disconnected'; message: string };
 export type BackendEventEnvelope = {
   [K in BackendEventName]: { seq: number; type: 'event'; name: K; data: BackendEvent<K> }
-}[BackendEventName] | ConnectedEvent | DisconnectedEvent;
+}[BackendEventName] | ConnectedEvent | DisconnectedEvent | { seq: number; type: 'timeout'; message: string };
 
 export interface BackendSubscription {
   hello: Hello | null;

@@ -1,8 +1,9 @@
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use lc_pycompat::{JsonOptions, json_dumps, strip};
 use parking_lot::Mutex;
@@ -16,6 +17,16 @@ pub const EXPORT_ERROR: &str =
     "会议内容已保存，导出文件写入失败；请检查目录权限或磁盘空间后重试导出。";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileProgress {
+    pub processed_ms: i64,
+    pub total_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub committed_chunks: Option<i64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub eof: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MeetingMetadata {
     pub id: String,
     pub title: String,
@@ -23,6 +34,8 @@ pub struct MeetingMetadata {
     pub ended_at: Option<String>,
     pub status: String,
     pub summary_cursor: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_progress: Option<FileProgress>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -72,6 +85,8 @@ pub struct MeetingListItem {
     pub ended_at: Option<String>,
     pub status: String,
     pub summary_cursor: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_progress: Option<FileProgress>,
     #[serde(serialize_with = "crate::path::serialize")]
     pub directory: PathBuf,
 }
@@ -162,6 +177,10 @@ impl Inner {
     }
 }
 
+fn invalid_cursor() -> MeetingError {
+    MeetingError::request_failed("文件断点或正文已变化，请重新打开会议。无法确认时请从头导入。")
+}
+
 fn closed() -> MeetingError {
     MeetingError::request_failed("Cannot operate on a closed database.")
 }
@@ -199,9 +218,17 @@ impl MeetingStore {
         let last = last_entry_locked(db)?;
         if let Some(cache) = &inner.reference_cache
             && cache.meeting_id == metadata.id
-            && cache.title == metadata.title
-            && cache.through_entry == last
+            && cache.through_entry <= last
         {
+            if cache.title == metadata.title && cache.through_entry == last {
+                return Ok(cache.clone());
+            }
+            let tail = entries_locked(db, cache.through_entry, last)?;
+            // In-flight questions own immutable Arcs. Only copy the prefix when it is still shared.
+            let cache = inner.reference_cache.as_mut().unwrap();
+            let reference = std::sync::Arc::make_mut(cache);
+            reference.title = metadata.title;
+            reference.extend(&tail);
             return Ok(cache.clone());
         }
         let entries = entries_locked(db, 0, last)?;
@@ -234,6 +261,14 @@ impl MeetingStore {
     }
 
     pub fn create(root: &Path, title: &str) -> Result<Self> {
+        Self::create_session(root, title, false)
+    }
+
+    pub fn create_file(root: &Path, title: &str) -> Result<Self> {
+        Self::create_session(root, title, true)
+    }
+
+    fn create_session(root: &Path, title: &str, file: bool) -> Result<Self> {
         let id = Uuid::new_v4().simple().to_string();
         let directory = root.join(format!(
             "{}-{}",
@@ -251,6 +286,18 @@ impl MeetingStore {
             let db = inner.db_mut()?;
             db.execute_batch(SCHEMA).map_err(db_error)?;
             let tx = db.transaction().map_err(db_error)?;
+            if file {
+                tx.execute_batch(
+                    "ALTER TABLE meeting ADD COLUMN file_processed_ms INTEGER NOT NULL DEFAULT 0;
+                     ALTER TABLE meeting ADD COLUMN file_total_ms INTEGER;
+                     ALTER TABLE meeting ADD COLUMN file_source TEXT;
+                     ALTER TABLE meeting ADD COLUMN file_chunks INTEGER;
+                     ALTER TABLE meeting ADD COLUMN file_position INTEGER;
+                     ALTER TABLE meeting ADD COLUMN file_entries INTEGER;
+                     ALTER TABLE meeting ADD COLUMN file_eof INTEGER NOT NULL DEFAULT 0;",
+                )
+                .map_err(db_error)?;
+            }
             let title = strip(title);
             let title = if title.is_empty() {
                 "未命名会议"
@@ -296,6 +343,134 @@ impl MeetingStore {
         end_seconds: f64,
         text: &str,
     ) -> Result<Option<TranscriptEntry>> {
+        self.append_chunk(source_key, start_seconds, end_seconds, text, None, None)
+    }
+
+    /// The private source descriptor stays in SQLite, never in meeting exports.
+    pub fn bind_file(&self, source: &str, total_ms: Option<i64>) -> Result<()> {
+        let n=self.inner.lock().db()?.execute(
+            "UPDATE meeting SET file_source=?, file_total_ms=?, file_chunks=0, file_position=0, file_entries=0
+             WHERE file_source IS NULL AND file_processed_ms=0 AND NOT EXISTS(SELECT 1 FROM transcript)",
+            params![source,total_ms]).map_err(db_error)?;
+        if n != 1 {
+            return Err(invalid_cursor());
+        }
+        Ok(())
+    }
+
+    /// Pin the decoder and actual PCM duration together, before the first commit.
+    pub fn bind_decoded_file(&self, previous: &str, source: &str, total_ms: i64) -> Result<()> {
+        let n = self
+            .inner
+            .lock()
+            .db()?
+            .execute(
+                "UPDATE meeting SET file_source=?, file_total_ms=?
+             WHERE file_source=? AND file_total_ms IS NULL AND file_chunks=0
+             AND file_processed_ms=0 AND file_eof=0 AND NOT EXISTS(SELECT 1 FROM transcript)",
+                params![source, total_ms, previous],
+            )
+            .map_err(db_error)?;
+        if n != 1 {
+            return Err(invalid_cursor());
+        }
+        Ok(())
+    }
+
+    pub fn file_cursor(&self, expected: i64) -> Result<(String, f64, Option<i64>)> {
+        let inner = self.inner.lock();
+        let db = inner.db()?;
+        let (source, bits, ms, total): (String, i64, i64, Option<i64>) = db
+            .query_row(
+                "SELECT file_source,file_position,file_processed_ms,file_total_ms FROM meeting
+             WHERE file_chunks=? AND file_eof=0 AND file_entries=(SELECT COUNT(*) FROM transcript)
+             AND file_entries=(SELECT COALESCE(MAX(id),0) FROM transcript)
+             AND status IN ('stopped','cancelled','error','interrupted')",
+                [expected],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .map_err(|_| invalid_cursor())?;
+        let end = f64::from_bits(bits as u64);
+        if expected < 0
+            || !end.is_finite()
+            || end < 0.0
+            || (end == 0.0) != (expected == 0)
+            || (end * 1000.).round() as i64 != ms
+            || total.map_or(expected != 0, |total| ms >= total)
+        {
+            return Err(invalid_cursor());
+        }
+        Ok((source, end, total))
+    }
+
+    pub fn begin_resume(&self, expected: i64, source: &str) -> Result<()> {
+        let n=self.inner.lock().db()?.execute(
+            "UPDATE meeting SET status='preparing', ended_at=NULL, file_source=? WHERE file_chunks=? AND file_eof=0
+             AND status IN ('stopped','cancelled','error','interrupted')", params![source,expected]).map_err(db_error)?;
+        if n != 1 {
+            return Err(invalid_cursor());
+        }
+        Ok(())
+    }
+
+    pub fn commit_file_window(
+        &self,
+        index: u64,
+        start: f64,
+        end: f64,
+        text: &str,
+        position: f64,
+        eof: bool,
+    ) -> Result<Option<TranscriptEntry>> {
+        if !position.is_finite() || position <= 0. || (position - end).abs() > 0.000051 {
+            return Err(invalid_cursor());
+        }
+        self.append_chunk(
+            &format!("file:{index}"),
+            start,
+            end,
+            text,
+            Some((position * 1000.).round() as i64),
+            Some((index, position, eof)),
+        )
+    }
+
+    pub fn set_file_duration(&self, total_ms: i64) -> Result<()> {
+        self.inner
+            .lock()
+            .db()?
+            .execute("UPDATE meeting SET file_total_ms=?", [total_ms])
+            .map_err(db_error)?;
+        Ok(())
+    }
+
+    pub fn append_file_chunk(
+        &self,
+        source_key: &str,
+        start_seconds: f64,
+        end_seconds: f64,
+        text: &str,
+        processed_ms: i64,
+    ) -> Result<Option<TranscriptEntry>> {
+        self.append_chunk(
+            source_key,
+            start_seconds,
+            end_seconds,
+            text,
+            Some(processed_ms),
+            None,
+        )
+    }
+
+    fn append_chunk(
+        &self,
+        source_key: &str,
+        start_seconds: f64,
+        end_seconds: f64,
+        text: &str,
+        processed_ms: Option<i64>,
+        window: Option<(u64, f64, bool)>,
+    ) -> Result<Option<TranscriptEntry>> {
         if !start_seconds.is_finite()
             || !end_seconds.is_finite()
             || start_seconds < 0.0
@@ -304,11 +479,37 @@ impl MeetingStore {
             return Err(MeetingError::request_failed("转写时间范围无效"));
         }
         let text = strip(text);
-        if text.is_empty() {
+        if text.is_empty() && processed_ms.is_none() {
             return Ok(None);
         }
         let mut inner = self.inner.lock();
         let tx = inner.db_mut()?.transaction().map_err(db_error)?;
+        // The checkpoint and its transcript must become durable together.
+        // Silent windows advance the checkpoint without adding a blank row.
+        if let Some(processed) = processed_ms {
+            if let Some((index, end, eof)) = window {
+                let n=tx.execute(
+                    "UPDATE meeting SET file_processed_ms=?, file_chunks=file_chunks+1, file_position=?,
+                     file_eof=?, file_entries=file_entries+?
+                     WHERE file_chunks=? AND file_eof=0 AND file_processed_ms<? AND file_total_ms>=?
+                     AND (file_total_ms=?)=? AND ABS(file_processed_ms-?)<=1",
+                    params![processed,end.to_bits() as i64,eof,!text.is_empty(),i64::try_from(index).map_err(|_|invalid_cursor())?,processed,processed,processed,eof,
+                        (start_seconds*1000.).round() as i64]).map_err(db_error)?;
+                if n != 1 {
+                    return Err(invalid_cursor());
+                }
+            } else {
+                tx.execute(
+                    "UPDATE meeting SET file_processed_ms=MAX(file_processed_ms,?)",
+                    [processed],
+                )
+                .map_err(db_error)?;
+            }
+            if text.is_empty() {
+                tx.commit().map_err(db_error)?;
+                return Ok(None);
+            }
+        }
         let inserted = tx
             .execute(
                 "INSERT INTO transcript(source_key,start_seconds,end_seconds,text)
@@ -317,6 +518,9 @@ impl MeetingStore {
             )
             .map_err(db_error)?;
         let id = tx.last_insert_rowid();
+        if inserted == 0 && window.is_some() {
+            return Err(invalid_cursor());
+        }
         tx.commit().map_err(db_error)?;
         if inserted == 0 {
             return Ok(None);
@@ -523,6 +727,27 @@ impl MeetingStore {
         Ok(self.directory.clone())
     }
 
+    /// Use the same rows for the view and its exports. A timestamp or length
+    /// alone would miss a truncated or edited projection restored from backup.
+    pub fn read_for_open(
+        &self,
+    ) -> Result<(MeetingMetadata, Vec<TranscriptEntry>, Vec<MeetingSummary>)> {
+        let mut inner = self.inner.lock();
+        let db = inner.db()?;
+        let meta = metadata_locked(db)?;
+        let entries = entries_locked(db, 0, last_entry_locked(db)?)?;
+        let summaries = summaries_locked(db)?;
+        let ok = self
+            .write_rows(&meta, Some(&entries), Some(&summaries), ALL_EXPORTS, true)
+            .is_ok();
+        inner.export_error = if ok {
+            String::new()
+        } else {
+            EXPORT_ERROR.into()
+        };
+        Ok((meta, entries, summaries))
+    }
+
     pub fn retry_export(&self) -> bool {
         self.retry_export_locked(&mut self.inner.lock(), ALL_EXPORTS)
     }
@@ -540,10 +765,35 @@ impl MeetingStore {
     fn write_exports_locked(&self, inner: &Inner, names: &[&str]) -> Result<()> {
         let db = inner.db()?;
         let meta = metadata_locked(db)?;
+        let entries = names
+            .contains(&"transcript.md")
+            .then(|| entries_locked(db, 0, last_entry_locked(db)?))
+            .transpose()?;
+        let summaries = names
+            .contains(&"summaries.md")
+            .then(|| summaries_locked(db))
+            .transpose()?;
+        self.write_rows(
+            &meta,
+            entries.as_deref(),
+            summaries.as_deref(),
+            names,
+            false,
+        )
+    }
+
+    fn write_rows(
+        &self,
+        meta: &MeetingMetadata,
+        entries: Option<&[TranscriptEntry]>,
+        summaries: Option<&[MeetingSummary]>,
+        names: &[&str],
+        repair: bool,
+    ) -> Result<()> {
         for name in names {
             let rendered = match *name {
-                "transcript.md" => content_locked(db, "transcript")?,
-                "summaries.md" => content_locked(db, "summaries")?,
+                "transcript.md" => render_content(meta, entries, None),
+                "summaries.md" => render_content(meta, None, summaries),
                 _ => {
                     let value = serde_json::to_value(&meta)
                         .map_err(|error| MeetingError::request_failed(error.to_string()))?;
@@ -558,9 +808,19 @@ impl MeetingStore {
                     .map_err(|error| MeetingError::request_failed(error.to_string()))?
                 }
             };
+            let dest = self.directory.join(name);
+            let bytes = disk_text(&rendered);
+            if repair
+                && dest
+                    .symlink_metadata()
+                    .is_ok_and(|m| m.is_file() && m.len() == bytes.len() as u64)
+                && fs::read(&dest).is_ok_and(|data| data == bytes.as_bytes())
+            {
+                continue;
+            }
             let temporary = self.directory.join(format!("{name}.tmp"));
             crate::deletion::reject_link(&temporary)?;
-            fs::write(&temporary, disk_text(&rendered).as_bytes()).map_err(io_error)?;
+            fs::write(&temporary, bytes.as_bytes()).map_err(io_error)?;
             fs::rename(temporary, self.directory.join(name)).map_err(io_error)?;
         }
         Ok(())
@@ -579,20 +839,38 @@ impl MeetingStore {
 }
 
 fn metadata_locked(db: &Connection) -> Result<MeetingMetadata> {
-    db.query_row(
-        "SELECT id,title,started_at,ended_at,status,summary_cursor FROM meeting",
-        [],
-        |row| {
-            Ok(MeetingMetadata {
-                id: row.get(0)?,
-                title: row.get(1)?,
-                started_at: row.get(2)?,
-                ended_at: row.get(3)?,
-                status: row.get(4)?,
-                summary_cursor: row.get(5)?,
-            })
-        },
-    )
+    db.query_row("SELECT * FROM meeting", [], |row| {
+        Ok(MeetingMetadata {
+            id: row.get("id")?,
+            title: row.get("title")?,
+            started_at: row.get("started_at")?,
+            ended_at: row.get("ended_at")?,
+            status: row.get("status")?,
+            summary_cursor: row.get("summary_cursor")?,
+            file_progress: if row.as_ref().column_index("file_processed_ms").is_ok() {
+                Some(FileProgress {
+                    processed_ms: row.get("file_processed_ms")?,
+                    total_ms: row.get("file_total_ms")?,
+                    committed_chunks: row
+                        .as_ref()
+                        .column_index("file_chunks")
+                        .ok()
+                        .map(|i| row.get(i))
+                        .transpose()?
+                        .flatten(),
+                    eof: row
+                        .as_ref()
+                        .column_index("file_eof")
+                        .ok()
+                        .map(|i| row.get(i))
+                        .transpose()?
+                        .unwrap_or(false),
+                })
+            } else {
+                None
+            },
+        })
+    })
     .map_err(db_error)
 }
 
@@ -667,17 +945,33 @@ fn summaries_locked(db: &Connection) -> Result<Vec<MeetingSummary>> {
 
 fn content_locked(db: &Connection, kind: &str) -> Result<String> {
     let meta = metadata_locked(db)?;
+    let entries = matches!(kind, "all" | "transcript")
+        .then(|| entries_locked(db, 0, last_entry_locked(db)?))
+        .transpose()?;
+    let summaries = matches!(kind, "all" | "summaries")
+        .then(|| summaries_locked(db))
+        .transpose()?;
+    Ok(render_content(
+        &meta,
+        entries.as_deref(),
+        summaries.as_deref(),
+    ))
+}
+
+fn render_content(
+    meta: &MeetingMetadata,
+    entries: Option<&[TranscriptEntry]>,
+    summaries: Option<&[MeetingSummary]>,
+) -> String {
     let mut parts = vec![format!("# {}\n\n开始时间：{}", meta.title, meta.started_at)];
-    if matches!(kind, "all" | "transcript") {
-        let entries = entries_locked(db, 0, last_entry_locked(db)?)?;
+    if let Some(entries) = entries {
         let rendered = entries
             .iter()
             .map(TranscriptEntry::markdown)
             .collect::<Vec<_>>();
         parts.push(format!("## 会议转写\n\n{}", rendered.join("\n\n")));
     }
-    if matches!(kind, "all" | "summaries") {
-        let summaries = summaries_locked(db)?;
+    if let Some(summaries) = summaries {
         let rendered = summaries
             .iter()
             .map(|summary| {
@@ -691,7 +985,7 @@ fn content_locked(db: &Connection, kind: &str) -> Result<String> {
             .collect::<Vec<_>>();
         parts.push(format!("## 分时段总结\n\n{}", rendered.join("\n\n")));
     }
-    Ok(parts.join("\n\n") + "\n")
+    parts.join("\n\n") + "\n"
 }
 
 fn disk_text(text: &str) -> Cow<'_, str> {
@@ -712,14 +1006,85 @@ fn append_text(path: &Path, text: &str) -> Result<()> {
         .map_err(io_error)
 }
 
+// meeting.json is an export. It can lag a committed rename even when it parses
+// and has a recent timestamp (the commit may still be in the WAL).
+fn list_metadata(directory: &Path) -> Result<MeetingMetadata> {
+    let db = read_database(directory)?;
+    // A single busy file must not stall the entire sidebar for five seconds.
+    db.busy_timeout(Duration::from_millis(25))
+        .map_err(db_error)?;
+    metadata_locked(&db)
+}
+
 pub fn list_meetings(root: &Path) -> Result<Vec<MeetingListItem>> {
-    let Ok(directories) = fs::read_dir(root) else {
-        return Ok(Vec::new());
+    list_with(root, list_metadata)
+}
+
+// Keep only metadata from the last successful listing, never a connection or
+// a transcript. Live WALs can change without touching the database timestamp.
+type DatabaseStamp = (SystemTime, Option<SystemTime>, u64);
+
+fn stable_stamp(directory: &Path) -> Option<DatabaseStamp> {
+    match fs::symlink_metadata(directory.join("meeting.sqlite3-wal")) {
+        Ok(wal) if wal.is_file() && wal.len() == 0 => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        _ => return None,
+    }
+    let db = fs::metadata(directory.join(DATABASE)).ok()?;
+    Some((db.modified().ok()?, db.created().ok(), db.len()))
+}
+
+#[derive(Default)]
+pub struct MeetingListCache {
+    entries: HashMap<PathBuf, (DatabaseStamp, MeetingMetadata)>,
+}
+
+impl MeetingListCache {
+    pub fn invalidate(&mut self, directory: &Path) {
+        self.entries.remove(directory);
+    }
+
+    pub fn list(&mut self, root: &Path) -> Result<Vec<MeetingListItem>> {
+        let mut fresh = HashMap::new();
+        let meetings = list_with(root, |directory| {
+            let before = stable_stamp(directory);
+            if let Some((stamp, meta)) = self.entries.get(directory)
+                && Some(*stamp) == before
+            {
+                fresh.insert(directory.to_owned(), (*stamp, meta.clone()));
+                return Ok(meta.clone());
+            }
+            let meta = list_metadata(directory)?;
+            if let Some(stamp) = before
+                && Some(stamp) == stable_stamp(directory)
+            {
+                fresh.insert(directory.to_owned(), (stamp, meta.clone()));
+            }
+            Ok(meta)
+        })?;
+        self.entries = fresh;
+        Ok(meetings)
+    }
+}
+
+fn list_with(
+    root: &Path,
+    mut metadata: impl FnMut(&Path) -> Result<MeetingMetadata>,
+) -> Result<Vec<MeetingListItem>> {
+    let directories = match fs::read_dir(root) {
+        Ok(entries) => entries,
+        // A fresh installation has no meetings directory until the first save.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(io_error(error)),
     };
-    let mut paths = directories
-        .filter_map(std::result::Result::ok)
-        .map(|entry| entry.path())
-        .collect::<Vec<_>>();
+    let mut paths = Vec::new();
+    for entry in directories {
+        let entry = entry.map_err(io_error)?;
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) && entry.file_name().to_str().is_some()
+        {
+            paths.push(entry.path());
+        }
+    }
     paths.sort_unstable_by(|left, right| {
         #[cfg(windows)]
         {
@@ -734,12 +1099,12 @@ pub fn list_meetings(root: &Path) -> Result<Vec<MeetingListItem>> {
     });
     let mut meetings = Vec::new();
     for directory in paths.into_iter().rev() {
-        let Ok(bytes) = fs::read(directory.join("meeting.json")) else {
+        if crate::deletion::reject_link(&directory).is_err()
+            || crate::deletion::reject_link(&directory.join(DATABASE)).is_err()
+        {
             continue;
-        };
-        let Ok(meta) = serde_json::from_slice::<serde_json::Value>(&bytes)
-            .and_then(serde_json::from_value::<MeetingMetadata>)
-        else {
+        }
+        let Ok(meta) = metadata(&directory) else {
             continue;
         };
         meetings.push(MeetingListItem {
@@ -749,6 +1114,7 @@ pub fn list_meetings(root: &Path) -> Result<Vec<MeetingListItem>> {
             ended_at: meta.ended_at,
             status: meta.status,
             summary_cursor: meta.summary_cursor,
+            file_progress: meta.file_progress,
             directory,
         });
     }

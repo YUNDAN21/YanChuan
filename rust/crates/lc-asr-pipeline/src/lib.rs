@@ -3,5 +3,5 @@
 mod recognizer;
 mod stream;
 
-pub use recognizer::{FileProgressCallback, Recognizer, RecognizerOptions};
+pub use recognizer::{FileCursor, FileProgressCallback, Recognizer, RecognizerOptions};
 pub use stream::{MIN_WINDOW_SECONDS, PCMStream, StreamOptions};

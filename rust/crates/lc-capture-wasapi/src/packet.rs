@@ -149,9 +149,26 @@ impl CallbackBuffer {
         }
     }
 
-    pub(crate) fn clear(&mut self) {
+    fn clear(&mut self) {
         self.samples.clear();
         self.flags = 0;
+    }
+
+    pub(crate) fn flush(
+        &mut self,
+        callback: impl FnOnce(InputEvent<'_>) -> io::Result<CallbackControl>,
+    ) -> io::Result<()> {
+        if !self.samples.is_empty() {
+            let result = callback(InputEvent::Pcm {
+                interleaved: &self.samples,
+                frames: self.samples.len() / usize::from(self.channels),
+                channels: self.channels,
+                flags: self.flags | lc_capture::INPUT_TAIL,
+            });
+            self.clear();
+            result?;
+        }
+        Ok(())
     }
 
     pub(crate) fn push(

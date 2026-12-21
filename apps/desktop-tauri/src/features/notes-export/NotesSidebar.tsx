@@ -5,9 +5,9 @@ import { InfoBar } from '../../ui/InfoBar';
 import { loadNotesTree, notesError, type NotebookTarget } from './notebook';
 import { NotesDialog } from './NotesDialog';
 
-export interface NotesSidebarProps { meetingId: string | null; connected: boolean; busy: boolean }
+export interface NotesSidebarProps { meetingId: string | null; connected: boolean; busy: boolean; reconnect?: () => Promise<void> }
 
-export function NotesSidebar({ meetingId, connected, busy }: NotesSidebarProps) {
+export function NotesSidebar({ meetingId, connected, busy, reconnect }: NotesSidebarProps) {
   const [tree, setTree] = useState<Awaited<ReturnType<typeof loadNotesTree>>>([]);
   const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set());
   const [selected, setSelected] = useState<{ groupId: string; noteId?: string } | null>(null);
@@ -76,7 +76,7 @@ export function NotesSidebar({ meetingId, connected, busy }: NotesSidebarProps) 
         </li>;
       })}
     </ul> : <p>暂无笔记，点击 + 新建</p>}
-    {editor && <NotesDialog target={editor} onClose={() => {
+    {editor && <NotesDialog target={editor} reconnect={reconnect} onClose={() => {
       setEditor(null);
       setRefresh(value => value + 1);
     }} />}

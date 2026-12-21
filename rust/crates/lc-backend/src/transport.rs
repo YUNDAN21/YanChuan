@@ -110,7 +110,16 @@ pub fn serve_with_meeting_repeats(
         for name in ["devices", "api-models", "model-inventory"] {
             queues.push(request_queue(name, service.clone(), outgoing.clone())?);
         }
-        let input = read_lines(input)?;
+        // Stop never waits behind cancellation's history write. The blocked stdin
+        // reader must not keep these queues alive on output loss.
+        let mut controls = Vec::new();
+        for name in ["session-control", "chat-control"] {
+            let queue = request_queue(name, service.clone(), outgoing.clone())?;
+            controls.push(queue.0.clone());
+            queues.push(queue);
+        }
+        let controls = Arc::new(controls);
+        let input = read_lines(input, Arc::downgrade(&controls))?;
         dispatch_lines(
             &input,
             &output_lost,
@@ -193,7 +202,11 @@ fn request_queue(
     service: Arc<dyn ServiceFacade>,
     outgoing: Sender<Outgoing>,
 ) -> Result<RequestQueue> {
-    let (send, pending) = unbounded();
+    let (send, pending) = if name.ends_with("-control") {
+        bounded(32)
+    } else {
+        unbounded()
+    };
     let thread = thread::Builder::new()
         .name(name.into())
         .spawn(move || {
@@ -211,8 +224,15 @@ fn request_queue(
     Ok((send, thread))
 }
 
-fn read_lines(mut input: impl BufRead + Send + 'static) -> Result<Receiver<io::Result<Vec<u8>>>> {
-    let (sender, receiver) = bounded(0);
+type Incoming = io::Result<Option<Request>>;
+
+fn read_lines(
+    mut input: impl BufRead + Send + 'static,
+    controls: std::sync::Weak<Vec<Sender<Request>>>,
+) -> Result<Receiver<Incoming>> {
+    // A bounded lookahead lets controls pass a busy dispatcher without allowing
+    // arbitrary read-ahead. Legacy untargeted commands retain FIFO ordering.
+    let (sender, receiver) = bounded(32);
     thread::Builder::new()
         .name("protocol-reader".into())
         .spawn(move || {
@@ -222,7 +242,34 @@ fn read_lines(mut input: impl BufRead + Send + 'static) -> Result<Receiver<io::R
                     match input.read_until(b'\n', &mut line) {
                         Ok(0) => break,
                         Ok(_) => {
-                            if sender.send(Ok(line)).is_err() {
+                            let Ok(request) = Request::parse(&line) else {
+                                if sender.send(Ok(None)).is_err() {
+                                    break;
+                                }
+                                continue;
+                            };
+                            let index = match request.method.as_str() {
+                                "session.stop" if request.params.contains_key("session_id") => {
+                                    Some(0)
+                                }
+                                "chat.cancel" if request.params.contains_key("meeting_id") => {
+                                    Some(1)
+                                }
+                                _ => None,
+                            };
+                            if let Some(index) = index {
+                                let Some(queues) = controls.upgrade() else {
+                                    break;
+                                };
+                                if queues[index].send(request).is_err() {
+                                    let _ = sender
+                                        .send(Err(io::Error::other("control worker stopped")));
+                                    break;
+                                }
+                                continue;
+                            }
+                            let shutdown = request.method == "shutdown";
+                            if sender.send(Ok(Some(request))).is_err() || shutdown {
                                 break;
                             }
                         }
@@ -298,7 +345,7 @@ impl RepeatMeetings {
 
 // True means shutdown already attempted the cancellation and close calls.
 fn dispatch_lines(
-    input: &Receiver<io::Result<Vec<u8>>>,
+    input: &Receiver<Incoming>,
     output_lost: &Receiver<()>,
     broken: &AtomicBool,
     outgoing: &Sender<Outgoing>,
@@ -327,7 +374,7 @@ fn dispatch_lines(
         if broken.load(Ordering::Acquire) {
             return Ok(false);
         }
-        let Ok(request) = Request::parse(&line) else {
+        let Some(request) = line else {
             let _ = outgoing.send(Outgoing::Response(Response::invalid_request()));
             continue;
         };
@@ -530,6 +577,7 @@ fn redact_event(event: &mut Event, service: &dyn ServiceFacade) {
         "error" | "summary.error" | "summary.export" => {
             redact_text(Some(&mut event.payload), service)
         }
+        "capture.warning" => redact_text(Some(&mut event.payload), service),
         "translation.status" => redact_translation_status(Some(&mut event.payload), service),
         "session.source" | "translation" => redact_text(event.payload.get_mut("error"), service),
         "meeting.loaded" => redact_meeting(&mut event.payload, service),

@@ -27,7 +27,7 @@ use lc_meetings::path::path_to_string;
 use lc_meetings::recordings::{
     MeetingRecording, apply_recording_retention, plan_recording_retention, recording_path,
 };
-use lc_meetings::store::{MeetingListItem, MeetingMetadata, list_meetings};
+use lc_meetings::store::{MeetingListCache, MeetingListItem, MeetingMetadata};
 use lc_meetings::worker::{SummaryObserver, SummaryUpdate};
 use lc_meetings::{ApiProfile, MeetingStore, PromptTemplate};
 use parking_lot::{Condvar, Mutex};
@@ -39,6 +39,7 @@ use crate::agent_queries::{self, ApiQueryCancellations};
 use crate::chat::{ChatClientFactory, ChatLifecycle, DesktopChat};
 use crate::endpoint_assets::EndpointValidator;
 use crate::events::{diagnostic, publish_locked};
+use crate::file_input::FileInput;
 use crate::models::ModelManager;
 use crate::notes::NotesService;
 use crate::presentation::{CaptionHistory, split_subtitle};
@@ -218,6 +219,7 @@ pub struct DesktopService {
 struct Shared {
     data: PathBuf,
     meetings: PathBuf,
+    meeting_list: Mutex<MeetingListCache>,
     observer: Option<Arc<EventObserver>>,
     model_manager: ModelManager,
     runtime: Arc<dyn Runtime>,
@@ -279,6 +281,7 @@ struct Meeting {
 
 #[derive(Clone)]
 struct Session {
+    file: Option<Arc<FileInput>>,
     stop: Arc<StopSignal>,
     cancel: Arc<StopSignal>,
     runner: Option<Arc<SessionRunner>>,
@@ -335,8 +338,7 @@ impl Meeting {
     }
 
     fn read(store: Arc<MeetingStore>) -> Result<Self> {
-        let entries = store.entries(0, None)?;
-        let summaries = store.summaries()?;
+        let (metadata, entries, summaries) = store.read_for_open()?;
         if entries
             .iter()
             .any(|entry| !entry.start_seconds.is_finite() || !entry.end_seconds.is_finite())
@@ -348,7 +350,7 @@ impl Meeting {
         }
         let data = MeetingData {
             directory: store.directory().to_owned(),
-            metadata: store.metadata()?,
+            metadata,
             entries,
             summaries,
             summary_errors: store.summary_errors()?,
@@ -360,6 +362,37 @@ impl Meeting {
 }
 
 impl DesktopService {
+    fn stop_matching(&self, expected: Option<&str>, cancel: bool) -> Result<()> {
+        let shared = &self.shared;
+        let (runner, signal) = {
+            let state = shared.state.lock();
+            if expected.is_some() && expected != state.id.as_deref() {
+                return Ok(());
+            }
+            let Some(session) = &state.session else {
+                return Ok(());
+            };
+            if cancel {
+                session.cancel.set();
+            }
+            session.stop.set();
+            (session.runner.clone(), session.stop.clone())
+        };
+        if let Some(runner) = runner {
+            runner.request_stop();
+        }
+        let mut state = shared.state.lock();
+        if state
+            .session
+            .as_ref()
+            .is_some_and(|session| Arc::ptr_eq(&session.stop, &signal))
+            && !matches!(state.phase, "draining" | "ended" | "error")
+        {
+            shared.set_phase_locked(&mut state, "draining");
+        }
+        Ok(())
+    }
+
     pub fn builder(options: DesktopServiceOptions) -> DesktopServiceBuilder {
         DesktopServiceBuilder {
             options,
@@ -542,6 +575,7 @@ impl DesktopService {
         let shared = Arc::new_cyclic(|shared: &Weak<Shared>| Shared {
             data,
             meetings,
+            meeting_list: Mutex::default(),
             observer,
             model_manager,
             runtime,
@@ -550,7 +584,7 @@ impl DesktopService {
             chat: DesktopChat::new(coordinator, chat_factory),
             chat_lifecycle,
             notes,
-            translation: CaptionTranslation::new(Arc::new({
+            translation: CaptionTranslation::reporting_progress(Arc::new({
                 let shared = shared.clone();
                 move |result| {
                     if let Some(shared) = shared.upgrade() {
@@ -689,7 +723,7 @@ impl Shared {
         &self,
         state: &mut State,
         factory: &TranslatorFactory,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if state.translation.sync(
             &self.translation,
             &state.settings.captions,
@@ -697,16 +731,24 @@ impl Shared {
             factory,
         )? {
             let status = state.translation.status.clone();
-            self.emit_locked(state, "translation.reset", Value::Null);
+            self.emit_locked(
+                state,
+                "translation.reset",
+                payload(self.translation.generation()),
+            );
             if !status.is_empty() {
                 self.emit_locked(state, "translation.status", Value::String(status));
             }
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 
     fn translation_update(&self, result: TranslationResult) {
-        let mut state = self.state.lock();
+        self.translation_update_locked(&mut self.state.lock(), result);
+    }
+
+    fn translation_update_locked(&self, state: &mut State, result: TranslationResult) {
         let credentials = state.settings.credentials();
         if let Some(result) = state
             .translation
@@ -714,13 +756,30 @@ impl Shared {
                 settings::redact(error.into(), &credentials)
             })
         {
-            self.emit_locked(&mut state, "translation", payload(result));
+            let name = if matches!(result.state.as_str(), "queued" | "running") {
+                "translation.progress"
+            } else {
+                "translation"
+            };
+            self.emit_locked(state, name, payload(result));
         }
     }
 
-    fn submit_translations(&self, units: Vec<TranslationUnit>) {
+    // Publish acceptance before the worker can publish progress or a result.
+    fn submit_translations(&self, state: &mut State, units: Vec<TranslationUnit>, retry: bool) {
         for unit in units {
-            self.translation.submit(unit);
+            if state.translation.translations.iter().rev().any(|item| {
+                item.key == unit.key
+                    && !(retry && matches!(item.state.as_str(), "error" | "skipped"))
+            }) {
+                continue;
+            }
+            if let Some((queued, skipped)) = self.translation.enqueue(unit) {
+                self.translation_update_locked(state, queued);
+                if let Some(skipped) = skipped {
+                    self.translation_update_locked(state, skipped);
+                }
+            }
         }
     }
 
@@ -736,15 +795,28 @@ impl Shared {
             None
         };
         candidate.save(&self.data.join("meeting-settings.json"))?;
-        self.state.lock().settings.meeting = candidate;
         if let Some(client) = client
             && self.summary.has_worker()
         {
             self.summary.set_client(client);
         }
         let mut state = self.state.lock();
-        let configuration = self.publish_configuration_locked(&mut state);
-        self.sync_translation_locked(&mut state, &*self.translator_factory)?;
+        state.settings.meeting = candidate;
+        // Keep the initial configuration event first. Invalidate existing
+        // translations before exposing a changed profile to the viewer.
+        let initial = state.translation.units.is_empty();
+        let configuration = self.configuration_locked(&state);
+        if initial {
+            self.emit_locked(&mut state, "configuration", payload(&configuration));
+        }
+        let changed = self.sync_translation_locked(&mut state, &*self.translator_factory)?;
+        if !initial {
+            self.emit_locked(&mut state, "configuration", payload(&configuration));
+        }
+        if changed {
+            let units = state.translation.recent_units(state.mode);
+            self.submit_translations(&mut state, units, true);
+        }
         Ok(configuration)
     }
 
@@ -773,9 +845,26 @@ impl Shared {
             .map(|meeting| meeting.store.clone());
         let background = self.summary.retire(store)?;
         let mut state = self.state.lock();
-        state.meeting = None;
-        if background {
+        if !state.closing && !state.translation.units.is_empty() {
+            let target = state.settings.captions.target_language.clone();
+            state
+                .translation
+                .begin(&self.translation, "auto", &target)?;
+            state.history = CaptionHistory::new();
+            self.emit_locked(&mut state, "captions.cleared", Value::Null);
+        }
+        if let Some(previous) = state.meeting.take() {
             state.summary_state.clear();
+            if !state.closing {
+                // No meeting.loaded follows a failed read or standalone captions.
+                self.emit_locked(
+                    &mut state,
+                    "meeting.cleared",
+                    Value::String(previous.data.metadata.id),
+                );
+            }
+        }
+        if background {
             self.emit_locked(&mut state, "summary.busy", Value::Bool(false));
         }
         Ok(())
@@ -926,16 +1015,8 @@ impl Shared {
         ))
     }
 
-    fn append(
-        &self,
-        id: &str,
-        store: &MeetingStore,
-        key: &str,
-        start: f64,
-        end: f64,
-        text: &str,
-    ) -> Result<()> {
-        if let Some(entry) = store.append(key, start, end, text)? {
+    fn publish_entry(&self, id: &str, entry: Option<lc_meetings::TranscriptEntry>) {
+        if let Some(entry) = entry {
             let mut state = self.state.lock();
             if state.id.as_deref() == Some(id)
                 && state.session.is_some()
@@ -946,10 +1027,10 @@ impl Shared {
                 self.emit_locked(&mut state, "transcript", value);
             }
         }
-        Ok(())
     }
 
     fn publish_export(&self, directory: &Path, error: String, always: bool) {
+        self.meeting_list.lock().invalidate(directory);
         let error = self.redact(&error);
         let mut state = self.state.lock();
         if let Some(meeting) = &mut state.meeting
@@ -961,10 +1042,8 @@ impl Shared {
         }
     }
 
-    // Callers hold commands across projection and submission. Submit can report
-    // queue eviction synchronously and must run outside the state lock.
     fn captions_locked(&self, id: &str, batch: &[StreamEvent]) -> Result<()> {
-        let (pending, units) = {
+        {
             let mut state = self.state.lock();
             if state.id.as_deref() != Some(id) || state.session.is_none() {
                 return Ok(());
@@ -979,14 +1058,12 @@ impl Shared {
                 .translation
                 .project(&update.confirmed, update.pending.as_ref())?;
             self.emit_locked(&mut state, "translation.units", payload(&update));
-            let submit = state.translation.should_submit(state.mode);
-            (
-                state.translation.pending_keys(),
-                if submit { update.units } else { Vec::new() },
-            )
-        };
-        self.translation.reset_pending(&pending);
-        self.submit_translations(units);
+            self.translation
+                .reset_pending(&state.translation.pending_keys());
+            if state.translation.should_submit(state.mode) {
+                self.submit_translations(&mut state, update.units, false);
+            }
+        }
         Ok(())
     }
 
@@ -994,31 +1071,65 @@ impl Shared {
         let _commands = self.commands.lock();
         if let Some(store) = store {
             for sentence in batch.iter().filter_map(|event| event.sentence.as_ref()) {
-                self.append(
-                    id,
-                    store,
+                let entry = store.append(
                     &format!("live:{}", sentence.id),
                     sentence.start_seconds,
                     sentence.end_seconds,
                     &sentence.text,
                 )?;
+                self.publish_entry(id, entry);
             }
             self.publish_export(store.directory(), store.export_error(), false);
         }
         self.captions_locked(id, batch)
     }
 
-    fn ingest_file(&self, id: &str, store: &MeetingStore, value: FileProgress) -> Result<()> {
+    fn ingest_file(
+        &self,
+        id: &str,
+        store: &MeetingStore,
+        bound: bool,
+        value: FileProgress,
+    ) -> Result<()> {
         let _commands = self.commands.lock();
+        if !value.processed_seconds.is_finite() || value.processed_seconds < 0.0 {
+            return Err(ServiceError::request_failed("转写时间范围无效"));
+        }
+        let processed_ms = (value.processed_seconds * 1000.0).round() as i64;
         let item = &value.segment;
-        self.append(
-            id,
-            store,
-            &format!("file:{}", item.id),
-            item.start_seconds,
-            item.end_seconds,
-            &item.text,
-        )?;
+        let entry = if bound {
+            store.commit_file_window(
+                item.id,
+                item.start_seconds,
+                item.end_seconds,
+                &item.text,
+                value.processed_seconds,
+                item.boundary == "end",
+            )?
+        } else {
+            store.append_file_chunk(
+                &format!("file:{}", item.id),
+                item.start_seconds,
+                item.end_seconds,
+                &item.text,
+                processed_ms,
+            )?
+        };
+        if let Some(progress) = self
+            .state
+            .lock()
+            .meeting
+            .as_mut()
+            .and_then(|meeting| meeting.data.metadata.file_progress.as_mut())
+        {
+            progress.processed_ms = progress.processed_ms.max(processed_ms);
+            if bound {
+                progress.committed_chunks = Some(value.chunks_completed as i64);
+                progress.eof = item.boundary == "end";
+            }
+        }
+        self.publish_entry(id, entry);
+        self.publish_export(store.directory(), store.export_error(), false);
         let mut events = vec![StreamEvent {
             kind: StreamEventKind::Final,
             segment: Some(value.segment),
@@ -1026,9 +1137,6 @@ impl Shared {
         }];
         events.extend(value.semantic_sections.into_iter().map(sentence_event));
         self.captions_locked(id, &events)?;
-        if !value.processed_seconds.is_finite() {
-            return Err(ServiceError::request_failed("转写时间范围无效"));
-        }
         self.emit_session(id, "file.progress", json!({
             "processed_seconds": value.processed_seconds, "chunks_completed": value.chunks_completed
         }));
@@ -1134,7 +1242,9 @@ impl Shared {
                 let _ = catch_unwind(AssertUnwindSafe(|| recording.finish()));
             }
             if let Some(store) = store.as_deref() {
-                let _ = catch_unwind(AssertUnwindSafe(|| self.finish_meeting_status(store, true)));
+                let _ = catch_unwind(AssertUnwindSafe(|| {
+                    self.finish_meeting_status(store, "error")
+                }));
             }
             self.complete_session(&mut commands, true);
         }
@@ -1212,13 +1322,17 @@ impl Shared {
                 self.run_session(id, request, session, store, &trace, &*progress)
             }))
             .unwrap_or_else(|_| Err(ServiceError::request_failed("转写线程异常")));
-            let result = result.or_else(|error| {
-                if error.code == "cancelled" {
-                    Ok(())
+            let result = match result {
+                Ok(()) => Ok("ended"),
+                Err(error) if error.code == "cancelled" => Ok(if request.file.is_none() {
+                    "ended"
+                } else if session.cancel.is_set() || !session.stop.is_set() {
+                    "cancelled"
                 } else {
-                    Err(error)
-                }
-            });
+                    "stopped"
+                }),
+                Err(error) => Err(error),
+            };
             if let Err(error) = &result {
                 failure(error);
             }
@@ -1237,12 +1351,15 @@ impl Shared {
 
         let mut failed = session_result.is_err();
         let entries = store.and_then(|store| store.last_entry().ok()).unwrap_or(0);
-        let outcome = if failed {
-            "error"
-        } else if session.cancel.is_set() {
-            "cancelled"
+        let status = session_result.unwrap_or("error");
+        let outcome = if status == "ended" {
+            if request.file.is_none() && session.cancel.is_set() {
+                "cancelled"
+            } else {
+                "completed"
+            }
         } else {
-            "completed"
+            status
         };
         diagnostic(
             "INFO",
@@ -1256,7 +1373,7 @@ impl Shared {
 
         let mut commands = self.commands.lock();
         self.runtime.set_progress(None);
-        let finished = self.finish_meeting(store, failed);
+        let finished = self.finish_meeting(store, status);
         if let Err(error) = finished {
             failed = true;
             self.emit_error(Some(id), &error.message);
@@ -1316,12 +1433,40 @@ impl Shared {
     ) -> Result<()> {
         if let Some(path) = &request.file {
             let store = store.expect("file sessions own a meeting");
+            let source = session.file.as_ref().expect("file input");
+            let mut audio = if matches!(
+                crate::media::format(path),
+                Some(crate::media::Format::Media { .. })
+            ) {
+                self.emit_session(
+                    id,
+                    "progress",
+                    json!({"stage":"file_decode","state":"started","seconds":0.0}),
+                );
+                let audio = source.decoded_audio(path, store, session.stop.as_ref())?;
+                if session.stop.is_set() {
+                    return Err(ServiceError::new("cancelled", "文件解码已停止"));
+                }
+                let _commands = self.commands.lock();
+                let metadata = store.metadata()?;
+                let mut state = self.state.lock();
+                if let Some(meeting) = &mut state.meeting {
+                    meeting.update_metadata(metadata);
+                    let value = payload(&meeting.data.metadata);
+                    self.emit_locked(&mut state, "meeting.status", value);
+                }
+                audio
+            } else {
+                source.audio.try_clone().map_err(path_error)?
+            };
             let mut on_segment = |value| {
-                self.ingest_file(id, store, value)
+                self.ingest_file(id, store, source.descriptor.is_some(), value)
                     .map_err(|error| AsrError::new(error.code, error.message))
             };
             let result = self.runtime.transcribe_file(FileSession {
                 path,
+                input: &mut audio,
+                cursor: source.cursor,
                 language: &request.selection.language,
                 stop: &session.stop,
                 progress,
@@ -1336,6 +1481,8 @@ impl Shared {
                     .collect();
                 let _commands = self.commands.lock();
                 self.captions_locked(id, &events)?;
+            } else {
+                return Err(ServiceError::new("cancelled", "文件转写在准备阶段停止"));
             }
         } else {
             let recording = session.recording.as_ref().map(|recording| {
@@ -1362,7 +1509,9 @@ impl Shared {
                 }
             };
             let mut ready = |phase| fail(self.ready(store, phase, trace));
-            let mut warn = |message: &str| self.emit_error(Some(id), message);
+            let mut warn = |message: &str| {
+                self.emit_session(id, "capture.warning", Value::String(self.redact(message)))
+            };
             let mut log = |level, message: &str| {
                 let message = self.redact(message);
                 let level = match level {
@@ -1389,18 +1538,23 @@ impl Shared {
         Ok(())
     }
 
-    fn finish_meeting_status(&self, store: &MeetingStore, failed: bool) -> Result<()> {
-        store.set_status(if failed { "error" } else { "ended" }, true)?;
+    fn finish_meeting_status(&self, store: &MeetingStore, status: &str) -> Result<()> {
+        store.set_status(status, true)?;
         let metadata = store.metadata()?;
-        if let Some(meeting) = &mut self.state.lock().meeting {
+        let mut state = self.state.lock();
+        if let Some(meeting) = &mut state.meeting {
             meeting.update_metadata(metadata);
+            if meeting.data.metadata.file_progress.is_some() {
+                let value = payload(&meeting.data.metadata);
+                self.emit_locked(&mut state, "meeting.status", value);
+            }
         }
         Ok(())
     }
 
-    fn finish_meeting(&self, store: Option<&MeetingStore>, failed: bool) -> Result<()> {
+    fn finish_meeting(&self, store: Option<&MeetingStore>, status: &str) -> Result<()> {
         if let Some(store) = store {
-            self.finish_meeting_status(store, failed)?;
+            self.finish_meeting_status(store, status)?;
             self.publish_export(store.directory(), store.export_error(), true);
             let settings = self.state.lock().settings.meeting.clone();
             let automatic = settings.automatic_summary.unwrap_or_default();
@@ -1434,34 +1588,51 @@ fn apply_summary_update(
         }
         state.settings.credentials()
     };
-    let refreshed = match &update {
-        SummaryUpdate::Summary(_) | SummaryUpdate::Error(_) | SummaryUpdate::Export(_) => (|| {
-            Some((
-                store.metadata().ok()?.summary_cursor,
-                store.summaries().ok()?,
-                store.summary_errors().ok()?,
-                store.export_error(),
-            ))
-        })(
-        ),
-        SummaryUpdate::Busy(_) => None,
+    let errors = if matches!(update, SummaryUpdate::Error(_)) {
+        store.summary_errors().ok().map(|mut errors| {
+            for error in &mut errors {
+                error.message = settings::redact(std::mem::take(&mut error.message), &credentials);
+            }
+            errors
+        })
+    } else {
+        None
     };
+    let mut state = state.lock();
+    let Some(meeting) = state
+        .meeting
+        .as_mut()
+        .filter(|m| Arc::ptr_eq(&m.store, store))
+    else {
+        return;
+    };
+    if let Some(errors) = errors {
+        meeting.data.summary_errors = errors;
+    }
     let (name, value, status) = match update {
         SummaryUpdate::Summary(summary) => {
             if !summary.start_seconds.is_finite() || !summary.end_seconds.is_finite() {
                 return;
             }
-            (
-                "summary.summary",
-                payload(summary),
-                Some("总结已保存".to_owned()),
-            )
+            let mut value = payload(&summary);
+            value["meeting_id"] = json!(meeting.data.metadata.id);
+            if meeting
+                .data
+                .summaries
+                .last()
+                .is_none_or(|last| last.id < summary.id)
+            {
+                meeting.data.metadata.summary_cursor =
+                    meeting.data.metadata.summary_cursor.max(summary.last_entry);
+                meeting.data.summaries.push(summary);
+            }
+            ("summary.summary", value, Some("总结已保存".to_owned()))
         }
-        SummaryUpdate::Export(error) => (
-            "summary.export",
-            Value::String(settings::redact(error, &credentials)),
-            None,
-        ),
+        SummaryUpdate::Export(error) => {
+            let error = settings::redact(error, &credentials);
+            meeting.data.export_error = error.clone();
+            ("summary.export", Value::String(error), None)
+        }
         SummaryUpdate::Busy(busy) => (
             "summary.busy",
             Value::Bool(busy),
@@ -1476,31 +1647,6 @@ fn apply_summary_update(
             )
         }
     };
-    let refreshed = refreshed.map(|(cursor, summaries, mut errors, export_error)| {
-        for error in &mut errors {
-            error.message = settings::redact(std::mem::take(&mut error.message), &credentials);
-        }
-        (
-            cursor,
-            summaries,
-            errors,
-            settings::redact(export_error, &credentials),
-        )
-    });
-    let mut state = state.lock();
-    let Some(meeting) = state
-        .meeting
-        .as_mut()
-        .filter(|meeting| Arc::ptr_eq(&meeting.store, store))
-    else {
-        return;
-    };
-    if let Some((cursor, summaries, errors, export_error)) = refreshed {
-        meeting.data.metadata.summary_cursor = cursor;
-        meeting.data.summaries = summaries;
-        meeting.data.summary_errors = errors;
-        meeting.data.export_error = export_error;
-    }
     if let Some(status) = status {
         state.summary_state = status;
     }
@@ -1603,19 +1749,26 @@ impl ServiceFacade for DesktopService {
         ) {
             return Err(ServiceError::request_failed("不支持的语言"));
         }
+        if request.resume.is_some() && mode != "file" {
+            return Err(ServiceError::request_failed("只能继续文件转写"));
+        }
         if mode == "file" {
-            let invalid_file = || ServiceError::request_failed("请选择 WAV 或 FLAC 录音");
+            let resuming = request.resume.is_some();
+            let invalid_file = || {
+                ServiceError::request_failed(if resuming {
+                    "找不到原文件或格式不支持，请重新选择未改动的原文件"
+                } else {
+                    "请从「导入录音」中选择支持的本地音频或视频文件"
+                })
+            };
             let path = request.file.as_ref().ok_or_else(|| ServiceError::request_failed(
                 "argument should be a str or an os.PathLike object where __fspath__ returns a str, not 'NoneType'"
             ))?;
             let path = fs::canonicalize(path).map_err(|_| invalid_file())?;
-            if !path.is_file()
-                || !path.extension().is_some_and(|extension| {
-                    extension.eq_ignore_ascii_case("wav") || extension.eq_ignore_ascii_case("flac")
-                })
-            {
+            if !path.is_file() || crate::media::format(&path).is_none() {
                 return Err(invalid_file());
             }
+            crate::media::preflight(&path)?;
             request.file = Some(path);
         } else if request.file.is_some() {
             return Err(ServiceError::request_failed("文件输入须使用 file 任务类型"));
@@ -1626,16 +1779,57 @@ impl ServiceFacade for DesktopService {
         if shared.state.lock().closing {
             return Err(ServiceError::request_failed("应用正在退出"));
         }
-        shared.retire()?;
+        if shared.state.lock().session.is_some() {
+            return Err(ServiceError::request_failed("请先结束当前任务"));
+        }
+        let input = request.file.as_deref().map(FileInput::open).transpose()?;
+        let continuing = if let Some(resume) = &request.resume {
+            self.check_meeting_id(&resume.meeting_id)?;
+            Some(shared.meeting_store()?)
+        } else {
+            shared.retire()?;
+            None
+        };
         if let Some(worker) = commands.worker.take() {
             let _ = worker.join();
         }
         let id = Uuid::new_v4().simple().to_string();
-        let meeting = if mode == "captions" {
+        let store = if continuing.is_some() {
+            continuing
+        } else if mode == "captions" {
             None
         } else {
-            let store = Arc::new(MeetingStore::create(&shared.meetings, &request.title)?);
-            Some(shared.read_meeting(store)?)
+            Some(Arc::new(if mode == "file" {
+                MeetingStore::create_file(&shared.meetings, &request.title)?
+            } else {
+                MeetingStore::create(&shared.meetings, &request.title)?
+            }))
+        };
+        let file = if let Some(audio) = input {
+            let store = store.as_ref().unwrap();
+            let input = FileInput::prepare(audio, store, &mut request)?;
+            if request.resume.is_some() {
+                let metadata = store.metadata()?;
+                let entries = store.entries(0, None)?;
+                let state = shared.state.lock();
+                let view = &state.meeting.as_ref().unwrap().data;
+                if metadata.id != view.metadata.id
+                    || metadata.file_progress != view.metadata.file_progress
+                    || entries != view.entries
+                {
+                    return Err(ServiceError::request_failed(
+                        "会议内容已变化，请重新打开后继续",
+                    ));
+                }
+            }
+            Some(Arc::new(input))
+        } else {
+            None
+        };
+        let meeting = if request.resume.is_some() {
+            None
+        } else {
+            store.clone().map(|s| shared.read_meeting(s)).transpose()?
         };
         let recording = if mode == "meeting"
             && shared.state.lock().settings.meeting.recording_retention != "none"
@@ -1646,13 +1840,24 @@ impl ServiceFacade for DesktopService {
         } else {
             None
         };
-        let store = meeting.as_ref().map(|meeting| meeting.store.clone());
         let session = Session {
+            file,
             stop: Arc::default(),
             cancel: Arc::default(),
             runner: None,
             recording,
         };
+        if let Some(resume) = &request.resume {
+            let source = session
+                .file
+                .as_ref()
+                .and_then(|input| input.descriptor.as_deref())
+                .ok_or_else(|| ServiceError::request_failed("缺少原文件信息"))?;
+            store
+                .as_ref()
+                .unwrap()
+                .begin_resume(resume.committed_chunks, source)?;
+        }
         {
             let mut state = shared.state.lock();
             Shared::cancel_idle_locked(&mut commands, &mut state);
@@ -1672,11 +1877,22 @@ impl ServiceFacade for DesktopService {
                 &target_language,
             )?;
             shared.emit_locked(&mut state, "captions.reset", Value::Null);
+            if !state.translation.status.is_empty() {
+                let status = state.translation.status.clone();
+                shared.emit_locked(&mut state, "translation.status", Value::String(status));
+            }
             shared.emit_locked(
                 &mut state,
                 "captions",
                 json!({"confirmed": [], "pending": null}),
             );
+            if request.resume.is_some() {
+                let meta = &mut state.meeting.as_mut().unwrap().data.metadata;
+                meta.status = "preparing".into();
+                meta.ended_at = None;
+                let value = payload(&*meta);
+                shared.emit_locked(&mut state, "meeting.status", value);
+            }
             state.session = Some(session.clone());
             shared.set_phase_locked(&mut state, "preparing");
             let source = payload(state.audio_source());
@@ -1695,7 +1911,7 @@ impl ServiceFacade for DesktopService {
             Ok(worker) => commands.worker = Some(worker),
             Err(_) => {
                 let message = "无法启动转写线程";
-                let _ = shared.finish_meeting(store.as_deref(), true);
+                let _ = shared.finish_meeting(store.as_deref(), "error");
                 shared.emit_error(Some(&id), message);
                 let mut state = shared.state.lock();
                 state.session = None;
@@ -1754,35 +1970,54 @@ impl ServiceFacade for DesktopService {
     }
 
     fn stop(&self, cancel: bool) -> Result<()> {
-        let shared = &self.shared;
-        let (runner, signal) = {
-            let state = shared.state.lock();
-            let Some(session) = &state.session else {
-                return Ok(());
-            };
-            if cancel {
-                session.cancel.set();
-            }
-            session.stop.set();
-            (session.runner.clone(), session.stop.clone())
-        };
-        if let Some(runner) = runner {
-            runner.request_stop();
-        }
-        let mut state = shared.state.lock();
+        self.stop_matching(None, cancel)
+    }
+
+    fn stop_session(&self, session_id: &str, cancel: bool) -> Result<()> {
+        self.stop_matching(Some(session_id), cancel)
+    }
+
+    fn chat_cancel_request(&self, meeting_id: &str, request_id: &str) -> Result<bool> {
+        // The coordinator checks both IDs under its lock. No store read or command
+        // lock here: a previous meeting may still have its own pending answer.
+        self.shared.chat.cancel_request(meeting_id, request_id)
+    }
+
+    fn check_meeting_id(&self, meeting_id: &str) -> Result<()> {
+        let state = self.shared.state.lock();
         if state
-            .session
+            .meeting
             .as_ref()
-            .is_some_and(|session| Arc::ptr_eq(&session.stop, &signal))
-            && !matches!(state.phase, "draining" | "ended" | "error")
+            .is_some_and(|m| m.data.metadata.id == meeting_id)
         {
-            shared.set_phase_locked(&mut state, "draining");
+            Ok(())
+        } else {
+            Err(ServiceError::request_failed("会议已切换，请重新操作"))
         }
-        Ok(())
     }
 
     fn list_meetings(&self) -> Result<Vec<MeetingListItem>> {
-        Ok(list_meetings(&self.shared.meetings)?)
+        let shared = &self.shared;
+        let mut items = shared.meeting_list.lock().list(&shared.meetings)?;
+        let state = shared.state.lock();
+        for item in &mut items {
+            if item.file_progress.is_some()
+                && item.ended_at.is_none()
+                && !(state.session.is_some()
+                    && state
+                        .meeting
+                        .as_ref()
+                        .is_some_and(|m| m.data.metadata.id == item.id))
+            {
+                item.status = if item.file_progress.as_ref().is_some_and(|p| p.eof) {
+                    "ended"
+                } else {
+                    "interrupted"
+                }
+                .into();
+            }
+        }
+        Ok(items)
     }
 
     fn open_meeting(&self, directory: &Path) -> Result<MeetingData> {
@@ -1809,8 +2044,31 @@ impl ServiceFacade for DesktopService {
             Some(store) => store.clone(),
             None => Arc::new(MeetingStore::open(&directory)?),
         };
-        store.retry_export();
-        let meeting = match shared.read_meeting(store.clone()) {
+        let restore = || -> Result<Meeting> {
+            // retire() excludes a live owner. Do not invent an end time for a
+            // file whose last committed checkpoint survived an interruption.
+            let metadata = store.metadata()?;
+            let _writer = metadata
+                .file_progress
+                .as_ref()
+                .map(|_| crate::file_input::writer(&store))
+                .transpose()?;
+            if metadata.file_progress.is_some()
+                && metadata.ended_at.is_none()
+                && metadata.status != "interrupted"
+            {
+                let current = store.metadata()?;
+                if current.ended_at.is_none() {
+                    if current.file_progress.is_some_and(|p| p.eof) {
+                        store.set_status("ended", true)?;
+                    } else {
+                        store.set_status("interrupted", false)?;
+                    }
+                }
+            }
+            shared.read_meeting(store.clone())
+        };
+        let meeting = match restore() {
             Ok(meeting) => meeting,
             Err(error) => {
                 if resumed.is_some() {
@@ -2169,32 +2427,41 @@ impl ServiceFacade for DesktopService {
                 .clone())
         };
         settings.save(&shared.data.join("caption-settings.json"))?;
-        let units = {
+        {
             let mut state = shared.state.lock();
             state.settings.captions = settings;
+            state.translation.retry_unavailable();
             shared.sync_translation_locked(&mut state, &factory)?;
             shared.publish_configuration_locked(&mut state);
-            state.translation.recent_units(state.mode)
-        };
-        shared.submit_translations(units);
+            let units = state.translation.recent_units(state.mode);
+            shared.submit_translations(&mut state, units, true);
+        }
         Ok(())
     }
 
     fn watch_captions(&self, enabled: bool) -> Result<bool> {
         let shared = &self.shared;
         let _commands = shared.commands.lock();
-        let units = {
+        {
             let mut state = shared.state.lock();
             if enabled {
+                state.translation.retry_unavailable();
                 shared.sync_translation_locked(&mut state, &*shared.translator_factory)?;
             }
             let mode = state.mode;
             let target = state.settings.captions.target_language.clone();
-            state
+            let units = state
                 .translation
-                .watch(&shared.translation, enabled, mode, &target)?
-        };
-        shared.submit_translations(units);
+                .watch(&shared.translation, enabled, mode, &target)?;
+            if !enabled && mode != "captions" {
+                shared.emit_locked(
+                    &mut state,
+                    "translation.paused",
+                    payload(shared.translation.generation()),
+                );
+            }
+            shared.submit_translations(&mut state, units, true);
+        }
         Ok(enabled)
     }
 

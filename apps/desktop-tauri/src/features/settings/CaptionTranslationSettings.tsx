@@ -87,7 +87,7 @@ export function CaptionTranslationSettings({ settings, profiles, connected, busy
             </select>
           </label>
         </fieldset>
-        <p className="ft-settings-help">翻译在后台独立进行，保留原始字幕。紧凑模式下，鼠标移出时自动隐藏背景，移入时显示控件；展开历史时保持背景显示。</p>
+        <p className="ft-settings-help">翻译在后台进行，保留原始字幕。打开字幕或保存设置时，只补交最近 8 条。翻译失败后，可检查 API 配置并再次保存以重试。</p>
         {error && <InfoBar onDismiss={() => setError('')}>{error}</InfoBar>}
       </div>
     </Modal>}

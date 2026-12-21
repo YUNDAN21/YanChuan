@@ -43,6 +43,14 @@ impl AudioSink for RecordingBacklog {
 }
 
 impl Backlog for RecordingBacklog {
+    fn release_before(&self, seconds: f64) {
+        self.backlog.release_before(seconds);
+    }
+
+    fn failed(&self) -> bool {
+        self.backlog.failed()
+    }
+
     fn close(&self) -> io::Result<()> {
         let backlog = self.backlog.close();
         self.recording.finish().and(backlog)

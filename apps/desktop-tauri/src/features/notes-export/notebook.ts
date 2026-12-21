@@ -17,6 +17,7 @@ export class Notebook {
   notes: NoteEntry[] = [];
   group: NoteGroup | null = null;
   note: NoteEntry | null = null;
+  private unconfirmedNote?: string;
 
   constructor(private readonly call = backend_call) {}
 
@@ -38,19 +39,23 @@ export class Notebook {
     this.note = notes[0] ?? null;
   }
 
-  async switchGroup(groupId: string, draft: NoteDraft) {
-    await this.save(draft);
+  async switchGroup(groupId: string, draft?: NoteDraft) {
+    if (draft) await this.save(draft);
     await this.openGroup(this.groups.find(group => group.id === groupId));
   }
 
-  async selectNote(noteId: string, draft: NoteDraft) {
-    await this.save(draft);
+  async selectNote(noteId: string, draft?: NoteDraft) {
+    if (draft) await this.save(draft);
     this.note = this.notes.find(note => note.id === noteId) ?? null;
   }
 
   async save({ title, content }: NoteDraft) {
-    if (!this.note || (title === this.note.title && content === this.note.content)) return;
+    if (!this.note || (this.unconfirmedNote !== this.note.id && title === this.note.title && content === this.note.content)) return;
+    // A timeout can follow a successful commit. Even a subsequent edit back to
+    // the old contents needs an acknowledged write before the editor can close.
+    this.unconfirmedNote = this.note.id;
     const saved = await this.call('notes.update', { note_id: this.note.id, title, content });
+    this.unconfirmedNote = undefined;
     this.notes = this.notes.map(note => note.id === saved.id ? saved : note);
     this.note = saved;
   }

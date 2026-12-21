@@ -12,7 +12,7 @@ from tempfile import TemporaryDirectory
 
 from package_desktop import MANIFEST, NATIVE_FILES, copy_file, release_manifest
 from package_desktop_rust import MARKER, validate_release_paths, write_manifest
-from package_installer_rust import RUST_BACKEND, scan_payload_credentials
+from package_installer_rust import BYTE_PATTERNS, RUST_BACKEND, scan_payload_credentials
 from rust_release_assets import (
     ORT_DLLS,
     VC_CRT_DLLS,
@@ -106,6 +106,61 @@ def native_entries(manifest):
     return entries
 
 
+def copy_native_asset(source, destination):
+    """Omit the public C2PA demo identity from the pinned ASR-only distribution."""
+    if source.name != "crispasr.dll":
+        copy_file(source, destination)
+        return
+    image = source.read_bytes()
+    if not BYTE_PATTERNS["private_key"].search(image):
+        copy_file(source, destination)
+        return
+    # Only the known, unsigned 0.8.45 ABI 1 x64 build is supported here.
+    # Fail closed on other layouts. Never touch instructions or signature data.
+    error = "Unexpected CrispASR build with embedded credentials"
+    if len(image) != 17_411_072 or not image.startswith(b"MZ"):
+        raise ValueError(error)
+    pe = struct.unpack_from("<I", image, 60)[0]
+    if pe > len(image) - 264 or image[pe : pe + 6] != b"PE\0\0\x64\x86":
+        raise ValueError(error)
+    sections = struct.unpack_from("<H", image, pe + 6)[0]
+    if (
+        struct.unpack_from("<H", image, pe + 20)[0] != 240
+        or struct.unpack_from("<H", image, pe + 24)[0] != 0x20B
+        or struct.unpack_from("<II", image, pe + 24 + 112 + 4 * 8) != (0, 0)
+        or pe + 264 + sections * 40 > len(image)
+    ):
+        raise ValueError(error)
+    constants = []
+    for offset in range(pe + 264, pe + 264 + sections * 40, 40):
+        if image[offset : offset + 8] == b".rdata\0\0":
+            length, start = struct.unpack_from("<II", image, offset + 16)
+            if struct.unpack_from("<I", image, offset + 36)[0] == 0x40000040:
+                constants.append((start, start + length))
+    if constants != [(10_620_928, 16_795_648)]:
+        raise ValueError(error)
+    # The desktop app only consumes the speech recognition ABI. Neither the
+    # default TTS certificate nor its example key is part of that interface.
+    pem = re.compile(
+        rb"-----BEGIN (CERTIFICATE|(?:EC |RSA )?PRIVATE KEY)-----"
+        rb"[A-Za-z0-9+/=\r\n]+-----END \1-----[\r\n]*(?=\x00)"
+    )
+    blocks = list(pem.finditer(image))
+    if (
+        len(blocks) != 2
+        or blocks[0].group(1) != b"CERTIFICATE"
+        or not blocks[1].group(1).endswith(b"PRIVATE KEY")
+        or blocks[0].start() != 10_665_936
+        or blocks[1].end() > 10_668_000
+    ):
+        raise ValueError(error)
+    clean = pem.sub(lambda match: bytes(len(match[0])), image)
+    if BYTE_PATTERNS["private_key"].search(clean):
+        raise ValueError(error)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    destination.write_bytes(clean)
+
+
 def audit_package(package, *, require_manifest=True):
     if package.is_symlink() or package.is_junction() or not package.is_dir():
         raise ValueError("Portable package must be a regular directory")
@@ -142,6 +197,10 @@ def audit_package(package, *, require_manifest=True):
     for entry in native_entries(read_json(package / NATIVE_MANIFEST)):
         if (package / NATIVE / entry["name"]).stat().st_size != entry["bytes"]:
             raise ValueError(f"Native runtime file size differs: {entry['name']}")
+        if entry["name"].endswith(".dll") and BYTE_PATTERNS["private_key"].search(
+            (package / NATIVE / entry["name"]).read_bytes()
+        ):
+            raise ValueError(f"Private key in native runtime: {entry['name']}")
     verify_build_stamp(package)
     listing = release_manifest(package, ())
     scan_files = listing["files"].copy()
@@ -192,7 +251,7 @@ def assemble(package, frontend, backend, ort_dir, vc_redist):
     manifest = read_json(source / "runtime-manifest.json")
     entries = native_entries(manifest)
     for entry in entries:
-        copy_file(source / entry["name"], package / NATIVE / entry["name"])
+        copy_native_asset(source / entry["name"], package / NATIVE / entry["name"])
     (package / NATIVE_MANIFEST).write_text(
         json.dumps(
             {

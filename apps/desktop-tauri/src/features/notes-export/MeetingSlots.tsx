@@ -72,8 +72,8 @@ const copied = {
   summaries: '已复制全部总结',
 };
 
-export async function copyMeetingContent(kind: keyof typeof copied, io = {
-  content: (kind: keyof typeof copied) => backend_call('meetings.content', { kind }),
+export async function copyMeetingContent(kind: keyof typeof copied, meeting_id: string, io = {
+  content: (kind: keyof typeof copied) => backend_call('meetings.content', { kind, meeting_id }),
   write: clipboard_write,
   notify,
 }) {
@@ -89,7 +89,7 @@ export function MeetingToolbarActions({ meeting, connected, busy }: MeetingActio
   const hasContent = meeting && (meeting.entries.length > 0 || meeting.summaries.length > 0);
   return <>
     <IconButton className="ft-notes-tool" label="复制会议全部内容" glyph=""
-      disabled={!connected || busy || !hasContent} onClick={() => run(() => copyMeetingContent('all'))} />
+      disabled={!connected || busy || !hasContent} onClick={() => run(() => copyMeetingContent('all', meeting!.metadata.id))} />
     <IconButton className="ft-notes-tool" label="打开记录目录" glyph=""
       disabled={!directory} onClick={() => directory && run(() => open_directory({ path: directory }))} />
     {recording && <IconButton className="ft-notes-tool" label="在文件夹中显示录音" glyph=""
@@ -103,7 +103,7 @@ export interface HistoryMeetingActionsProps {
 }
 
 export async function copyHistoryMeeting(current: boolean, openMeeting: () => Promise<boolean>,
-  copy = () => copyMeetingContent('all')) {
+  copy: () => Promise<void>) {
   if (current || await openMeeting()) await copy();
 }
 
@@ -115,14 +115,14 @@ export function HistoryMeetingActions({ item, current, connected, locked, closeM
     }}><i className="ui-glyph" aria-hidden="true"></i>打开记录目录</button>
     <button type="button" className="ui-button" disabled={!connected || (!current && locked)} onClick={() => {
       closeMenu();
-      return run(() => copyHistoryMeeting(current, openMeeting));
+      return run(() => copyHistoryMeeting(current, openMeeting, () => copyMeetingContent('all', item.id ?? '')));
     }}><i className="ui-glyph" aria-hidden="true"></i>复制全部内容</button>
   </>;
 }
 
 export function TranscriptActions({ meeting, connected, busy }: MeetingActionProps) {
   return <IconButton className="ft-notes-card-icon" label="复制全部转写" glyph=""
-    disabled={!connected || busy || !meeting?.entries.length} onClick={() => run(() => copyMeetingContent('transcript'))} />;
+    disabled={!connected || busy || !meeting?.entries.length} onClick={() => run(() => copyMeetingContent('transcript', meeting!.metadata.id))} />;
 }
 
 export interface SummaryActionsProps extends MeetingActionProps { summaryBusy: boolean; onSummaryState: (text: string) => void }
@@ -136,18 +136,18 @@ export function SummaryActions({ meeting, connected, busy, summaryBusy, onSummar
   return <>
     <button type="button" className="ui-button ft-notes-summary-action" aria-label="立即总结"
       title="立即总结尚未总结的新内容" disabled={!connected || busy || summaryBusy || !meeting?.entries.length}
-      onClick={() => run(() => requestSummary(onSummaryState))}>
+      onClick={() => run(() => requestSummary(onSummaryState, () => backend_call('summary.request', { meeting_id: meeting?.metadata.id })))}>
       <i className="ui-glyph" aria-hidden="true">{summaryBusy ? '' : ''}</i>{summaryBusy ? '总结中…' : '立即总结'}
     </button>
     <IconButton className="ft-notes-card-icon" label="复制全部总结" glyph=""
-      disabled={!connected || busy || !meeting?.summaries.length} onClick={() => run(() => copyMeetingContent('summaries'))} />
+      disabled={!connected || busy || !meeting?.summaries.length} onClick={() => run(() => copyMeetingContent('summaries', meeting!.metadata.id))} />
   </>;
 }
 
-export interface ExportWarningProps { error: string; connected: boolean; busy: boolean }
-export function ExportWarning({ error, connected, busy }: ExportWarningProps) {
+export interface ExportWarningProps { meetingId?: string; error: string; connected: boolean; busy: boolean }
+export function ExportWarning({ meetingId, error, connected, busy }: ExportWarningProps) {
   return error ? <InfoBar severity="warning" action={
     <button type="button" className="ui-button" disabled={!connected || busy} aria-label="重试导出文件"
-      onClick={() => run(() => backend_call('meetings.export'))}>重试导出</button>
+      onClick={() => run(() => backend_call('meetings.export', { meeting_id: meetingId }))}>重试导出</button>
   }>{error}</InfoBar> : null;
 }

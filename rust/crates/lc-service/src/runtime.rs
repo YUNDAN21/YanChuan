@@ -49,6 +49,8 @@ pub fn verification_decoder() -> impl lc_asr_core::FileDecoder {
 
 pub struct FileSession<'a> {
     pub path: &'a Path,
+    pub input: &'a mut std::fs::File,
+    pub cursor: lc_asr_pipeline::FileCursor,
     pub language: &'a str,
     pub stop: &'a StopSignal,
     pub progress: &'a StartupObserver<'a>,
@@ -256,13 +258,14 @@ impl Runtime for DesktopRuntime {
         if session.stop.is_set() {
             return Ok(None);
         }
-        Ok(Some(recognizer.transcribe_file(
-            AudioSource::Path(session.path),
+        Ok(Some(recognizer.transcribe_file_from(
+            AudioSource::Reader(session.input),
             Some(session.language),
             "",
             Some(session.on_segment),
             Some(session.stop),
             None,
+            session.cursor,
         )?))
     }
 
@@ -413,6 +416,22 @@ struct WasapiCapture {
 
 #[cfg(windows)]
 impl Capture for WasapiCapture {
+    fn warnings(&self) -> Vec<String> {
+        self.capture.warnings()
+    }
+
+    fn backlog_end(&self) -> f64 {
+        self.capture.backlog_end()
+    }
+
+    fn consumed_through(&self, seconds: f64) {
+        self.capture.consumed_through(seconds);
+    }
+
+    fn interruption(&self) -> Option<AsrError> {
+        self.capture.interruption()
+    }
+
     fn start(&self) -> lc_asr_core::Result<()> {
         self.needs_stop.store(true, Ordering::Release);
         let result = self.capture.start();

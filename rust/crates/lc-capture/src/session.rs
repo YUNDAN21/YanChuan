@@ -185,6 +185,17 @@ impl SessionRunner {
             let mut control = None;
             let (mut cursor, mut duration, mut skipped_total) = (0.0_f64, 0.0_f64, 0.0_f64);
             let mut spooled = false;
+            let mut reported = Vec::new();
+            let mut report_warnings =
+                |device: &dyn Capture, callbacks: &mut SessionCallbacks<'_>| {
+                    for warning in device.warnings() {
+                        if !reported.contains(&warning) {
+                            callbacks.log(SessionLogLevel::Warning, &warning);
+                            callbacks.warning(&warning);
+                            reported.push(warning);
+                        }
+                    }
+                };
 
             let result = catch_unwind(AssertUnwindSafe(|| -> Result<()> {
                 (callbacks.on_state)(SessionState::Preparing);
@@ -253,6 +264,7 @@ impl SessionRunner {
                         device.stop()?;
                     }
                     let status = device.status();
+                    report_warnings(device.as_ref(), &mut callbacks);
                     duration = status.duration_seconds;
                     if status.state == CaptureState::Error {
                         return Err(AsrError::new(
@@ -279,7 +291,18 @@ impl SessionRunner {
                         lag_cursor = cursor;
                     }
                     if available > cursor + 1e-5 {
-                        let end = available.min(cursor + 1.0);
+                        let mut end = available.min(cursor + 1.0);
+                        // Keep a short, still-readable disk prefix if a cache write
+                        // failed part way through this window.
+                        if status
+                            .buffer_seconds
+                            .is_some_and(|buffer| cursor < duration - buffer + 0.1)
+                        {
+                            let cached = device.backlog_end();
+                            if cached > cursor + 1e-5 {
+                                end = end.min(cached);
+                            }
+                        }
                         let audio = match device.window(cursor, end) {
                             Ok(audio) => audio,
                             Err(error) => {
@@ -289,31 +312,42 @@ impl SessionRunner {
                                 else {
                                     return Err(error);
                                 };
-                                let earliest = duration - buffer + 0.1;
-                                let resume =
-                                    available.min(cursor.max(earliest + BACKLOG_MARGIN_SECONDS));
+                                // Re-read the boundary after window(): the device may
+                                // have advanced. Never skip an extra safety margin.
+                                let earliest = device.status().duration_seconds - buffer + 0.1;
+                                let rate = f64::from(SAMPLE_RATE);
+                                let first_frame =
+                                    round_half_even_i64(earliest * rate) as f64 / rate;
+                                let resume = if first_frame > cursor + 1e-5 {
+                                    first_frame
+                                } else {
+                                    end
+                                }
+                                .min(available);
                                 let skipped = resume - cursor;
                                 callbacks.log(SessionLogLevel::Warning, &format!(
                                     "recognition fell behind the capture buffer at={cursor:.1}s skipped={skipped:.1}s"
                                 ));
-                                let mut events = Vec::new();
+                                callbacks.warning(&format!(
+                                    "无法补读 {cursor:.2}–{resume:.2} 秒的音频，已用静音补齐时间轴，这段内容未转写。"
+                                ));
                                 let mut position = cursor;
                                 while position < resume - 1e-9 {
+                                    if cancel.is_set() {
+                                        return Ok(());
+                                    }
                                     let step = (resume - position).min(1.0);
                                     let length =
                                         round_half_even_i64(step * f64::from(SAMPLE_RATE)) as usize;
-                                    events.extend(stream.feed(&vec![0.0; length], false)?);
+                                    let events = stream.feed(&vec![0.0; length], false)?;
+                                    if !events.is_empty() {
+                                        (callbacks.on_events)(events);
+                                    }
                                     position += step;
                                 }
-                                if !events.is_empty() {
-                                    (callbacks.on_events)(events);
-                                }
                                 cursor = resume;
+                                device.consumed_through(cursor);
                                 skipped_total += skipped;
-                                let seconds = round_half_even_i64(skipped).max(1);
-                                callbacks.warning(&format!(
-                                    "识别速度跟不上实时录音，已跳过约 {seconds} 秒未转写的音频，录音继续。"
-                                ));
                                 continue;
                             }
                         };
@@ -334,11 +368,15 @@ impl SessionRunner {
                             (callbacks.on_events)(events);
                         }
                         cursor = end;
+                        device.consumed_through(cursor);
                         continue;
                     }
                     if finished {
                         if !cancel.is_set() {
                             (callbacks.on_events)(stream.finish()?);
+                            if let Some(error) = device.interruption() {
+                                return Err(error);
+                            }
                         }
                         return Ok(());
                     }
@@ -360,7 +398,11 @@ impl SessionRunner {
             *self.capture.lock() = None;
             let stopped = catch_unwind(AssertUnwindSafe(|| {
                 if let Some(capture) = capture.as_ref().filter(|_| !capture_stopped) {
-                    capture.stop()?;
+                    let stopped = capture.stop();
+                    report_warnings(capture.as_ref(), &mut callbacks);
+                    stopped?;
+                } else if let Some(capture) = &capture {
+                    report_warnings(capture.as_ref(), &mut callbacks);
                 }
                 Ok(())
             }));

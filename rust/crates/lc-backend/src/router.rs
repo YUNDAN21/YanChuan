@@ -28,6 +28,19 @@ impl<'a> Router<'a> {
     pub fn dispatch(&self, method: &str, p: &Map<String, Value>) -> Result<Value> {
         let service = self.service;
         let required = |name| required_param(p, name);
+        // Opening, starting and meeting operations share the serial dispatcher.
+        // Only explicitly addressed stop/cancel can run alongside it.
+        if matches!(
+            method,
+            "meetings.content"
+                | "meetings.rename"
+                | "chat.send"
+                | "summary.request"
+                | "meetings.export"
+        ) && let Some(id) = p.get("meeting_id")
+        {
+            service.check_meeting_id(text(id, "会议已切换，请重新操作")?)?;
+        }
         match method {
             "hello" => {
                 let configuration = service.configuration()?;
@@ -53,12 +66,24 @@ impl<'a> Router<'a> {
                 let session = nullable_text(session, "会议已切换，请重新选择音源")?;
                 encode(service.set_source(source, session)?)
             }
-            "session.stop" => success(service.stop(p.get("cancel").is_some_and(truthy))),
+            "session.stop" => {
+                let cancel = p.get("cancel").is_some_and(truthy);
+                match p.get("session_id") {
+                    Some(id) => success(service.stop_session(text(id, "会话已切换")?, cancel)),
+                    None => success(service.stop(cancel)),
+                }
+            }
             "meetings.list" => encode(service.list_meetings()?),
             "meetings.open" => {
                 let meeting = service.open_meeting(path(required("directory")?)?)?;
                 check_meeting(&meeting)?;
-                encode(meeting)
+                if p.get("event_only") == Some(&Value::Bool(true)) {
+                    Ok(
+                        serde_json::json!({"directory":meeting.directory,"metadata":meeting.metadata}),
+                    )
+                } else {
+                    encode(meeting)
+                }
             }
             "meetings.rename" => {
                 let title = strip_field(required("title")?)?;
@@ -204,7 +229,14 @@ impl<'a> Router<'a> {
             "chat.compress" => service.chat_compress(required("meeting_id")?),
             "chat.context.reset" => service.chat_context_reset(required("meeting_id")?),
             "chat.cancel" => {
-                encode(service.chat_cancel(p.get("request_id").unwrap_or(&Value::Null))?)
+                if let Some(id) = p.get("meeting_id") {
+                    encode(service.chat_cancel_request(
+                        text(id, "会议已切换")?,
+                        text(required("request_id")?, "问答已结束")?,
+                    )?)
+                } else {
+                    encode(service.chat_cancel(p.get("request_id").unwrap_or(&Value::Null))?)
+                }
             }
             "profiles.agent_version" => {
                 let connection = required("connection")?;
@@ -516,7 +548,15 @@ fn start_request(p: &Map<String, Value>) -> Result<StartSession> {
             Some(_) => Some("\0".into()),
         }
     };
+    let resume = p
+        .get("resume")
+        .map(|value| {
+            serde_json::from_value(value.clone())
+                .map_err(|_| ServiceError::request_failed("继续转写需要会议和已提交断点"))
+        })
+        .transpose()?;
     Ok(StartSession {
+        resume,
         mode: mode.into(),
         title: title.into(),
         selection: InputSelection {

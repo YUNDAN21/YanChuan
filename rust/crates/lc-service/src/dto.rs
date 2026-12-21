@@ -43,6 +43,13 @@ pub struct StartSession {
     pub title: String,
     pub selection: InputSelection,
     pub file: Option<PathBuf>,
+    pub resume: Option<ResumeFile>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResumeFile {
+    pub meeting_id: String,
+    pub committed_chunks: i64,
 }
 
 impl Default for StartSession {
@@ -52,6 +59,7 @@ impl Default for StartSession {
             title: String::new(),
             selection: InputSelection::default(),
             file: None,
+            resume: None,
         }
     }
 }

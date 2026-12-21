@@ -104,7 +104,7 @@ fn silent_packet_uses_zeros_and_only_discontinuity_reports_overflow() {
 }
 
 #[test]
-fn arbitrary_packets_are_delivered_as_full_blocks_and_the_tail_is_discarded() {
+fn arbitrary_packets_are_delivered_as_full_blocks_and_the_tail_is_delivered_once() {
     let mut blocks = CallbackBuffer::new(2);
     let frames: [usize; 8] = [1, 511, 2049, 17, 1024, 4097, 63, 256];
     let input: Vec<_> = (0..(2 * frames.iter().sum::<usize>()))
@@ -137,7 +137,25 @@ fn arbitrary_packets_are_delivered_as_full_blocks_and_the_tail_is_discarded() {
     let expected_samples = input.len() / block_samples * block_samples;
     assert_eq!(delivered, input[..expected_samples]);
     assert_eq!(blocks.samples, input[expected_samples..]);
-    blocks.clear();
+    blocks
+        .flush(|event| {
+            let InputEvent::Pcm {
+                frames,
+                flags,
+                interleaved,
+                ..
+            } = event
+            else {
+                panic!()
+            };
+            assert_eq!(flags, lc_capture::INPUT_TAIL);
+            assert_eq!(frames * 2, input.len() - expected_samples);
+            delivered.extend_from_slice(interleaved);
+            Ok(CallbackControl::Continue)
+        })
+        .unwrap();
+    blocks.flush(|_| panic!("duplicate tail")).unwrap();
+    assert_eq!(delivered, input);
     blocks
         .push(&vec![0.5; block_samples], 0, |event| {
             let InputEvent::Pcm { interleaved, .. } = event else {

@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 #[cfg(windows)]
@@ -11,6 +12,7 @@ use parking_lot::Mutex;
 
 use crate::{AudioSink, Backlog};
 
+const PART_FRAMES: u64 = 60 * SAMPLE_RATE as u64;
 static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
 
 pub struct PcmSpool {
@@ -20,7 +22,9 @@ pub struct PcmSpool {
 
 #[derive(Default)]
 struct SpoolState {
-    file: Option<SpoolFile>,
+    files: VecDeque<SpoolFile>,
+    first_part: u64,
+    failed: bool,
     frames: u64,
     closed: bool,
 }
@@ -66,7 +70,7 @@ impl SpoolState {
     fn disable(&mut self) {
         self.closed = true;
         self.frames = 0;
-        self.file = None;
+        self.files.clear();
     }
 }
 
@@ -102,26 +106,33 @@ impl AudioSink for PcmSpool {
     }
 
     fn append(&self, samples: &[f32]) -> io::Result<()> {
-        let pcm = pcm_bytes(samples);
         let mut state = self.state.lock();
-        if state.closed {
+        if state.closed || state.failed {
             return Ok(());
         }
-        let write = (|| {
-            if state.file.is_none() {
-                state.file = Some(match &self.directory {
-                    Some(directory) => SpoolFile::create(directory)?,
-                    None => SpoolFile::create(&std::env::temp_dir())?,
-                });
+        let write = (|| -> io::Result<()> {
+            let mut remaining = samples;
+            while !remaining.is_empty() {
+                let offset = state.frames % PART_FRAMES;
+                if offset == 0 {
+                    let file = match &self.directory {
+                        Some(directory) => SpoolFile::create(directory)?,
+                        None => SpoolFile::create(&std::env::temp_dir())?,
+                    };
+                    state.files.push_back(file);
+                }
+                let count = remaining.len().min((PART_FRAMES - offset) as usize);
+                let file = &mut state.files.back_mut().unwrap().file;
+                file.seek(SeekFrom::Start(offset * 2))?;
+                file.write_all(&pcm_bytes(&remaining[..count]))?;
+                state.frames += count as u64;
+                remaining = &remaining[count..];
             }
-            let file = &mut state.file.as_mut().unwrap().file;
-            file.seek(SeekFrom::End(0))?;
-            file.write_all(&pcm)
+            Ok(())
         })();
         if write.is_err() {
-            state.disable();
-        } else {
-            state.frames += samples.len() as u64;
+            // The recording receiver must still see this block and all subsequent ones.
+            state.failed = true;
         }
         Ok(())
     }
@@ -133,18 +144,33 @@ impl AudioSink for PcmSpool {
         let begin = round_half_even_i64(start * f64::from(SAMPLE_RATE));
         let finish = round_half_even_i64(end * f64::from(SAMPLE_RATE));
         let mut state = self.state.lock();
-        if state.file.is_none() || begin < 0 || finish < begin || finish as u64 > state.frames {
+        if state.files.is_empty()
+            || begin < 0
+            || (begin as u64) < state.first_part * PART_FRAMES
+            || finish < begin
+            || finish as u64 > state.frames
+        {
             return Err(AsrError::new("capture_backlog", "临时音频中没有这段录音。"));
         }
-        let file = &mut state.file.as_mut().unwrap().file;
-        let byte_count = (finish - begin) as u64 * 2;
-        let mut data = Vec::with_capacity(byte_count as usize);
-        let read = file
-            .seek(SeekFrom::Start(begin as u64 * 2))
-            .and_then(|_| file.take(byte_count).read_to_end(&mut data));
-        if read.is_err() || data.len() % 2 != 0 {
-            state.disable();
-            return Err(AsrError::new("capture_backlog", "临时音频读取失败。"));
+        let mut data = vec![0; (finish - begin) as usize * 2];
+        let mut position = begin as u64;
+        let mut remaining = data.as_mut_slice();
+        while !remaining.is_empty() {
+            let index = (position / PART_FRAMES - state.first_part) as usize;
+            let offset = position % PART_FRAMES;
+            let count = remaining.len().min((PART_FRAMES - offset) as usize * 2);
+            let file = &mut state.files[index].file;
+            if file
+                .seek(SeekFrom::Start(offset * 2))
+                .and_then(|_| file.read_exact(&mut remaining[..count]))
+                .is_err()
+            {
+                state.failed = true;
+                state.disable();
+                return Err(AsrError::new("capture_backlog", "临时音频读取失败。"));
+            }
+            remaining = &mut remaining[count..];
+            position += count as u64 / 2;
         }
         Ok(data
             .as_chunks::<2>()
@@ -156,9 +182,10 @@ impl AudioSink for PcmSpool {
 
     fn finish(&self) -> io::Result<()> {
         let mut state = self.state.lock();
-        if let Some(file) = &mut state.file
+        if let Some(file) = state.files.back_mut()
             && file.file.flush().is_err()
         {
+            state.failed = true;
             state.disable();
         }
         Ok(())
@@ -166,6 +193,19 @@ impl AudioSink for PcmSpool {
 }
 
 impl Backlog for PcmSpool {
+    fn failed(&self) -> bool {
+        self.state.lock().failed
+    }
+
+    fn release_before(&self, seconds: f64) {
+        let mut state = self.state.lock();
+        let through = ((seconds * f64::from(SAMPLE_RATE)) as u64).min(state.frames);
+        while (state.first_part + 1) * PART_FRAMES <= through {
+            state.files.pop_front();
+            state.first_part += 1;
+        }
+    }
+
     fn close(&self) -> io::Result<()> {
         PcmSpool::close(self);
         Ok(())

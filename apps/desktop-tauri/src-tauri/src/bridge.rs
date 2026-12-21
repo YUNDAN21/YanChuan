@@ -91,6 +91,7 @@ impl Inbox {
 }
 
 struct Connection {
+    inbox: Arc<Inbox>,
     child: AsyncMutex<Child>,
     #[cfg(windows)]
     job: std::os::windows::io::OwnedHandle,
@@ -103,6 +104,9 @@ struct Connection {
 }
 impl Connection {
     fn receive(&self, value: Value, inbox: &Inbox) {
+        if !self.connected.load(Ordering::SeqCst) {
+            return;
+        }
         if value["type"] == "event" {
             // The bridge sequence survives reconnects; retain the backend sequence and
             // session identity separately so semantic projections keep their meaning.
@@ -136,44 +140,59 @@ impl Connection {
         }
     }
     async fn call(&self, method: &str, params: Value, timeout: Duration) -> Reply {
+        let deadline = tokio::time::Instant::now() + timeout;
         let id = self.next.fetch_add(1, Ordering::SeqCst);
+        let mut message = serde_json::to_vec(&json!({"id":id,"method":method,"params":params}))
+            .map_err(|e| e.to_string())?;
+        message.push(b'\n');
         let (send, receive) = oneshot::channel();
         {
-            let mut pending = self.pending.lock().unwrap();
-            if !self.connected.load(Ordering::SeqCst)
-                || (self.closing.load(Ordering::SeqCst) && method != "shutdown")
-            {
-                return Err("后端未连接，请重新连接。".into());
-            }
-            pending.insert(id, send);
-        }
-        let result = async {
-            let mut message = serde_json::to_vec(&json!({"id":id,"method":method,"params":params}))
-                .map_err(|e| e.to_string())?;
-            message.push(b'\n');
-            let mut input = self.input.lock().await;
-            let input = input.as_mut().ok_or("后端已退出")?;
-            input
-                .write_all(&message)
+            let mut input = tokio::time::timeout_at(deadline, self.input.lock())
                 .await
-                .map_err(|_| "后端写入失败".to_owned())?;
-            input.flush().await.map_err(|_| "后端写入失败".to_owned())?;
-            Ok::<(), String>(())
+                .map_err(|_| "后端排队超时，本次请求未发送。")?;
+            if tokio::time::Instant::now() >= deadline {
+                return Err("后端排队超时，本次请求未发送。".into());
+            }
+            let writer = input.as_mut().ok_or("后端已退出")?;
+            {
+                let mut pending = self.pending.lock().unwrap();
+                if !self.connected.load(Ordering::SeqCst)
+                    || (self.closing.load(Ordering::SeqCst)
+                        && !matches!(method, "snapshot" | "session.stop" | "shutdown"))
+                {
+                    return Err("后端未连接或正在退出。".into());
+                }
+                pending.insert(id, send);
+            }
+            let written = tokio::time::timeout_at(deadline, async {
+                writer.write_all(&message).await?;
+                writer.flush().await
+            })
+            .await;
+            if !matches!(written, Ok(Ok(()))) {
+                // Never append a new JSON line to a possibly truncated frame.
+                input.take();
+                let error = "后端写入中断，结果待确认，请重新连接并核对记录。";
+                self.disconnect(&self.inbox, error);
+                return Err(error.into());
+            }
         }
-        .await;
-        if let Err(error) = result {
-            self.pending.lock().unwrap().remove(&id);
-            return Err(error);
-        }
-        let result = tokio::time::timeout(timeout, receive).await;
+        let result = tokio::time::timeout_at(deadline, receive).await;
         self.pending.lock().unwrap().remove(&id);
         match result {
             Ok(Ok(value)) => value,
             Ok(Err(_)) => Err("后端通信中断，请重新连接。".into()),
-            Err(_) => Err(format!(
-                "后端在 {} 秒内没有响应，请稍后重试或重新连接。",
-                timeout.as_secs()
-            )),
+            Err(_) => {
+                let message = format!(
+                    "后端在 {} 秒内没有响应，结果待确认，请重新连接并核对记录。",
+                    timeout.as_secs()
+                );
+                if self.connected.load(Ordering::SeqCst) {
+                    self.inbox
+                        .push(json!({"type":"timeout", "message":message}));
+                }
+                Err(message)
+            }
         }
     }
     async fn end(&self, graceful: bool) -> Result<(), String> {
@@ -187,28 +206,68 @@ impl Connection {
         grace: Duration,
     ) -> Result<(), String> {
         self.closing.store(true, Ordering::SeqCst);
-        if graceful && self.connected.load(Ordering::SeqCst) {
-            let _ = self.call("shutdown", json!({}), shutdown_timeout).await;
+        // Once a failed exit has been surfaced, a subsequent close should be
+        // able to reap the already disconnected process.
+        let confirm_shutdown = graceful && self.connected.load(Ordering::SeqCst);
+        if confirm_shutdown {
+            // The snapshot is ordered after previously submitted starts. Reject
+            // new starts before taking it, including writes queued for stdin.
+            let check = async {
+                let snapshot = self.call("snapshot", json!({}), shutdown_timeout).await?;
+                if snapshot["active"] == true {
+                    if snapshot["state"] != "draining" {
+                        self.call(
+                            "session.stop",
+                            json!({"session_id": snapshot["session_id"]}),
+                            shutdown_timeout,
+                        )
+                        .await?;
+                    }
+                    return Err("正在补识别并保存，请在任务结束后再次退出。".to_owned());
+                }
+                Ok(())
+            }
+            .await;
+            if let Err(message) = check {
+                self.closing.store(false, Ordering::SeqCst);
+                return Err(message);
+            }
+            self.call("shutdown", json!({}), shutdown_timeout).await?;
         }
         self.input.lock().await.take();
         let mut child = self.child.lock().await;
-        if tokio::time::timeout(grace, child.wait()).await.is_err() {
-            #[cfg(windows)]
-            {
-                use std::os::windows::io::AsRawHandle;
-                use windows::Win32::{Foundation::HANDLE, System::JobObjects::TerminateJobObject};
-                if unsafe { TerminateJobObject(HANDLE(self.job.as_raw_handle()), 1) }.is_err() {
-                    self.closing.store(false, Ordering::SeqCst);
-                    return Err("无法结束后端进程树，请关闭后台进程后重试。".into());
+        match tokio::time::timeout(grace, child.wait()).await {
+            Ok(Ok(status)) if !confirm_shutdown || status.success() => {}
+            Ok(Ok(_)) => return Err("后端异常退出，请检查已保存的会议记录。".into()),
+            Ok(Err(_)) => return Err("无法确认后端退出状态，请稍后重试。".into()),
+            Err(_) if graceful => return Err("后端仍在收尾，未强制结束，请稍后再退出。".into()),
+            Err(_) => {
+                #[cfg(windows)]
+                {
+                    use std::os::windows::io::AsRawHandle;
+                    use windows::Win32::{
+                        Foundation::HANDLE, System::JobObjects::TerminateJobObject,
+                    };
+                    if unsafe { TerminateJobObject(HANDLE(self.job.as_raw_handle()), 1) }.is_err() {
+                        self.closing.store(false, Ordering::SeqCst);
+                        return Err("无法结束后端进程树，请关闭后台进程后重试。".into());
+                    }
                 }
+                #[cfg(not(windows))]
+                let _ = child.kill().await;
+                let _ = child.wait().await;
             }
-            #[cfg(not(windows))]
-            let _ = child.kill().await;
-            let _ = child.wait().await;
         }
         drop(child);
-        for reader in self.readers.lock().await.drain(..) {
-            let _ = reader.await;
+        // A descendant may keep a pipe open even after the child exited.
+        let deadline = tokio::time::Instant::now() + grace;
+        for mut reader in self.readers.lock().await.drain(..) {
+            if tokio::time::timeout_at(deadline, &mut reader)
+                .await
+                .is_err()
+            {
+                reader.abort();
+            }
         }
         Ok(())
     }
@@ -343,7 +402,13 @@ impl Bridge {
         }
     }
     pub async fn connect(&self, reconnect: bool) -> Result<(Value, bool), String> {
-        let _guard = self.lifecycle.lock().await;
+        let _guard = if reconnect {
+            self.lifecycle
+                .try_lock()
+                .map_err(|_| "正在连接或退出，请稍候。")?
+        } else {
+            self.lifecycle.lock().await
+        };
         let old = self.active.lock().await.clone();
         if let Some(old) = old {
             if !reconnect && old.connected.load(Ordering::SeqCst) {
@@ -356,6 +421,27 @@ impl Bridge {
                     .clone()
                     .map(|hello| (hello, false))
                     .ok_or("后端握手尚未完成".into());
+            }
+            if old.connected.load(Ordering::SeqCst) {
+                // A response timeout does not invalidate framing. Refresh authoritative
+                // state on this connection without interrupting a live session.
+                let hello = match old.call("hello", json!({}), Duration::from_secs(5)).await {
+                    Ok(hello) => hello,
+                    Err(_) => {
+                        // Require a second, explicit reconnect before replacing a
+                        // process that may still be finishing a write or capture.
+                        let message =
+                            "无法确认后端状态。再次连接将重启后端，未保存的转写可能丢失。";
+                        old.disconnect(&self.inbox, message);
+                        return Err(message.into());
+                    }
+                };
+                let _gate = old.pending.lock().unwrap();
+                if !old.connected.load(Ordering::SeqCst) {
+                    return Err("后端已断开，请重新连接。".into());
+                }
+                self.inbox.connected(hello.clone());
+                return Ok((hello, true));
             }
             self.inbox.begin_connect();
             old.end(false).await?;
@@ -386,6 +472,7 @@ impl Bridge {
         let output = child.stdout.take().unwrap();
         let errors = child.stderr.take().unwrap();
         let connection = Arc::new(Connection {
+            inbox: self.inbox.clone(),
             input: AsyncMutex::new(child.stdin.take()),
             child: AsyncMutex::new(child),
             #[cfg(windows)]
@@ -464,7 +551,15 @@ impl Bridge {
         let _guard = self.lifecycle.lock().await;
         let connection = self.active.lock().await.clone();
         if let Some(connection) = connection {
-            connection.end(true).await?;
+            if let Err(message) = connection.end(true).await {
+                if connection.closing.load(Ordering::SeqCst)
+                    || !connection.connected.load(Ordering::SeqCst)
+                {
+                    connection.disconnect(&self.inbox, &message);
+                    self.inbox.disconnected(&message);
+                }
+                return Err(message);
+            }
         }
         self.active.lock().await.take();
         self.inbox.begin_connect();
@@ -656,7 +751,7 @@ mod tests {
     }
     #[cfg(windows)]
     #[tokio::test]
-    async fn exit_timeout_kills_entire_process_tree() {
+    async fn failed_connection_cleanup_kills_entire_process_tree() {
         let bridge = Bridge::new(launch());
         bridge.connect(false).await.unwrap();
         let descendant = bridge.call("hang_on_shutdown", json!({})).await.unwrap()["child_pid"]
@@ -665,8 +760,15 @@ mod tests {
         let active = bridge.active.lock().await.clone().unwrap();
         let pid = active.child.lock().await.id().unwrap();
         assert!(alive(descendant));
+        assert!(
+            active
+                .end_with_timeouts(true, Duration::from_millis(50), Duration::from_millis(100))
+                .await
+                .is_err()
+        );
+        assert!(alive(pid) && alive(descendant));
         active
-            .end_with_timeouts(true, Duration::from_millis(50), Duration::from_millis(100))
+            .end_with_timeouts(false, Duration::from_millis(50), Duration::from_millis(100))
             .await
             .unwrap();
         assert!(!alive(pid));

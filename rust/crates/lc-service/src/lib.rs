@@ -15,6 +15,8 @@ pub mod dto;
 pub mod endpoint_assets;
 pub mod events;
 pub mod facade;
+mod file_input;
+mod media;
 pub mod models;
 pub mod native_assets;
 pub mod notes;
