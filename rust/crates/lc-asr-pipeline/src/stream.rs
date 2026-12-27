@@ -71,6 +71,7 @@ impl StreamOptions {
 pub struct PCMStream<'a> {
     recognizer: RecognizerRef<'a>,
     window_observer: Option<Box<WindowObserver<'a>>>,
+    turns: Option<Arc<lc_asr_core::TurnObserver>>,
     language: Option<String>,
     context: String,
     segmenter: Box<dyn WindowSegmenter>,
@@ -148,6 +149,7 @@ impl<'a> PCMStream<'a> {
         Ok(Self {
             recognizer,
             window_observer: None,
+            turns: None,
             language: language.map(str::to_owned),
             context: context.into(),
             segmenter,
@@ -221,13 +223,13 @@ impl<'a> PCMStream<'a> {
                 let tail = std::mem::take(&mut stream.pending);
                 stream.frame(&tail, false, &mut events)?;
             }
-            if let Some(window) = stream.segmenter.flush(stream.processed as f64 / RATE) {
+            if let Some(window) = stream.segmenter.try_flush(stream.processed as f64 / RATE)? {
                 stream.recognize(window, &mut events)?;
             }
             events.extend(stream.grouper.flush().into_iter().map(sentence_event));
-            stream.segmenter.close()?;
             stream.closed = true;
             stream.audio = VecDeque::new();
+            stream.segmenter.close()?;
             Ok(events)
         })
     }
@@ -254,6 +256,9 @@ impl<'a> PCMStream<'a> {
     }
 
     fn discard(&mut self) -> Result<()> {
+        if self.closed {
+            return Ok(());
+        }
         self.closed = true;
         self.audio = VecDeque::new();
         self.pending = Vec::new();
@@ -309,7 +314,13 @@ impl<'a> PCMStream<'a> {
             RecognizerRef::Borrowed(recognizer) => *recognizer,
             RecognizerRef::Shared(recognizer) => recognizer.as_ref(),
         };
-        let result = recognizer.recognize(&audio, self.language.as_deref(), &self.context)?;
+        let result = recognizer.recognize_revision(
+            window.segment_id,
+            window.final_,
+            &audio,
+            self.language.as_deref(),
+            &self.context,
+        )?;
         self.revision += 1;
         let segment = Segment {
             id: window.segment_id,
@@ -323,12 +334,18 @@ impl<'a> PCMStream<'a> {
             inference_seconds: result.timing.inference_seconds,
         };
         if window.final_ {
+            if let Some(turns) = &self.turns {
+                turns(segment.id, audio.samples(), false);
+            }
             events.push(StreamEvent {
                 kind: StreamEventKind::Final,
                 segment: Some(segment.clone()),
                 sentence: None,
             });
             events.extend(self.grouper.add(segment).into_iter().map(sentence_event));
+            if self.turns.is_some() {
+                events.extend(self.grouper.flush().into_iter().map(sentence_event));
+            }
         } else {
             events.push(StreamEvent {
                 kind: StreamEventKind::Partial,
@@ -391,6 +408,11 @@ impl Drop for PCMStream<'_> {
 }
 
 impl EventStream for PCMStream<'_> {
+    fn observe_turns(&mut self, observer: Arc<lc_asr_core::TurnObserver>) {
+        self.segmenter.prefer_pauses();
+        self.turns = Some(observer);
+    }
+
     fn feed(&mut self, samples: &[f32], emit_partial: bool) -> Result<Vec<StreamEvent>> {
         self.feed(samples, emit_partial)
     }
@@ -570,6 +592,40 @@ mod tests {
         })
         .unwrap_err();
         assert_eq!(panic.downcast_ref::<&str>(), Some(&"caller failed"));
+        assert_eq!(closes.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn failed_segmenter_close_is_terminal() {
+        struct FailingClose(Arc<AtomicUsize>);
+        impl WindowSegmenter for FailingClose {
+            fn start(&self) -> Option<f64> {
+                None
+            }
+            fn feed(&mut self, _: &[f32], _: f64) -> Result<Vec<Window>> {
+                Ok(Vec::new())
+            }
+            fn partial(&mut self, _: f64) -> Option<Window> {
+                None
+            }
+            fn flush(&mut self, _: f64) -> Option<Window> {
+                None
+            }
+            fn close(&mut self) -> Result<()> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Err(AsrError::new("close", "segmenter close failed"))
+            }
+        }
+
+        let closes = Arc::new(AtomicUsize::new(0));
+        let mut stream = PCMStream::new(
+            &Echo, None, "", StreamOptions::default(),
+            Some(Box::new(FailingClose(closes.clone()))), None,
+        ).unwrap();
+        assert_eq!(stream.finish().unwrap_err().code, "close");
+        stream.cancel().unwrap();
+        assert!(stream.finish().unwrap().is_empty());
+        drop(stream);
         assert_eq!(closes.load(Ordering::Relaxed), 1);
     }
 

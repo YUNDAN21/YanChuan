@@ -7,11 +7,11 @@ import type { BackendEventEnvelope } from '../../protocol/events';
 import type { ChatMessage, MeetingData } from '../../protocol/types';
 import { createEventBus } from '../../state/events';
 import {
-  copyHistoryMeeting, copyMeetingContent, ExportWarning, HistoryMeetingActions,
-  MeetingToolbarActions, requestSummary, SummaryActions, TranscriptActions,
+  copyHistoryMeeting, copyMeetingContent, exportMeetingContent, ExportWarning, HistoryMeetingActions,
+  meetingExportTitle, MeetingToolbarActions, requestSummary, SummaryActions, TranscriptActions,
 } from './MeetingSlots';
 import { registerMocks } from './mock';
-import { loadNotesTree, Notebook } from './notebook';
+import { copyNoteContent, exportNoteMarkdown, loadNotesTree, Notebook } from './notebook';
 
 function check(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(message);
@@ -43,7 +43,10 @@ async function checkMeetingActions(meeting: MeetingData) {
   const tools = renderToStaticMarkup(createElement(MeetingToolbarActions, { meeting, connected: false, busy: true }));
   check(!buttonDisabled(tools, '打开记录目录'), '离线工具栏禁用了打开记录目录');
   check(buttonDisabled(tools, '复制会议全部内容'), '离线工具栏仍能复制');
+  check(buttonDisabled(tools, '导出会议内容'), '离线工具栏仍能导出');
   check(!tools.includes('在文件夹中显示录音'), '无录音路径时仍显示录音按钮');
+  const onlineTools = renderToStaticMarkup(createElement(MeetingToolbarActions, { meeting, connected: true, busy: false }));
+  check(!buttonDisabled(onlineTools, '导出会议内容'), '有内容且在线时禁用了导出菜单');
   const recorded = { ...meeting, recording_path: meeting.directory + '/recording.wav' };
   check(!buttonDisabled(renderToStaticMarkup(createElement(MeetingToolbarActions,
     { meeting: recorded, connected: false, busy: false })), '在文件夹中显示录音'), '离线时未保留显示录音');
@@ -86,6 +89,52 @@ async function checkMeetingActions(meeting: MeetingData) {
   await rejected(() => copyMeetingContent('all', 'fixture', { ...io, write: async () => { throw new Error('剪贴板写入失败'); } }), '剪贴板写入失败');
   check(notices.length === 3 && clipboard.length === 3, '空内容或写入异常仍提示复制成功');
 
+  const exportNotices: string[] = [];
+  const savedFiles: { title: string; text: string; format: 'md' | 'txt' }[] = [];
+  const exportIo = {
+    content: async (kind: string) => ({ text: '# 会议\n' + kind }),
+    save: async (options: { title: string; text: string; format: 'md' | 'txt' }) => { savedFiles.push(options); return true; },
+    notify: (text: string) => { exportNotices.push(text); },
+  };
+  check(meetingExportTitle('季度复盘', 'all') === '季度复盘'
+    && meetingExportTitle('季度复盘', 'transcript') === '季度复盘-转写'
+    && meetingExportTitle('', 'summaries') === '会议记录-总结', '会议导出文件名后缀不一致');
+  for (const kind of ['all', 'transcript', 'summaries'] as const) {
+    check(await exportMeetingContent(kind, 'fixture', '季度复盘', exportIo) === true, '会议导出未返回成功');
+  }
+  check(exportNotices.join(',') === '已导出会议全部内容,已导出全部转写,已导出全部总结', '会议导出提示不一致');
+  check(savedFiles.every(file => file.format === 'md') && savedFiles[1].title === '季度复盘-转写', '会议导出参数错误');
+  check(await exportMeetingContent('all', 'fixture', '季度复盘', { ...exportIo, save: async () => false }) === false, '取消导出应返回 false');
+  check(await exportMeetingContent('all', 'fixture', '季度复盘', { ...exportIo, content: async () => ({ text: '  ' }) }) === false, '空内容不应触发导出');
+  check(exportNotices.length === 3, '取消或空内容错误提示导出成功');
+
+  const noteCopied: string[] = [];
+  const noteNotices: string[] = [];
+  check(await copyNoteContent('**重点**\n- 项 1', {
+    write: async ({ text }) => { noteCopied.push(text); return null; },
+    notify: text => { noteNotices.push(text); },
+  }) === true, '复制笔记正文未返回成功');
+  check(noteCopied[0] === '**重点**\n- 项 1' && noteNotices[0] === '已复制笔记正文', '复制笔记正文改变了格式或提示错误');
+  check(await copyNoteContent('   ', {
+    write: async ({ text }) => { noteCopied.push(text); return null; },
+    notify: text => { noteNotices.push(text); },
+  }) === false && noteCopied.length === 1, '空白笔记正文触发了复制');
+  const noteExports: { title: string; text: string; format: 'md' | 'txt' }[] = [];
+  check(await exportNoteMarkdown({ title: '周会纪要', content: '- 结论 1\n- 结论 2' }, {
+    save: async options => { noteExports.push(options); return true; },
+    notify: text => { noteNotices.push(text); },
+  }) === true, '导出笔记 Markdown 未返回成功');
+  check(noteExports[0].title === '周会纪要' && noteExports[0].format === 'md'
+    && noteExports[0].text === '# 周会纪要\n\n- 结论 1\n- 结论 2', '导出笔记 Markdown 内容或标题错误');
+  check(await exportNoteMarkdown({ title: '已有标题', content: '# 自定义标题\n\n正文' }, {
+    save: async options => { noteExports.push(options); return true; },
+    notify: text => { noteNotices.push(text); },
+  }) === true && noteExports[1].text === '# 自定义标题\n\n正文', '已有 Markdown 一级标题时重复添加了标题');
+  check(await exportNoteMarkdown({ title: '取消测试', content: '内容' }, {
+    save: async () => false,
+    notify: text => { noteNotices.push(text); },
+  }) === false && noteNotices.length === 3, '取消笔记导出错误提示成功');
+
   const transcriptCard = renderToStaticMarkup(createElement(TranscriptActions, { meeting, connected: true, busy: false }));
   check(!buttonDisabled(transcriptCard, '复制全部转写'), '有已确认转写时禁用了复制');
   const summaryCard = renderToStaticMarkup(createElement(SummaryActions,
@@ -96,7 +145,7 @@ async function checkMeetingActions(meeting: MeetingData) {
   await requestSummary(text => states.push(text), async () => false);
   await requestSummary(text => states.push(text), async () => true);
   await rejected(() => requestSummary(text => states.push(text), async () => { throw new Error('总结失败'); }), '总结失败');
-  check(states.join(',') === '暂无未总结的新内容', '总结返回状态没有正确交给主窗口');
+  check(states.join(',') === '暂无新增发言', '总结返回状态没有正确交给主窗口');
 }
 
 export async function runChecks() {
@@ -178,6 +227,19 @@ export async function runChecks() {
   check(notebook.group, '未选中新建分组');
   const customId = notebook.group.id;
   await notebook.renameGroup('自定义分组');
+  let pendingRename = true;
+  const retryRename = new Notebook((async (method: string, params: unknown) => {
+    const result = await (call as (key: string, params: unknown) => Promise<unknown>)(method, params);
+    if (method === 'notes.group.rename' && pendingRename) {
+      pendingRename = false;
+      throw new Error('模拟应答超时');
+    }
+    return result;
+  }) as typeof call);
+  await retryRename.load({ meetingId: null, groupId: customId });
+  await rejected(() => retryRename.renameGroup('临时名称'), '模拟应答超时');
+  await retryRename.renameGroup('自定义分组');
+  check((await call('notes.groups')).find(g => g.id === customId)?.title === '自定义分组', '超时后没有确认分组名称');
   await notebook.createNote();
   await rejected(() => notebook.switchGroup(meetingGroupId, invalid), '名称须为非空单行文字');
   check(notebook.group?.id === customId, '自动保存失败仍切换了分组');

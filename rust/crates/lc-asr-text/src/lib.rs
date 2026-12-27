@@ -4,7 +4,7 @@ mod semantic;
 mod subtitles;
 mod unicode;
 
-pub use semantic::SemanticGrouper;
+pub use semantic::{SemanticGrouper, join_fragments};
 pub use subtitles::{SubtitleCue, SubtitleSplitter};
 
 use lc_pycompat::ignorecase_matches;

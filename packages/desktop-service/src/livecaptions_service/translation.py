@@ -6,6 +6,8 @@ from pathlib import Path
 
 from livecaptions_meetings import SummarySettings, create_summary_client
 
+from ._files import write_settings
+
 TRANSLATION_PROMPT = """你是实时字幕翻译员。将输入 JSON 的 text 翻译成 target_language。
 只输出译文，不输出说明、标题、Markdown、引号或原文对照。保持原意、语气、专有名词与数字，
 结合短句语义自然翻译，不扩写、不总结。原文已是目标语言时直接输出原文。
@@ -33,9 +35,7 @@ class CaptionSettings:
 
     def save(self, path: Path):
         path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = path.with_suffix(".tmp")
-        temporary.write_text(json.dumps(asdict(self), ensure_ascii=False), encoding="utf-8")
-        temporary.replace(path)
+        write_settings(path, json.dumps(asdict(self), ensure_ascii=False))
 
 
 class ApiTranslator:
@@ -53,6 +53,9 @@ class ApiTranslator:
         )
 
     def translate(self, text, source_language, target_language):
+        return self.translate_cancellable(text, source_language, target_language, None)
+
+    def translate_cancellable(self, text, source_language, target_language, cancelled):
         languages = {"zh": "简体中文", "ja": "日本語", "en": "English"}
         same = {
             "zh": {"zh", "chinese", "中文"},
@@ -70,7 +73,8 @@ class ApiTranslator:
                         "target_language": languages[target_language],
                     },
                     ensure_ascii=False,
-                )
+                ),
+                **({"cancelled": cancelled} if cancelled is not None else {}),
             )
         except Exception as exc:  # noqa: BLE001 - redact adapter errors before observer delivery
             raise RuntimeError(

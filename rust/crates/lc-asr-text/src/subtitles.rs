@@ -236,11 +236,17 @@ fn punctuation_cuts(text: &[char]) -> Vec<Option<&'static str>> {
                 && is_digit(text[index - 1])
                 && text.get(end).copied().is_some_and(is_digit);
             let abbreviation = ABBREVIATIONS.iter().any(|pattern| {
-                let Some(start) = index.checked_sub(pattern.len()) else {
-                    return false;
-                };
-                (start == 0 || !is_word_char(text[start - 1]))
-                    && matches_ignorecase(&text[start..index], pattern)
+                let offsets = pattern.match_indices('.').map(|(i, _)| i)
+                    .chain(std::iter::once(pattern.len()));
+                offsets.into_iter().any(|offset| {
+                    let Some(start) = index.checked_sub(offset) else {
+                        return false;
+                    };
+                    let stop = start + pattern.len();
+                    text.get(stop) == Some(&'.')
+                        && (start == 0 || !is_word_char(text[start - 1]))
+                        && matches_ignorecase(&text[start..stop], pattern)
+                })
             });
             !decimal && !abbreviation
         } else {

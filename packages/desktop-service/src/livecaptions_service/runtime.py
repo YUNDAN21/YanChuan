@@ -11,6 +11,7 @@ from livecaptions_audio.session import SessionRunner
 
 from livecaptions_asr.startup import StartupEvent, StartupObserver, StartupTimer
 
+from ._recordings import SessionRecording
 from .models import ModelSettings, asset_by_id, local_asset
 
 logger = logging.getLogger(__name__)
@@ -164,7 +165,7 @@ class DesktopRuntime:
             backlog = PcmSpool()
             if recording is not None:
                 backlog = RecordingBacklog(backlog, recording)
-            return WasapiRecording(
+            device = WasapiRecording(
                 selection.source,
                 selection.microphone_id,
                 selection.system_id,
@@ -172,6 +173,10 @@ class DesktopRuntime:
                 buffer_seconds=90,
                 backlog=backlog,
             )
+            if isinstance(recording, SessionRecording):
+                recording.capture_thread = device.thread
+                recording.capture_done = device.done_event
+            return device
 
         return SessionRunner(
             self.recognizer(),

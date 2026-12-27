@@ -67,11 +67,18 @@ def mix_samples(
             if offset < 0:
                 samples = samples[-offset:]
             start = max(0, offset)
-            count = min(len(samples), length - start)
+            end = length
+            if present is not None:
+                end = min(end, round((block.end_seconds - start_seconds) * 16000))
+            count = min(len(samples), end - start)
             if count > 0:
-                mixed[start : start + count] += samples[:count] * (1 if active_gain else gain)
-                if present is not None:
-                    present[start : start + count] = True
+                region = slice(start, start + count)
+                if present is None:
+                    mixed[region] += samples[:count] * gain
+                else:
+                    # Callback jitter can overlap two blocks from the same source.
+                    np.add(mixed[region], samples[:count], out=mixed[region], where=~present[region])
+                    present[region] = True
         if coverage is not None:
             coverage += present
     if coverage is not None:

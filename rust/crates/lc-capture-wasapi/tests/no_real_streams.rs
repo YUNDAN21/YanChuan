@@ -6,7 +6,7 @@ fn check_test_code(path: &Path, code: &str) {
         .chars()
         .filter(|character| !character.is_whitespace())
         .collect();
-    for method in ["Initialize", "Start", "open_input"] {
+    for method in ["Initialize", "Start", "open_input", "open_timed_input"] {
         for prefix in [".", "::"] {
             assert!(
                 !compact.contains(&format!("{prefix}{method}(")),
@@ -66,4 +66,10 @@ fn tests_do_not_open_or_start_real_streams() {
     let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     scan(&crate_dir.join("tests"), true);
     scan(&crate_dir.join("src"), false);
+}
+
+#[test]
+#[should_panic(expected = "open_timed_input")]
+fn rejects_timed_device_entry() {
+    check_test_code(Path::new("sample.rs"), concat!("host . ", "open_timed_input (callback)"));
 }

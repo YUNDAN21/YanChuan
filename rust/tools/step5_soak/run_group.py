@@ -371,6 +371,7 @@ def main():
             "repeat": args.repeat,
             "loops": args.loops,
             "speed": args.speed,
+            "device": args.device,
             "command": command,
         },
     )

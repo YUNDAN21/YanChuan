@@ -64,6 +64,20 @@ def application_version(root):
     return version
 
 
+def validate_native_tree(output):
+    folder = output / "backend/native"
+    files = {p.name for p in folder.iterdir()}
+    if files != NATIVE_FILES | {"runtime-manifest.json"}:
+        raise ValueError("Unexpected or missing native runtime files")
+    entries = json.loads((folder / "runtime-manifest.json").read_text("utf-8"))["files"]
+    if len(entries) != len(NATIVE_FILES) or {e["name"] for e in entries} != NATIVE_FILES:
+        raise ValueError("Native manifest does not match the release allowlist")
+    for entry in entries:
+        path = folder / entry["name"]
+        if not path.is_file() or path.stat().st_size != entry["bytes"]:
+            raise ValueError("Native runtime size differs: " + path.name)
+
+
 def copy_native_runtime(root, output):
     source = root / "runtime/native/win-x64"
     manifest = json.loads((source / "runtime-manifest.json").read_text("utf-8"))
@@ -530,6 +544,7 @@ def main():
         "utf-8",
     )
     print("Auditing release paths and scanning every file for local secrets...", flush=True)
+    validate_native_tree(output)
     report = release_manifest(output, local_secrets(root))
     report["runtime_distributions"] = len(versions)
     report["dependencies"] = versions

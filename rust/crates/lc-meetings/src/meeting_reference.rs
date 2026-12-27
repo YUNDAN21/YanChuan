@@ -130,7 +130,14 @@ impl MeetingReference {
                     text.extend(next.text.chars().take(80));
                 }
                 let text = crate::unicode_data::nfkc_casefold(&text);
-                terms.iter().any(|term| text.contains(term)).then_some(c)
+                let boundary = crate::unicode_data::nfkc_casefold(&c.text).chars().count();
+                terms
+                    .iter()
+                    .any(|term| {
+                        text.find(term)
+                            .is_some_and(|pos| text[..pos].chars().count() < boundary)
+                    })
+                    .then_some(c)
             })
             .collect();
         let items: Vec<_> = matches

@@ -660,3 +660,268 @@ fn default_stream_options_inherit_semantic_seconds_through_live_recognizer() {
     assert!(stream.finish().unwrap().is_empty());
     assert!(stream.closed());
 }
+
+#[test]
+fn turn_observer_skips_live_revisions_and_replays_only_acoustics_on_resume() {
+    use lc_asr_core::EventStream;
+    use lc_asr_pipeline::FileCursor;
+    use std::sync::Mutex;
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let seen_copy = seen.clone();
+    let observe: Arc<lc_asr_core::TurnObserver> = Arc::new(move |id, samples, replay| {
+        seen_copy.lock().unwrap().push((id, samples.len(), replay));
+    });
+    let engine = Arc::new(Engine::default());
+    let api = recognizer(engine.clone());
+    let mut live = stream(&api);
+    live.observe_turns(observe.clone());
+    live.feed(&[0.1; 19200], true).unwrap();
+    assert!(seen.lock().unwrap().is_empty());
+    live.finish().unwrap();
+    assert_eq!(*seen.lock().unwrap(), vec![(0, 19200, false)]);
+    seen.lock().unwrap().clear();
+    engine.calls.lock().unwrap().clear();
+
+    struct Turns;
+    impl FileDecoder for Turns {
+        fn chunks<'a>(&'a self, _: AudioSource<'a>, _: f64) -> AudioChunks<'a> {
+            let mut samples = vec![0.1; 16000];
+            samples.extend([0.; 16000]);
+            samples.extend([0.2; 16000]);
+            Box::new(std::iter::once(Ok(lc_asr_core::AudioChunk {
+                start: 0.,
+                end: 3.,
+                boundary: "end".into(),
+                audio: lc_asr_core::AudioData::from_pcm16k(samples, None).unwrap(),
+            })))
+        }
+    }
+    let files = Recognizer::new(
+        engine.clone(),
+        Some(Arc::new(Turns)),
+        RecognizerOptions::default(),
+    )
+    .unwrap();
+    let source = || AudioSource::Path(Path::new("fake"));
+    let full = files
+        .transcribe_file_turns(
+            source(),
+            None,
+            "",
+            None,
+            None,
+            None,
+            FileCursor::default(),
+            Some(&*observe),
+        )
+        .unwrap();
+    assert_eq!(full.segments.len(), 2);
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![(0, 24000, false), (1, 24000, false)]
+    );
+    seen.lock().unwrap().clear();
+    let suffix = files
+        .transcribe_file_turns(
+            source(),
+            None,
+            "",
+            None,
+            None,
+            None,
+            FileCursor {
+                chunks: 1,
+                end_seconds: 1.5,
+            },
+            Some(&*observe),
+        )
+        .unwrap();
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![(0, 24000, true), (1, 24000, false)]
+    );
+    assert_eq!(suffix.segments[0].id, 1);
+    assert_eq!(engine.calls.lock().unwrap().len(), 3);
+    let regular = files
+        .transcribe_file_from(source(), None, "", None, None, None, FileCursor::default())
+        .unwrap();
+    assert_eq!(regular.segments.len(), 1);
+    assert_eq!(
+        engine.calls.lock().unwrap().last().unwrap().audio.len(),
+        48000
+    );
+}
+
+#[test]
+fn session_filter_controls_redecode_without_leaking_to_reused_model_or_silence() {
+    let engine = Arc::new(Engine::default());
+    let base = Arc::new(recognizer(engine.clone()));
+    base.prepare(None).unwrap();
+    engine.calls.lock().unwrap().clear();
+    let guard = base.for_session(Some(Arc::new(|text| text.contains("别的词"))));
+    let accept = base.for_session(Some(Arc::new(|text| text.contains("完整句子"))));
+    let voiced = audio(16000, 0.1);
+    guard.recognize(&voiced, None, "提示").unwrap();
+    guard.recognize(&audio(16000, 0.0), None, "提示").unwrap();
+    accept.recognize(&voiced, None, "命中").unwrap();
+    base.recognize(&voiced, None, "普通").unwrap();
+    guard.recognize(&voiced, None, "").unwrap();
+    assert_eq!(
+        engine
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|c| c.context.as_str())
+            .collect::<Vec<_>>(),
+        vec!["提示", "", "命中", "普通", ""]
+    );
+    assert_eq!(engine.status().load_count, 1);
+    let fail = Arc::new(Engine {
+        model_failure: Some(2),
+        ..Default::default()
+    });
+    let broken = Arc::new(recognizer(fail)).for_session(Some(Arc::new(|_| false)));
+    assert_eq!(
+        broken.recognize(&voiced, None, "提示").unwrap_err().code,
+        "inference_failed"
+    );
+}
+
+#[test]
+fn gated_prompt_uses_only_a_recognized_clue_and_never_decodes_a_third_time() {
+    use lc_asr_pipeline::{WindowContext, WindowPlan, WindowPlans};
+    let engine = Arc::new(Engine {
+        prompted: Some("提示生效。"),
+        ..Default::default()
+    });
+    let base = Arc::new(
+        Recognizer::new(
+            engine.clone(),
+            Some(Arc::new(common::MemoryDecoder(vec![0.1; 3 * 16000]))),
+            RecognizerOptions {
+                chunk_seconds: 1.,
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
+    let changes = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = changes.clone();
+    let plans: Arc<WindowPlans> = Arc::new(move |id| WindowPlan {
+        final_only: true,
+        prompt: WindowContext {
+            context: format!("提示{id}"),
+            filter: Some(Arc::new(move |text| id == 1 && text.contains("提示生效"))),
+        },
+        when: Some(Arc::new(move |text| id != 0 && text.contains("完整句子"))),
+        changed: Some(Arc::new({
+            let seen = seen.clone();
+            move |before, after| {
+                seen.lock()
+                    .unwrap()
+                    .push((id, before.to_owned(), after.to_owned()))
+            }
+        })),
+    });
+    let legacy = WindowPlan::without_conditions(plans.clone());
+    assert!(legacy(1).context.is_empty());
+    let task = base.for_plans(None, Some(plans));
+    let file = task
+        .transcribe_file_from(
+            AudioSource::Path(Path::new("fake")),
+            None,
+            "不用",
+            None,
+            None,
+            None,
+            Default::default(),
+        )
+        .unwrap();
+    assert_eq!(
+        file.segments
+            .iter()
+            .map(|s| s.text.as_str())
+            .collect::<Vec<_>>(),
+        ["完整句子。", "提示生效。", "完整句子。"]
+    );
+    assert_eq!(
+        *changes.lock().unwrap(),
+        [(1, "完整句子。".into(), "提示生效。".into())]
+    );
+    assert_eq!(
+        engine
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|c| c.context.as_str())
+            .collect::<Vec<_>>(),
+        ["", "", "提示1", "", "提示2"]
+    );
+    use lc_asr_core::WindowRecognizer;
+    let before=engine.calls.lock().unwrap().len();
+    let partial=task.recognize_revision(1,false,&audio(16000,0.1),None,"").unwrap();
+    assert_eq!(partial.text,"完整句子。");
+    assert_eq!(engine.calls.lock().unwrap().len(),before+1);
+    assert_eq!(changes.lock().unwrap().len(),1);
+    let final_result=task.recognize_revision(1,true,&audio(16000,0.1),None,"").unwrap();
+    assert_eq!(final_result.text,"提示生效。");
+    assert_eq!(engine.calls.lock().unwrap().len(),before+3);
+    assert_eq!(changes.lock().unwrap().len(),2);
+    assert_eq!(engine.status().load_count, 1);
+}
+
+#[test]
+fn dynamic_context_reaches_pcm_and_resumed_file_with_independent_fallback() {
+    use lc_asr_pipeline::{FileCursor, WindowContext};
+    let engine = Arc::new(Engine::default());
+    let base = Arc::new(
+        Recognizer::new(
+            engine.clone(),
+            Some(Arc::new(common::MemoryDecoder(vec![0.1; 3 * 16000]))),
+            RecognizerOptions {
+                chunk_seconds: 1.,
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
+    let task = base.for_windows(
+        None,
+        Some(Arc::new(|id| WindowContext {
+            context: format!("片段{id}"),
+            filter: Some(Arc::new(move |_| id != 1)),
+        })),
+    );
+    let mut live = stream(&task);
+    live.feed(&[0.1; 19200], true).unwrap();
+    live.finish().unwrap();
+    task.transcribe_file_from(
+        AudioSource::Path(Path::new("fake")),
+        None,
+        "旧版",
+        None,
+        None,
+        None,
+        FileCursor {
+            chunks: 1,
+            end_seconds: 1.,
+        },
+    )
+    .unwrap();
+    task.recognize(&audio(16000, 0.1), None, "单次").unwrap();
+    base.recognize(&audio(16000, 0.1), None, "").unwrap();
+    assert_eq!(
+        engine
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|c| c.context.as_str())
+            .collect::<Vec<_>>(),
+        ["片段0", "片段0", "片段1", "", "片段2", "单次", ""]
+    );
+    assert_eq!(engine.status().load_count, 1);
+}

@@ -79,6 +79,8 @@ pub struct SessionCallbacks<'a> {
     pub on_progress: Option<&'a StartupObserver<'a>>,
     pub on_warning: Option<&'a mut dyn FnMut(&str)>,
     pub on_log: Option<&'a mut SessionLogObserver<'a>>,
+    pub sources: Option<Arc<crate::SourceTimeline>>,
+    pub on_turn: Option<Arc<lc_asr_core::TurnObserver>>,
 }
 
 impl<'a> SessionCallbacks<'a> {
@@ -92,6 +94,8 @@ impl<'a> SessionCallbacks<'a> {
             on_progress: None,
             on_warning: None,
             on_log: None,
+            sources: None,
+            on_turn: None,
         }
     }
 
@@ -173,28 +177,58 @@ impl SessionRunner {
         language: &str,
         stop: &StopSignal,
         cancel: &dyn Cancellation,
+        callbacks: SessionCallbacks<'_>,
+    ) -> Result<()> {
+        self.run_with_context(language, "", stop, cancel, callbacks)
+    }
+
+    pub fn run_with_context(
+        &self,
+        language: &str,
+        context: &str,
+        stop: &StopSignal,
+        cancel: &dyn Cancellation,
         mut callbacks: SessionCallbacks<'_>,
     ) -> Result<()> {
         let timer = StartupTimer::new(callbacks.on_progress);
         thread::scope(|scope| {
             let mut capture = None;
             let mut segmenter = None;
-            let mut stream = None;
+            let mut stream = crate::routed::Streams::default();
             let mut capture_stopped = false;
             let (control_done, control_wait) = bounded::<()>(0);
             let mut control = None;
             let (mut cursor, mut duration, mut skipped_total) = (0.0_f64, 0.0_f64, 0.0_f64);
             let mut spooled = false;
-            let mut reported = Vec::new();
+            let mut reported: Vec<String> = Vec::new();
+            let mut starts = [0_u64; 2];
             let mut report_warnings =
                 |device: &dyn Capture, callbacks: &mut SessionCallbacks<'_>| {
-                    for warning in device.warnings() {
-                        if !reported.contains(&warning) {
-                            callbacks.log(SessionLogLevel::Warning, &warning);
-                            callbacks.warning(&warning);
-                            reported.push(warning);
+                    for (i, input) in device.continuity().iter().enumerate() {
+                        for count in starts[i]..input.starts {
+                            callbacks.log(
+                                SessionLogLevel::Info,
+                                &format!(
+                                    "capture start discontinuity input={} count={}",
+                                    ["microphone", "system"][i],
+                                    count + 1
+                                ),
+                            );
+                        }
+                        starts[i] = input.starts;
+                    }
+                    // Polls are snapshots, not a stream. Suppress a replay of the
+                    // same occurrence only. Preserve identical new occurrences.
+                    let warnings = device.warnings();
+                    for warning in &warnings {
+                        if let Some(i) = reported.iter().position(|old| old == warning) {
+                            reported.swap_remove(i);
+                        } else {
+                            callbacks.log(SessionLogLevel::Warning, warning);
+                            callbacks.warning(warning);
                         }
                     }
+                    reported = warnings;
                 };
 
             let result = catch_unwind(AssertUnwindSafe(|| -> Result<()> {
@@ -210,11 +244,34 @@ impl SessionRunner {
                     return Ok(());
                 }
                 timer.phase("stream_setup", || -> Result<()> {
-                    stream = Some(
-                        self.recognizer
-                            .create_stream(Some(language), segmenter.take().unwrap())?,
-                    );
                     capture = Some((self.capture_factory)(callbacks.on_progress)?);
+                    let split =
+                        capture.as_ref().unwrap().has_tracks() && callbacks.sources.is_some();
+                    if split {
+                        callbacks.sources.as_ref().unwrap().mark_split()
+                    }
+                    for lane in 0..if split { 2 } else { 1 } {
+                        let detector = match segmenter.take() {
+                            Some(s) => s,
+                            None => (self.segmenter_factory)(callbacks.on_progress)?,
+                        };
+                        let detector = if split {
+                            stream.route(detector, lane)
+                        } else {
+                            detector
+                        };
+                        let mut next = self.recognizer.create_stream_with_context(
+                            Some(language),
+                            context,
+                            detector,
+                        )?;
+                        if let Some(turn) = callbacks.on_turn.clone() {
+                            next.observe_turns(turn)
+                        } else if split {
+                            next.observe_turns(Arc::new(|_, _, _| {}))
+                        }
+                        stream.push(next);
+                    }
                     Ok(())
                 })?;
                 if stop.is_set() || cancel.is_set() {
@@ -222,7 +279,10 @@ impl SessionRunner {
                     return Ok(());
                 }
                 let device = capture.as_ref().unwrap();
-                let stream = stream.as_mut().unwrap();
+                if let Some(timeline) = callbacks.sources.take() {
+                    device.observe_sources(timeline);
+                }
+
                 *self.capture.lock() = Some(device.clone());
 
                 control = Some(
@@ -303,7 +363,7 @@ impl SessionRunner {
                                 end = end.min(cached);
                             }
                         }
-                        let audio = match device.window(cursor, end) {
+                        let audio = match stream.read(device.as_ref(), cursor, end) {
                             Ok(audio) => audio,
                             Err(error) => {
                                 let Some(buffer) = status
@@ -339,7 +399,8 @@ impl SessionRunner {
                                     let step = (resume - position).min(1.0);
                                     let length =
                                         round_half_even_i64(step * f64::from(SAMPLE_RATE)) as usize;
-                                    let events = stream.feed(&vec![0.0; length], false)?;
+                                    let silence = vec![0.; length];
+                                    let events = stream.feed([&silence, &silence], false)?;
                                     if !events.is_empty() {
                                         (callbacks.on_events)(events);
                                     }
@@ -363,7 +424,8 @@ impl SessionRunner {
                             ));
                             callbacks.warning(SPOOL_WARNING);
                         }
-                        let events = stream.feed(audio.samples(), available - cursor < 2.0)?;
+                        let events =
+                            stream.feed([&audio[0], &audio[1]], available - cursor < 2.0)?;
                         if !events.is_empty() {
                             (callbacks.on_events)(events);
                         }
@@ -407,11 +469,8 @@ impl SessionRunner {
                 Ok(())
             }));
             let released = catch_unwind(AssertUnwindSafe(|| {
-                if let Some(stream) = &mut stream {
-                    if !stream.closed() {
-                        stream.cancel()?;
-                    }
-                } else if let Some(segmenter) = &mut segmenter {
+                stream.cancel()?;
+                if let Some(segmenter) = &mut segmenter {
                     segmenter.close()?;
                 }
                 Ok(())

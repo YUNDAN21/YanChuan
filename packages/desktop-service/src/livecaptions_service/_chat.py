@@ -47,10 +47,20 @@ class ChatMixin:
                 system_prompt=AGENT_PROMPT,
                 tool_tokens=2048,
                 input_usage=agent.input_usage,
+                reference=reference,
             )
-            if self.settings.chat_api_profile is None:
-                self._save_settings(replace(self.settings, chat_api_profile=selected))
+            self._pin_chat_profile(selected)
             return result
+
+    def _pin_chat_profile(self, selected):
+        if self.settings.chat_api_profile is not None:
+            return
+        settings = replace(self.settings, chat_api_profile=selected)
+        try:
+            self._save_settings(settings)
+        except (OSError, ValueError, RuntimeError):
+            self.settings = settings
+            self._emit("error", "问答请求已受理，默认问答配置未能保存，本次会话仍使用当前配置。")
 
     def chat_usage(self, question=""):
         with self._commands:
@@ -91,7 +101,7 @@ class ChatMixin:
 
     def _require_chat_meeting(self, meeting_id):
         if self.store is None or self.store.metadata["id"] != meeting_id:
-            raise ValueError("当前会议已切换，请重新打开上下文设置")
+            raise ValueError("当前会议已切换，请重新操作")
 
     def compress_chat(self, meeting_id):
         with self._commands:
@@ -103,8 +113,7 @@ class ChatMixin:
                 client,
                 context_tokens=self.settings.chat_context_tokens,
             )
-            if self.settings.chat_api_profile is None:
-                self._save_settings(replace(self.settings, chat_api_profile=selected))
+            self._pin_chat_profile(selected)
             return result
 
     def configure_chat_context(self, meeting_id, *, reset=False):
@@ -116,8 +125,10 @@ class ChatMixin:
                 reset=reset,
             )
 
-    def cancel_chat(self, request_id=None):
+    def cancel_chat(self, request_id=None, *, meeting_id=None):
         with self._commands:
+            if meeting_id is not None:
+                return self.chat.cancel(meeting_id, request_id)
             return bool(self.store and self.chat.cancel(self.store.metadata["id"], request_id))
 
     def configure_chat(

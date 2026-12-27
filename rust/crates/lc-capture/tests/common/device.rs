@@ -356,3 +356,12 @@ pub fn assert_pcm(samples: &[f32], value: f32, tolerance: f32) {
             .all(|sample| (*sample - value).abs() <= tolerance)
     );
 }
+
+impl FakeStream {
+    pub fn continuity(&self, issue: lc_capture::ContinuityEvent) {
+        assert_eq!(
+            (self.callback)(InputEvent::Continuity(issue)),
+            CallbackControl::Continue
+        );
+    }
+}

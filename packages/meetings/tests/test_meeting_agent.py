@@ -312,3 +312,28 @@ def test_existing_context_database_ignores_removed_range_columns(tmp_path):
     finally:
         reopened.close()
         store.close()
+
+
+@pytest.mark.parametrize("offset", [598, 600, 620])
+def test_search_only_reports_starting_chunk(offset):
+    text = "甲" * offset + "ＦＯＯe\u0301"
+    source = MeetingReference("m", "t", [TranscriptEntry(1, "a", 0, 1, text)])
+    result = source.search(["fooé"])
+    assert result["matches"] == 1 and result["items"][0]["id"] == offset // 600
+
+
+@pytest.mark.parametrize("key", ["1", "x", "answer"])
+def test_short_placeholder_does_not_corrupt_chat_schema(key):
+    import json
+    from io import BytesIO
+    from types import SimpleNamespace
+
+    from livecaptions_meetings.client import HttpSummaryClient, SummarySettings
+
+    client = HttpSummaryClient(SummarySettings("https://example.invalid/v1", "fixture", key))
+    reply = json.dumps({"action": "answer", "text": "x1answer", "citations": [1]})
+    payload = completed("chat_completions", reply)
+    client._opener = SimpleNamespace(open=lambda *args, **kw: BytesIO(json.dumps(payload).encode()))
+    value = json.loads(client.chat([{"role": "user", "content": "?"}]))
+    assert value["action"] == "answer" and value["citations"] == [1]
+    assert "[redacted]" in value["text"]

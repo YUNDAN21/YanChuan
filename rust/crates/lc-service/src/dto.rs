@@ -44,6 +44,9 @@ pub struct StartSession {
     pub selection: InputSelection,
     pub file: Option<PathBuf>,
     pub resume: Option<ResumeFile>,
+    /// Omitted: disabled. Empty list: anonymous groups without a roster.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub participants: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,6 +63,7 @@ impl Default for StartSession {
             selection: InputSelection::default(),
             file: None,
             resume: None,
+            participants: None,
         }
     }
 }
@@ -90,6 +94,10 @@ pub struct MeetingData {
     pub directory: PathBuf,
     pub metadata: MeetingMetadata,
     pub entries: Vec<TranscriptEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speakers: Option<lc_meetings::store::Speakers>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edits: Option<std::collections::BTreeMap<i64, lc_meetings::store::EditState>>,
     pub summaries: Vec<MeetingSummary>,
     pub summary_errors: Vec<SummaryErrorEntry>,
     pub export_error: String,

@@ -168,6 +168,9 @@ export function registerMocks(register: RegisterMock, source: MockSource = brows
     return true;
   });
 
+  register('notes.tree', () => [...groups.values()].sort(newest).map(({ id, title }) => ({
+    group: { id, title }, notes: groupNotes(id).map(({ id, title }) => ({ id, title })),
+  })));
   register('notes.groups', () => [...groups.values()].sort(newest)
     .map(group => ({ ...group, note_count: groupNotes(group.id).length })));
   register('notes.list', ({ group_id }) => { groupFor(group_id); return structuredClone(groupNotes(group_id)); });

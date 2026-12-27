@@ -44,14 +44,18 @@ public sealed partial class MainWindow
     }
     private async Task ShowNotebook(string? groupId = null, string? noteId = null, bool createNote = false)
     {
-        if (notesDialogOpen || !Model.Connected) return;
+        if (notesDialogOpen || !Model.Connected || closing) return;
         notesDialogOpen = true;
         try
         {
             await Run(() => NotesDialog.ShowAsync(Root.XamlRoot, Model.Backend, Model.MeetingId,
-                groupId, noteId, createNote));
+                groupId, noteId, createNote, (save, resume) =>
+                {
+                    lifetime.SaveNotesAsync = save;
+                    lifetime.ResumeNotes = resume;
+                }));
         }
-        finally { notesDialogOpen = false; await RefreshSidebarNotes(); }
+        finally { lifetime.SaveNotesAsync = null; lifetime.ResumeNotes = null; notesDialogOpen = false; await RefreshSidebarNotes(); }
     }
     private async void OpenNotes(object sender, RoutedEventArgs args) => await ShowNotebook();
     private async void NewSidebarNote(object sender, RoutedEventArgs args) =>

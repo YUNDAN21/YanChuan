@@ -59,8 +59,10 @@ public static class ModelManagementDialog
         var disposed = false;
 
         void ShowError(Exception exception) { error.Message = exception.Message; error.IsOpen = true; }
+        var currentDownload = inventory.Download;
         void Update(ModelDownload state)
         {
+            if (!state.Supersedes(currentDownload)) return;
             var busy = state.State == "downloading";
             status.Text = state.Message.Length > 0 ? state.Message : "选择模型和目录后，可下载或直接使用已有模型";
             progress.IsIndeterminate = busy && state.Total <= 0;
@@ -69,7 +71,8 @@ public static class ModelManagementDialog
             device.IsEnabled = !busy && !model.Active;
             modelFile.IsEnabled = browseModel.IsEnabled = !busy && !model.Active;
             download.IsEnabled = !busy && !model.Active;
-            cancel.IsEnabled = busy;
+            currentDownload = state;
+            cancel.IsEnabled = busy && state.Target != "speakers";
             dialog.IsPrimaryButtonEnabled = !busy && !model.Active;
         }
         void ShowAssets(ModelInventory value) => assets.Text = string.Join("\n", value.Assets.Select(a =>
@@ -118,7 +121,7 @@ public static class ModelManagementDialog
                 if (file is not null) modelFile.Text = file.Path;
             } catch (Exception exception) { ShowError(exception); }
         };
-        cancel.Click += async (_, _) => { try { await backend.CallAsync("models.cancel"); } catch (Exception exception) { ShowError(exception); } };
+        cancel.Click += async (_, _) => { try { await backend.CallAsync("models.cancel", new { target = "recognition", generation = currentDownload.Generation }); } catch (Exception exception) { ShowError(exception); } };
         dialog.PrimaryButtonClick += async (_, args) => {
             var deferral = args.GetDeferral();
             try { await Save(); }
@@ -127,7 +130,18 @@ public static class ModelManagementDialog
         };
         ShowAssets(inventory); Update(inventory.Download);
         backend.EventReceived += Observe;
-        try { await dialog.ShowAsync(); }
+        try
+        {
+            // Close the gap between the initial inventory and the event subscription.
+            var fresh = WireJson.Read<ModelInventory>(await backend.CallAsync("models.list"));
+            if (fresh.Download.Supersedes(currentDownload))
+            {
+                inventory = fresh;
+                ShowAssets(fresh);
+                Update(fresh.Download);
+            }
+            await dialog.ShowAsync();
+        }
         finally { disposed = true; backend.EventReceived -= Observe; }
     }
 }

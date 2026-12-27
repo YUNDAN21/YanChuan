@@ -140,8 +140,9 @@ public sealed partial class MainWindow : Window
         }
         if (verifyStartup)
         {
-            await CaptureVerificationAsync(Root, "startup");
-            Close(); return;
+            try { await CaptureVerificationAsync(Root, "startup"); }
+            finally { Close(); }
+            return;
         }
         if (verifyFile is not null)
         {
@@ -248,6 +249,7 @@ public sealed partial class MainWindow : Window
             RefreshSettings();
         }
         if (kind == "devices") PopulateDevicePickers();
+        if (renaming && renameOwner != Model.MeetingId) EndRename();
         if ((kind is "meeting" or "meeting.loaded" or "meeting.renamed" or "meeting.deleted") && !renaming)
             TitleEdit.Text = Model.MeetingTitle;
         if (kind == "progress") { progressStarted = DateTime.Now; progressStatus = Model.Status; startupClock.Start(); }
@@ -353,7 +355,8 @@ public sealed partial class MainWindow : Window
         if (closing) return;
         try
         {
-            await lifetime.CloseAsync(Model.Configuration.CloseToTray && !forceExit && verifyFile is null,
+            await lifetime.CloseAsync(Services.WindowLifetime.ShouldHide(Model.Configuration.CloseToTray,
+                forceExit, verifyFile is not null, verifyStartup, verifyExit),
                 () => { tray.Show(); tray.Update(Model.Status); AppWindow.Hide(); },
                 async () =>
                 {

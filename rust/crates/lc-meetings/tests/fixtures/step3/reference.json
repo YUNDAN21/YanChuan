@@ -166,7 +166,7 @@
           ],
           "cursor": 0,
           "limit": 1,
-          "result_json": "{\"items\": [{\"id\": 0, \"entry_id\": 1, \"start_seconds\": 0.0, \"end_seconds\": 9.25, \"text\": \"🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨\"}], \"next\": 1, \"matches\": 2, \"hint\": \"命中仅供定位，请读取完整片段及相邻片段，核对后续修订。\"}"
+          "result_json": "{\"items\": [{\"id\": 1, \"entry_id\": 1, \"start_seconds\": 0.0, \"end_seconds\": 9.25, \"text\": \"́ ＳＴＲＡẞＥ\"}], \"next\": null, \"matches\": 1, \"hint\": \"命中仅供定位，请读取完整片段及相邻片段，核对后续修订。\"}"
         },
         {
           "terms": [
@@ -174,7 +174,7 @@
           ],
           "cursor": 1,
           "limit": 1,
-          "result_json": "{\"items\": [{\"id\": 1, \"entry_id\": 1, \"start_seconds\": 0.0, \"end_seconds\": 9.25, \"text\": \"́ ＳＴＲＡẞＥ\"}], \"next\": null, \"matches\": 2, \"hint\": \"命中仅供定位，请读取完整片段及相邻片段，核对后续修订。\"}"
+          "result_json": "{\"items\": [], \"next\": null, \"matches\": 1, \"hint\": \"命中仅供定位，请读取完整片段及相邻片段，核对后续修订。\"}"
         },
         {
           "terms": [
@@ -183,7 +183,7 @@
           ],
           "cursor": 0,
           "limit": 1,
-          "result_json": "{\"items\": [{\"id\": 0, \"entry_id\": 1, \"start_seconds\": 0.0, \"end_seconds\": 9.25, \"text\": \"🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨🫨\"}], \"next\": 1, \"matches\": 3, \"hint\": \"命中仅供定位，请读取完整片段及相邻片段，核对后续修订。\"}"
+          "result_json": "{\"items\": [{\"id\": 1, \"entry_id\": 1, \"start_seconds\": 0.0, \"end_seconds\": 9.25, \"text\": \"́ ＳＴＲＡẞＥ\"}], \"next\": 1, \"matches\": 2, \"hint\": \"命中仅供定位，请读取完整片段及相邻片段，核对后续修订。\"}"
         },
         {
           "terms": [
@@ -192,7 +192,7 @@
           ],
           "cursor": 1,
           "limit": 1,
-          "result_json": "{\"items\": [{\"id\": 1, \"entry_id\": 1, \"start_seconds\": 0.0, \"end_seconds\": 9.25, \"text\": \"́ ＳＴＲＡẞＥ\"}], \"next\": 2, \"matches\": 3, \"hint\": \"命中仅供定位，请读取完整片段及相邻片段，核对后续修订。\"}"
+          "result_json": "{\"items\": [{\"id\": 2, \"entry_id\": 2, \"start_seconds\": 9.25, \"end_seconds\": 20.0, \"text\": \"决定周五交付，Café。\"}], \"next\": null, \"matches\": 2, \"hint\": \"命中仅供定位，请读取完整片段及相邻片段，核对后续修订。\"}"
         },
         {
           "terms": [

@@ -29,15 +29,17 @@ export function ChatOptions({ configuration, connected }: { configuration: Confi
   </Flyout>;
 }
 
+const noProfileHint = '请先在「设置 → AI 连接」中配置连接。';
+
 function ModelPicker({ configuration, close }: { configuration: Configuration; close: () => void }) {
   const profiles = configuration.api_profiles;
   const current = selectedProfile(configuration) ?? profiles[0];
-  const showConnection = profiles.some(isAgent);
+  const showConnection = profiles.length > 1 || profiles.some(isAgent);
   const [profile, setProfile] = useState(current);
   const [model, setModel] = useState(configuration.chat_model?.trim() ? configuration.chat_model : current?.model ?? '');
   const [effort, setEffort] = useState(configuration.chat_reasoning_effort ?? 'default');
   const [catalog, setCatalog] = useState<Awaited<ReturnType<typeof fetchProfileCatalog>>>();
-  const [notice, setNotice] = useState('');
+  const [notice, setNotice] = useState(current ? '' : noProfileHint);
   const [fetching, setFetching] = useState(false);
   const [saving, setSaving] = useState(false);
   const [query, setQuery] = useState<string>();
@@ -46,9 +48,8 @@ function ModelPicker({ configuration, close }: { configuration: Configuration; c
   const revision = useRef(0);
   const listId = useId();
   const activeEffort = efforts.some(([id]) => id === effort && (profile?.connection !== 'agy' || id !== 'none')) ? effort : 'default';
-  const configuredModels = [current, ...profiles.filter(profile => profile.id !== current?.id)]
-    .flatMap(item => item?.model?.trim() && (!showConnection || item.id === profile?.id)
-      ? [{ id: item.model, label: item.model, profile: item }] : []);
+  const configuredModels = profile?.model?.trim()
+    ? [{ id: profile.model, label: profile.model, profile }] : [];
   const fetchedModels = profile ? catalog?.models.map(option => ({ ...option, profile })) ?? [] : [];
   const choices = uniqueModels([...fetchedModels, ...configuredModels]);
   const visible = query === undefined ? [] : choices.filter(choice => modelLabel(choice).toLowerCase().includes(query.toLowerCase()));
@@ -60,10 +61,10 @@ function ModelPicker({ configuration, close }: { configuration: Configuration; c
   }, []);
 
   async function load(requestedProfile: ApiProfile | undefined, includeModels: boolean) {
-    if (!requestedProfile) { setNotice('请先在左侧配置 API。'); return; }
+    if (!requestedProfile) { setNotice(noProfileHint); return; }
     const requested = ++revision.current;
     setFetching(true);
-    setNotice(includeModels ? '正在获取模型…' : '正在读取 CLI 配置…');
+    setNotice(includeModels ? '正在获取模型…' : '正在读取命令行配置…');
     try {
       const result = await fetchProfileCatalog(requestedProfile, includeModels);
       if (requested !== revision.current) return;
@@ -99,7 +100,7 @@ function ModelPicker({ configuration, close }: { configuration: Configuration; c
 
   async function save() {
     if (saving) return;
-    if (!profile) { setNotice('请先在左侧配置 API。'); return; }
+    if (!profile) { setNotice(noProfileHint); return; }
     if (!isAgent(profile) && !model.trim()) { setNotice('请选择或输入模型。'); return; }
     const requested = ++revision.current;
     setSaving(true);
@@ -116,7 +117,7 @@ function ModelPicker({ configuration, close }: { configuration: Configuration; c
   }
 
   const placeholder = isAgent(profile)
-    ? catalog?.default_model ? `默认 · ${catalog.default_model}` : '留空使用 CLI 默认模型'
+    ? catalog?.default_model ? `默认 · ${catalog.default_model}` : '留空使用命令行工具的默认模型'
     : '选择或输入模型';
 
   return <div className="ft-chat-options-form">

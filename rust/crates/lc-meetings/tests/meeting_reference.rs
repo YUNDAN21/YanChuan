@@ -142,3 +142,21 @@ fn test_snapshot_remains_stable_after_append_and_rename() {
     assert_eq!(second.title, "snapshot");
     assert!(!Arc::ptr_eq(&second, &renamed));
 }
+
+#[test]
+fn searches_only_claim_matches_starting_in_the_current_chunk() {
+    for offset in [598, 600, 620] {
+        let text = format!("{}ＦＯＯe\u{301}", "甲".repeat(offset));
+        let entry = TranscriptEntry {
+            id: 1,
+            source_key: "a".into(),
+            start_seconds: 0.,
+            end_seconds: 1.,
+            text,
+        };
+        let reference = MeetingReference::new("m", "t", &[entry]);
+        let result = reference.search(&["fooé".into()], 0, 8).unwrap();
+        assert_eq!(result["matches"], 1);
+        assert_eq!(result["items"][0]["id"], offset / 600);
+    }
+}

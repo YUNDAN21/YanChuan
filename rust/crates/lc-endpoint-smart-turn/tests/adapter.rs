@@ -89,3 +89,19 @@ fn test_detection_components_run_with_other_functions_blocked() {
     assert_eq!(inputs.len(), 2);
     assert_eq!(inputs[0], vec![-1.5; 80 * 800]);
 }
+
+#[test]
+fn invalid_endpoint_outputs_fail_warmup_and_inference() {
+    struct Broken(f32);
+    impl InferenceSession for Broken {
+        fn providers(&self) -> &[&str] { &[CPU_PROVIDER] }
+        fn run(&self, _: &[(&str, Tensor<'_>)]) -> Result<Vec<Vec<f32>>> {
+            Ok(vec![vec![self.0]])
+        }
+    }
+    for p in [f32::NAN, -0.1, 1.1] {
+        let model = SmartTurnEndpoint::new(Arc::new(Broken(p)));
+        assert_eq!(model.prepare().unwrap_err().code, "inference_failed");
+        assert_eq!(model.probability(&[0.2; 512]).unwrap_err().code, "inference_failed");
+    }
+}

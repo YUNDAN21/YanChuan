@@ -131,14 +131,9 @@ pub fn serve_with_meeting_repeats(
         )
     })();
 
-    // Cancel in-flight API I/O before joining any query queue. Finishing a queue
-    // drains every request already accepted into it.
+    // EOF must stop recording before waiting for unrelated inventory or device queries.
     if result != Ok(true) {
         cancel_queries(&*service);
-    }
-    for (sender, worker) in queues {
-        drop(sender);
-        let _ = worker.join();
     }
     let writer_deadline = Instant::now() + Duration::from_secs(5);
     if broken.load(Ordering::Acquire)
@@ -151,6 +146,16 @@ pub fn serve_with_meeting_repeats(
         return result.map(|_| ());
     }
     close(&*service);
+    let query_deadline = Instant::now() + Duration::from_millis(250);
+    for (sender, worker) in queues {
+        drop(sender);
+        while !worker.is_finished() && Instant::now() < query_deadline {
+            thread::sleep(Duration::from_millis(2));
+        }
+        if worker.is_finished() {
+            let _ = worker.join();
+        }
+    }
     let _ = outgoing.send(Outgoing::Finish);
     if writer_finished.recv_deadline(writer_deadline) == Err(RecvTimeoutError::Timeout) {
         error("Protocol writer did not exit");
@@ -580,7 +585,7 @@ fn redact_event(event: &mut Event, service: &dyn ServiceFacade) {
         "capture.warning" => redact_text(Some(&mut event.payload), service),
         "translation.status" => redact_translation_status(Some(&mut event.payload), service),
         "session.source" | "translation" => redact_text(event.payload.get_mut("error"), service),
-        "meeting.loaded" => redact_meeting(&mut event.payload, service),
+        "meeting.loaded" | "meeting.resegmented" => redact_meeting(&mut event.payload, service),
         "chat.updated" => redact_chat(&mut event.payload, service),
         "models.download" => redact_text(event.payload.get_mut("message"), service),
         _ => {}

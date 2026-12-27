@@ -21,6 +21,7 @@ pub struct TranslationWorker {
 }
 
 struct Shared {
+    cancelled: std::sync::atomic::AtomicBool,
     state: Mutex<State>,
     changed: Condvar,
     on_update: Arc<TranslationObserver>,
@@ -36,7 +37,8 @@ struct State {
     last_pending: bool,
     queue: VecDeque<TranslationUnit>,
     partials: Vec<(TranslationUnit, Instant)>,
-    latest: HashMap<String, (String, bool)>,
+    latest: HashMap<String, (TranslationUnit, u64)>,
+    revision: u64,
     pending_keys: HashSet<String>,
     cache: VecDeque<CachedTranslation>,
 }
@@ -69,6 +71,7 @@ impl TranslationWorker {
             return Err("翻译语言或队列预算无效".into());
         }
         let shared = Arc::new(Shared {
+            cancelled: Default::default(),
             state: Mutex::new(State {
                 translator,
                 target: target_language.into(),
@@ -78,6 +81,7 @@ impl TranslationWorker {
                 queue: VecDeque::new(),
                 partials: Vec::new(),
                 latest: HashMap::new(),
+                revision: 0,
                 pending_keys: HashSet::new(),
                 cache: VecDeque::new(),
             }),
@@ -127,6 +131,21 @@ impl TranslationWorker {
         Ok(generation)
     }
 
+    /// Retire only revised cues. Queued work is dropped and any in-flight
+    /// completion will fail the latest-unit check without affecting other cues.
+    pub fn retire(&self, keys: &[String]) {
+        let keys: HashSet<&str> = keys.iter().map(String::as_str).collect();
+        let mut state = self.shared.state.lock();
+        state.queue.retain(|unit| !keys.contains(unit.key.as_str()));
+        state
+            .partials
+            .retain(|(unit, _)| !keys.contains(unit.key.as_str()));
+        for key in keys {
+            state.latest.remove(key);
+            state.pending_keys.remove(key);
+        }
+    }
+
     pub fn reset_pending(&self, keys: &[String]) {
         let keys: HashSet<&str> = keys.iter().map(String::as_str).collect();
         let mut state = self.shared.state.lock();
@@ -145,7 +164,7 @@ impl TranslationWorker {
         });
         pending_keys.retain(|key| {
             let keep = keys.contains(key.as_str());
-            if !keep && latest.get(key).is_some_and(|(_, pending)| *pending) {
+            if !keep && latest.get(key).is_some_and(|(unit, _)| unit.pending) {
                 latest.remove(key);
             }
             keep
@@ -180,9 +199,16 @@ impl TranslationWorker {
             String::new(),
             String::new(),
         );
-        state
+        state.revision += 1;
+        let revision = state.revision;
+        if state
             .latest
-            .insert(unit.key.clone(), (unit.text.clone(), unit.pending));
+            .insert(unit.key.clone(), (unit.clone(), revision))
+            .is_some()
+        {
+            state.queue.retain(|old| old.key != unit.key);
+            state.partials.retain(|(old, _)| old.key != unit.key);
+        }
         let skipped = if unit.pending {
             state.pending_keys.insert(unit.key.clone());
             let now = (self.shared.options.clock)();
@@ -229,6 +255,9 @@ impl TranslationWorker {
     pub fn close(&self, wait: bool) {
         {
             let mut state = self.shared.state.lock();
+            self.shared
+                .cancelled
+                .store(true, std::sync::atomic::Ordering::Release);
             state.closing = true;
             state.queue.clear();
             state.partials.clear();
@@ -240,8 +269,14 @@ impl TranslationWorker {
         if wait && thread::current().id() != self.thread_id {
             // Serialize joins so concurrent callers all wait for the worker to exit.
             let mut thread = self.thread.lock();
-            if let Some(handle) = thread.take() {
-                let _ = handle.join();
+            if let Some(handle) = thread.as_ref() {
+                let deadline = Instant::now() + Duration::from_millis(250);
+                while !handle.is_finished() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                if handle.is_finished() {
+                    let _ = thread.take().unwrap().join();
+                }
             }
         }
     }
@@ -257,7 +292,7 @@ impl State {
     fn is_latest(&self, unit: &TranslationUnit) -> bool {
         self.latest
             .get(&unit.key)
-            .is_some_and(|(text, pending)| *text == unit.text && *pending == unit.pending)
+            .is_some_and(|(current, _)| current == unit)
     }
 
     fn take(&mut self, now: Instant, debounce: Duration) -> Option<TranslationUnit> {
@@ -283,7 +318,7 @@ impl Shared {
 
     fn run(&self) {
         loop {
-            let (unit, generation, translator, target, cached) = {
+            let (unit, generation, translator, target, cached, revision) = {
                 let mut state = self.state.lock();
                 if state.closing {
                     return;
@@ -312,12 +347,14 @@ impl Shared {
                             && entry.source_text == unit.text
                     })
                     .map(|entry| entry.text.clone());
+                let revision = state.latest[&unit.key].1;
                 (
                     unit,
                     state.generation,
                     Arc::clone(&state.translator),
                     state.target.clone(),
                     cached,
+                    revision,
                 )
             };
             let cache_hit = cached.is_some();
@@ -335,7 +372,12 @@ impl Shared {
                 .map_or_else(
                     || {
                         catch_unwind(AssertUnwindSafe(|| {
-                            translator.translate(&unit.text, &unit.source_language, &target)
+                            translator.translate_cancellable(
+                                &unit.text,
+                                &unit.source_language,
+                                &target,
+                                &self.cancelled,
+                            )
                         }))
                         .unwrap_or_else(|_| Err("翻译任务执行失败，请重试".into()))
                     },
@@ -351,7 +393,13 @@ impl Shared {
                 });
             let update = {
                 let mut state = self.state.lock();
-                if state.closing || generation != state.generation || !state.is_latest(&unit) {
+                if state.closing
+                    || generation != state.generation
+                    || !state
+                        .latest
+                        .get(&unit.key)
+                        .is_some_and(|(_, r)| *r == revision)
+                {
                     continue;
                 }
                 if !cache_hit && let Ok(text) = &translated {

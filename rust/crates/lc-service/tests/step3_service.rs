@@ -969,9 +969,9 @@ fn test_chat_can_override_an_empty_profile_model_without_changing_summary() {
     }
     .save(&root.path().join("data/meeting-settings.json"))
     .unwrap();
-    let (factories, _, settings) =
+    let (factories, messages, settings) =
         captured_chat(None, r#"{"text":"可继续问答。","citations":[0]}"#);
-    let (service, _, _) = fixture(&root, factories);
+    let (service, _, events) = fixture(&root, factories);
     service
         .configure_chat(ConfigureChat {
             api_profile_id: None,
@@ -982,7 +982,21 @@ fn test_chat_can_override_an_empty_profile_model_without_changing_summary() {
         .unwrap();
     let directory = historical_meeting(root.path(), "共用 API");
     service.open_meeting(&directory).unwrap();
-    assert!(service.chat_send(&json!("问题")).unwrap()["request_id"].is_string());
+    let request = service.chat_send(&json!("问题")).unwrap();
+    let input = messages.recv_timeout(LIMIT).unwrap();
+    assert!(input.iter().any(|m| m.content.contains("问题")));
+    assert!(input.iter().any(|m| m.content.contains("原文")));
+    loop {
+        let update = event(&events, "chat.updated");
+        let answer = &update.payload["messages"][1];
+        if answer["status"] == "pending" {
+            continue;
+        }
+        assert_eq!(answer["request_id"], request["request_id"]);
+        assert_eq!(answer["status"], "completed");
+        assert_eq!(answer["text"], "可继续问答。\n\n来源：[00:00:00–00:00:02]");
+        break;
+    }
     assert_eq!(settings.recv_timeout(LIMIT).unwrap().model, "chat-only");
     assert_eq!(service.configuration().unwrap().model.as_deref(), Some(""));
     assert_eq!(

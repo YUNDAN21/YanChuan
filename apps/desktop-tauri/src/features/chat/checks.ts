@@ -6,8 +6,8 @@ import type { BackendMethod, BackendParams, BackendResult, backend_call } from '
 import type { BackendEventEnvelope } from '../../protocol/events';
 import type { ApiProfile, ChatContextUsage, MeetingData, NoteEntry } from '../../protocol/types';
 import { ChatView } from './ChatView';
-import { addAnswerToNotes, answerState, capacityValue, contextNotice, copyAnswer, followsLatest, isSendShortcut,
-  retryQuestion, usageDelay, usageDescription, usagePercent, visiblePreview } from './chatLogic';
+import { addAnswerToNotes, answerState, capacityValue, chatQuickQuestions, contextNotice, copyAnswer, followsLatest, isSendShortcut,
+  optionsLabel, retryQuestion, usageDelay, usageDescription, usageLevel, usagePercent, visiblePreview } from './chatLogic';
 import { fetchProfileCatalog, profileError } from '../../protocol/profileCatalog';
 import { createUsageRefresh } from './contextUsage';
 import { registerMocks } from './mock';
@@ -29,9 +29,12 @@ const meeting = (id: string): MeetingData => ({ directory: id,
 async function checkUsage() {
   const usage: ChatContextUsage = { meeting_id: 'A', estimated_tokens: 12000, reserved_tokens: 4096,
     total_tokens: 16100, context_tokens: 8192, over_budget: true, retrieval_mode: true, source_tokens: 52000, tool_tokens: 2048 };
-  check(usagePercent(usage) === 100 && usageDescription(usage).includes('16,100 / 8,192 token（100.0%）')
-    && usageDescription(usage).includes('已超出上限，可压缩聊天历史或调整容量') && usageDescription(usage).includes('预留查阅 2,048'), '超限用量提示或查询预留不一致');
-  check(usagePercent({ ...usage, context_tokens: 0 }) === 0 && usageDescription({ ...usage, retrieval_mode: false, over_budget: false }).includes('完整原文约 52,000，本次一次提交'), '一次提交用量提示不一致');
+  check(usagePercent(usage) === 100 && usageLevel(usage) === 'over' && usageDescription(usage).includes('16,100 / 8,192 token（100.0%）')
+    && usageDescription(usage).includes('已超出上限，可压缩聊天历史或调整容量') && usageDescription(usage).includes('查阅原文预留 2,048'), '超限用量提示或查询预留不一致');
+  const warningUsage: ChatContextUsage = { ...usage, total_tokens: 6600, context_tokens: 8192, over_budget: false };
+  check(usageLevel(warningUsage) === 'warning' && usageDescription(warningUsage).includes('接近上下文上限'), '80% 用量预警级别或提示不一致');
+  check(usageLevel({ ...warningUsage, total_tokens: 4000 }) === 'normal', '正常用量误判为预警');
+  check(usagePercent({ ...usage, context_tokens: 0 }) === 0 && usageDescription({ ...usage, retrieval_mode: false, over_budget: false }).includes('完整原文约 52,000，本次提交全文'), '一次提交用量提示不一致');
   for (const invalid of ['', '8191', '8192.1', 'Infinity', '2147483648']) await expectFailure(() => capacityValue(invalid), '不合法的上下文容量被接受');
   check(capacityValue('8192') === 8192 && capacityValue('2147483647') === 2147483647, '上下文容量整数边界不一致');
 
@@ -95,7 +98,10 @@ export async function runChecks() {
     check(handler, `缺少问答 mock ${method}`);
     return await handler(params as never, emit) as BackendResult<M>;
   };
-  registerMocks(register, { currentMeeting: async () => id, configuration: async () => initial.configuration, schedule: task => timers.push(task) });
+  const configured = { ...initial.configuration, api_profiles: [
+    { id: 'fixture', name: '测试连接', base_url: '', model: 'default', api_key: '', protocol: 'openai', connection: 'api', executable: '' },
+  ] };
+  registerMocks(register, { currentMeeting: async () => id, configuration: async () => configured, schedule: task => timers.push(task) });
   check(handlers.size === 7, '问答 mock 超出方法归属');
   const settle = () => timers.splice(0).forEach(task => task());
   async function open(next: string) {
@@ -119,7 +125,7 @@ export async function runChecks() {
   await open('B');
   timers.shift()?.();
   check(state.chat_preview === null && !markup().includes('第一场会议的问题') && !markup().includes('停止回答') &&
-    markup().includes('跨会议保留的草稿'), '切换会议混入旧回答或丢失窗口草稿');
+    markup().includes('跨会议保留的草稿') && markup().includes(chatQuickQuestions[0]), '切换会议混入旧回答、丢失草稿或缺少空态快捷问题');
   await open('A');
   const resumed = await call('chat.list', {});
   check(resumed.preview?.revision === 2 && markup().includes(resumed.preview.text), '返回原会议没有恢复流式预览');
@@ -157,6 +163,8 @@ export async function runChecks() {
   await call('chat.configure', { context_tokens: 8192 });
   await call('chat.configure', { api_profile_id: 'fixture', model: 'fixture-chat', reasoning_effort: 'high' });
   check(markup().includes('fixture-chat · 高'), '应用的问答模型与思考强度没有更新按钮');
+  const emptyOptions = optionsLabel({ ...initial.configuration, api_profiles: [], selected_api_profile: '' });
+  check(emptyOptions.label === '未配置 AI 连接' && emptyOptions.title.includes('设置 → AI 连接'), '无连接时未引导至设置→AI 连接');
   check((await call('chat.usage', { question: '草稿' })).context_tokens === 8192, '保存后未更新用量');
   await call('chat.compress', { meeting_id: 'A' }); settle();
   const saved = state.chat_context;

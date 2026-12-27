@@ -58,10 +58,10 @@ export function CaptionTranslationSettings({ settings, profiles, connected, busy
 
   return <>
     <IconButton label="翻译设置" glyph="&#xF2B7;" disabled={disabled} onClick={show} />
-    {draft && <Modal title="字幕翻译" className="ft-settings-caption-modal" onClose={() => { if (!saving) close(); }}
+    {draft && <Modal title="字幕翻译" className="ft-settings-caption-modal" busy={saving} backdropClose={false} onClose={() => { if (!saving) close(); }}
       footer={<>
-        <button className="ui-button accent" disabled={disabled} onClick={() => void save()}>保存</button>
-        <button className="ui-button" disabled={saving} onClick={close}>取消</button>
+        <button type="button" className="ui-button accent" disabled={disabled} onClick={() => void save()}>保存</button>
+        <button type="button" className="ui-button" data-modal-close disabled={saving} onClick={close}>取消</button>
       </>}>
       <div className="ft-settings-modal-body">
         <fieldset className="ft-settings-fields" disabled={disabled}>
@@ -87,7 +87,7 @@ export function CaptionTranslationSettings({ settings, profiles, connected, busy
             </select>
           </label>
         </fieldset>
-        <p className="ft-settings-help">翻译在后台进行，保留原始字幕。打开字幕或保存设置时，只补交最近 8 条。翻译失败后，可检查 API 配置并再次保存以重试。</p>
+        <p className="ft-settings-help">翻译保留原始字幕。打开字幕或保存设置时，最多补译最近 8 条。翻译失败时，请检查 API 配置并重新保存。</p>
         {error && <InfoBar onDismiss={() => setError('')}>{error}</InfoBar>}
       </div>
     </Modal>}

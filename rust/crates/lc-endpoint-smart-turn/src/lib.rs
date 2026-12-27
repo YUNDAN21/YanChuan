@@ -68,6 +68,7 @@ impl EndpointDetector for SmartTurnEndpoint {
             .first()
             .and_then(|output| output.first())
             .copied()
+            .filter(|value| (0.0..=1.0).contains(value))
             .map(f64::from)
             .ok_or_else(|| AsrError::new("inference_failed", "Smart Turn 推理输出格式无效。"))
     }

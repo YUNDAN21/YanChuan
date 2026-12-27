@@ -1,5 +1,5 @@
 use super::*;
-use windows::Win32::Media::Audio::AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR;
+const INPUT_OVERFLOW: u32 = 2;
 
 fn wave(tag: u32, channels: u16, bits: u16) -> WAVEFORMATEX {
     WAVEFORMATEX {
@@ -88,16 +88,14 @@ fn unsupported_wave_formats_are_rejected() {
 }
 
 #[test]
-fn silent_packet_uses_zeros_and_only_discontinuity_reports_overflow() {
+fn silent_packet_uses_zeros_even_with_timestamp_error() {
     let format = PacketFormat::new(wave(WAVE_FORMAT_IEEE_FLOAT, 6, 32), None, 2).unwrap();
     let silent = AUDCLNT_BUFFERFLAGS_SILENT.0 as u32;
     let discontinuity = AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32;
     let timestamp = AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32;
     let flags = PacketFlags(silent | discontinuity | timestamp);
     assert!(flags.silent());
-    assert_eq!(flags.callback_flags(), INPUT_OVERFLOW);
     assert!(!PacketFlags(discontinuity).silent());
-    assert_eq!(PacketFlags(silent | timestamp).callback_flags(), 0);
     let mut output = vec![0.5; 12];
     format.decode(None, 3, &mut output);
     assert_eq!(output, [0.0; 6]);
@@ -201,4 +199,98 @@ fn callback_stop_ends_delivery_within_the_same_packet() {
     assert_eq!(control, CallbackControl::Stop);
     assert_eq!(calls, 1);
     assert!(blocks.samples.is_empty());
+}
+
+#[test]
+fn classify_packets_before_batching_and_only_trust_adjacent_positions() {
+    use ContinuityEvent::*;
+    let mut tracker = PacketTracker::default();
+    let mut observe = |flags, frames, position, qpc_100ns| {
+        tracker.observe(
+            PacketInfo {
+                flags: PacketFlags(flags),
+                frames,
+                position,
+                qpc_100ns,
+            },
+            48000,
+        )
+    };
+    let d = AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32;
+    let s = AUDCLNT_BUFFERFLAGS_SILENT.0 as u32;
+    let t = AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32;
+    let gap = |frames| {
+        Some(Anomaly {
+            missing_frames: frames,
+            timestamp_error: false,
+        })
+    };
+    let time = Some(Anomaly {
+        missing_frames: None,
+        timestamp_error: true,
+    });
+    assert_eq!(observe(d, 0, 10, 10), None);
+    assert_eq!(observe(s | d, 480, 0, 100), Some(StartDiscontinuity));
+    assert_eq!(observe(d, 480, 480, 100100), gap(None));
+    assert_eq!(observe(d, 480, 1200, 250100), gap(Some(240)));
+    assert_eq!(observe(s, 480, 1680, 350100), None);
+    assert_eq!(observe(0, 480, 2208, 460100), gap(Some(48)));
+    assert_eq!(observe(d | t, 480, 3000, 550100), time);
+    assert_eq!(observe(d, 480, 5000, 750100), gap(None));
+    assert_eq!(observe(0, 480, 5480, 20), time);
+    assert_eq!(observe(0, 480, 9000, 750100), None);
+    assert_eq!(observe(0, 480, 7800, 850100), time);
+    assert_eq!(observe(0, 480, 9960, 950100), None);
+    assert_eq!(observe(d, 480, 5000000, 1050100), time);
+    assert_eq!(observe(d, 480, u64::MAX, 1150100), time);
+    let mut first = PacketTracker::default();
+    assert_eq!(
+        first.observe(
+            PacketInfo {
+                flags: PacketFlags(t | d),
+                frames: 2,
+                position: 0,
+                qpc_100ns: 3
+            },
+            16000
+        ),
+        time
+    );
+    assert_eq!(
+        first.observe(
+            PacketInfo {
+                flags: PacketFlags(d),
+                frames: 2,
+                position: 2,
+                qpc_100ns: 4
+            },
+            16000
+        ),
+        gap(None)
+    );
+    let mut clean = PacketTracker::default();
+    assert_eq!(
+        clean.observe(
+            PacketInfo {
+                flags: PacketFlags(0),
+                frames: 2,
+                position: 0,
+                qpc_100ns: 3
+            },
+            16000
+        ),
+        None
+    );
+    assert_eq!(
+        clean.observe(
+            PacketInfo {
+                flags: PacketFlags(d),
+                frames: 2,
+                position: 2,
+                qpc_100ns: 4
+            },
+            16000
+        ),
+        gap(None)
+    );
 }

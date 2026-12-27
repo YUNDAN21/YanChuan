@@ -1,16 +1,15 @@
 use std::io;
 
-use lc_capture::{CallbackControl, InputEvent};
+use lc_capture::{CallbackControl, ContinuityEvent, InputEvent};
 use windows::Win32::Media::Audio::{
-    AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY, AUDCLNT_BUFFERFLAGS_SILENT, WAVE_FORMAT_PCM,
-    WAVEFORMATEX,
+    AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY, AUDCLNT_BUFFERFLAGS_SILENT,
+    AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR, WAVE_FORMAT_PCM, WAVEFORMATEX,
 };
 use windows::Win32::Media::KernelStreaming::{KSDATAFORMAT_SUBTYPE_PCM, WAVE_FORMAT_EXTENSIBLE};
 use windows::Win32::Media::Multimedia::{KSDATAFORMAT_SUBTYPE_IEEE_FLOAT, WAVE_FORMAT_IEEE_FLOAT};
 use windows::core::GUID;
 
 pub(crate) const CALLBACK_FRAMES: usize = 1024;
-const INPUT_OVERFLOW: u32 = 0x0000_0002;
 
 pub(crate) struct PacketFlags(pub(crate) u32);
 
@@ -18,13 +17,85 @@ impl PacketFlags {
     pub(crate) fn silent(&self) -> bool {
         self.0 & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0
     }
+}
 
-    pub(crate) fn callback_flags(&self) -> u32 {
-        if self.0 & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32 != 0 {
-            INPUT_OVERFLOW
-        } else {
-            0
+pub(crate) struct PacketInfo {
+    pub(crate) flags: PacketFlags,
+    pub(crate) frames: u32,
+    pub(crate) position: u64,
+    pub(crate) qpc_100ns: u64,
+}
+
+/// Per driver start. Observe before batching so multiple gaps in a single
+/// 1024-frame callback survive, including a short final packet.
+#[derive(Default)]
+pub(crate) struct PacketTracker {
+    seen: bool,
+    previous: Option<(u64, u64)>,
+}
+
+impl PacketTracker {
+    pub(crate) fn observe(&mut self, info: PacketInfo, rate: u32) -> Option<ContinuityEvent> {
+        let PacketInfo {
+            flags: PacketFlags(flags),
+            frames,
+            position,
+            qpc_100ns,
+        } = info;
+        if frames == 0 {
+            return None;
         }
+        let first = !std::mem::replace(&mut self.seen, true);
+        let discontinuity = AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32;
+        let marked = flags & discontinuity != 0;
+        let other = flags & !(discontinuity | AUDCLNT_BUFFERFLAGS_SILENT.0 as u32);
+        let previous = self.previous.take();
+        let next = position.checked_add(u64::from(frames));
+        let bad_time = flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32 != 0
+            || previous.is_some_and(|(_, time)| qpc_100ns < time)
+            || next.is_none();
+        if bad_time || other != 0 {
+            // Neither this packet nor its neighbor can bound a reliable gap.
+            return Some(ContinuityEvent::Anomaly {
+                missing_frames: None,
+                timestamp_error: bad_time,
+            });
+        }
+        self.previous = next.map(|end| (end, qpc_100ns));
+        if first && marked {
+            return Some(ContinuityEvent::StartDiscontinuity);
+        }
+        if let Some((expected, prior_time)) = previous {
+            if position < expected {
+                // Discard a regressing position rather than counting the
+                // subsequent return to the old timeline as lost samples.
+                self.previous = None;
+                return Some(ContinuityEvent::Anomaly {
+                    missing_frames: None,
+                    timestamp_error: true,
+                });
+            }
+            if position > expected {
+                let missing = position - expected;
+                // A device counter jump much larger than wall time is a
+                // clock fault. Allow one second of scheduling tolerance.
+                let elapsed = qpc_100ns - prior_time;
+                let plausible = rate > 0
+                    && u128::from(missing) * 10_000_000
+                        <= (u128::from(elapsed) + 10_000_000) * u128::from(rate);
+                if !plausible {
+                    self.previous = None;
+                }
+                return Some(ContinuityEvent::Anomaly {
+                    missing_frames: plausible.then_some(missing),
+                    timestamp_error: !plausible,
+                });
+            }
+        }
+        marked.then_some(ContinuityEvent::Anomaly {
+            missing_frames: None,
+            timestamp_error: false,
+        })
     }
 }
 

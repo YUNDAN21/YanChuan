@@ -190,3 +190,21 @@ fn note_validation_follows_python_binding_and_storage_order() {
         );
     }
 }
+
+#[test]
+fn sidebar_projects_only_titles_in_one_call() {
+    let root = Scratch::new();
+    let notes = NotesService::new(root.path());
+    for i in 0..100 {
+        let group = call(&notes, "group.create", json!({"title":format!("分组{i}")}));
+        call(
+            &notes,
+            "create",
+            json!({"group_id":group["id"],"title":"题目","content":"文".repeat(4096)}),
+        );
+    }
+    let tree = call(&notes, "tree", json!({}));
+    assert_eq!(tree.as_array().unwrap().len(), 100);
+    assert!(!tree.to_string().contains("content"));
+    assert!(tree.to_string().len() < 20000);
+}

@@ -1,7 +1,7 @@
 import type {
   AudioSourceState, CaptionEntry, ChatActivityUpdate, ChatConversation, ChatPreview, Configuration,
   DeletedMeeting, Hello, MeetingData, MeetingMetadata, MeetingRecordingInfo, ModelDownload, Snapshot,
-  SummaryEntry, Theme, TranscriptEntry, TranslationResult, TranslationUnit,
+  VoiceLabel, VoiceProgress, Speakers, EditedText, SummaryEntry, Theme, TranscriptEntry, TranslationResult, TranslationUnit,
 } from './types';
 
 export interface BackendPayloads {
@@ -9,9 +9,17 @@ export interface BackendPayloads {
   'session.source': AudioSourceState;
   'capture.warning': string;
   'meeting.loaded': MeetingData;
+  'meeting.resegmented': MeetingData;
   'meeting.cleared': string;
   'meeting.recording': MeetingRecordingInfo;
   'meeting.renamed': MeetingMetadata;
+  'meeting.edited': {
+    meeting_id: string; edit: EditedText; caption: CaptionEntry | null;
+    translation: { units: TranslationUnit[]; removed: string[] } | null;
+  };
+  'meeting.voice.status': VoiceProgress;
+  'meeting.voice': { meeting_id: string; entry_id: number; revision: number; label: VoiceLabel };
+  'meeting.speakers': { meeting_id: string; speakers: Speakers };
   'meeting.status': MeetingMetadata;
   'meeting.deleted': DeletedMeeting;
   'chat.updated': ChatConversation;

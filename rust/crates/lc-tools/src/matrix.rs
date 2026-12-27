@@ -340,6 +340,9 @@ impl Matrix<'_> {
         if !record.is_file() {
             return Ok(("missing_record".into(), Value::Null));
         }
+        if baseline.canonicalize()? == record.canonicalize()? {
+            return Err("cannot compare a matrix record with itself".into());
+        }
         let mut command = Command::new("uv");
         no_window(&mut command)
             .current_dir(&self.repository)
@@ -480,6 +483,29 @@ impl Matrix<'_> {
     }
 }
 
+fn ensure_separate_output(destination: &Path, repository: &Path) -> CliResult<()> {
+    let baselines = repository.join("work/rust/oracle/runs");
+    if baselines.exists() {
+        let root = baselines.canonicalize()?;
+        if destination.starts_with(&root) || root.starts_with(destination) {
+            return Err("matrix output must be separate from Python baselines".into());
+        }
+        for entry in fs::read_dir(root)? {
+            let path = entry?.path();
+            if path.is_dir() && destination.starts_with(path.canonicalize()?) {
+                return Err("matrix output aliases a Python baseline".into());
+            }
+        }
+    }
+    for child in ["logs", "features"] {
+        let path = destination.join(child);
+        if path.exists() && path.canonicalize()?.parent() != Some(destination) {
+            return Err("matrix output subdirectory must not redirect writes".into());
+        }
+    }
+    Ok(())
+}
+
 pub fn run(
     settings: &Settings,
     filters: &[String],
@@ -489,11 +515,13 @@ pub fn run(
     let scenarios = scenarios(filters)?;
     fs::create_dir_all(out)?;
     let destination = out.canonicalize()?;
+    let repository = root()?;
+    ensure_separate_output(&destination, &repository)?;
     let logs = destination.join("logs");
     fs::create_dir_all(&logs)?;
     let matrix = Matrix {
         settings,
-        repository: root()?,
+        repository,
         destination,
         logs,
         executable: env::current_exe()?,

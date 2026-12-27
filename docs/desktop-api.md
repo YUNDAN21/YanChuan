@@ -24,10 +24,25 @@ Tauri 启动时连接后台并读取会议列表，音频设备按需在设置�
 
 | 方法 | 参数 / 返回 |
 | --- | --- |
-| `hello` | 协议版本、配置、状态快照；不加载模型 |
+| `hello` | 协议版本、配置、状态快照。仅当顶层 `speakers` 为 true 时启用发言人识别功能 |
 | `snapshot` | 活动任务、会议、字幕、总结状态及顺序号 |
 | `devices.list` | 设备 ID、名称、kind；不打开录音 |
-| `session.start` | `mode`: meeting / file / captions；`title`、`file`（仅 file）、`selection` |
+| `session.start` | `mode` 取 meeting / file / captions，另有 `title`、`file`（仅 file）、`selection`。Rust 新建会议或导入文件时可选 `participants` |
+| `lexicon.get` | 返回通用词库及全局开关。词库内容不随配置、快照或普通事件广播 |
+| `lexicon.save` | 用 `lexicon` 更新通用词库及全局开关，保留所有专题 |
+| `lexicon.book` | 返回 `revision`、`universal`、`groups`、`active_group`、`cues` |
+| `lexicon.saveBook` | 提交完整的 `book`，检查修订号与有效词条后原子保存，返回新版本 |
+| `speakers.update` | `meeting_id` 与完整 `settings`，更新名单及分组 |
+| `speakers.correct` | `meeting_id`、发言人设置的版本号 `revision`、`entry_id`、`scope`，指定姓名时传 `name` |
+| `speakers.analyze`、`speakers.cancel` | 当前 `meeting_id`，取消时还要传 `generation` |
+| `voiceprints.list` | 返回启用状态、模型目录、下载进度、库版本、当前任务和样本元数据 |
+| `voiceprints.configure`、`voiceprints.download` | 库 `revision`，配置时还需要 `enabled` 和绝对目录 `models` |
+| `voiceprints.clip`、`voiceprints.enroll` | 当前会议和任务编号，试听按片段 ID，建档需提交选样及姓名 |
+| `voiceprints.rename`、`voiceprints.forget`、`voiceprints.undo` | 库 `revision`，前两项传档案编号 `person`，改名另传 `name` |
+| `transcript.review`、`transcript.edit` | 当前会议与发言 ID，更正时附带修订号与操作 |
+| `transcript.segments` | Rust 接收 `meeting_id`，查询分段修订号、可撤销操作与涉及的发言。可选 `entry_id` 获取该句每 20 ms 的录音能量，或传 `edit` 执行 `split`、`merge`、`undo`。操作成功后推送 `meeting.resegmented`，更新本场会议快照并保留问答。拆分位置按 UTF-16 偏移，时间按录音起点计算秒数。 |
+| `lexicon.review` | Rust 接收当前会议的 `meeting_id`，返回已明确纠错的记录。独立字幕省略此参数 |
+| `speakers.update` | Rust 接收当前 `meeting_id` 和完整的 `settings`，返回更新后的 `speakers` |
 | `session.stop` | 可选 `cancel`；默认停止采集并确认尾句 |
 | `session.source` | `source`: system / microphone / both；`session_id`: 当前录音会话 ID；返回已确认音源、待切换音源和 switching |
 | `meetings.list` | 已保存会议元数据与目录 |
@@ -47,6 +62,7 @@ Tauri 启动时连接后台并读取会议列表，音频设备按需在设置�
 | `schedule.set` | 整数 `minutes` 1–120、`automatic` |
 | `configuration.get` | 本地配置，含 API 密钥，勿记录 |
 | `recordings.preview` | `mode`: none / recent / all，整数 `count`（1–999，默认 10）；返回 `token`、`deletion_count`、`total_bytes`，不保存、不删除 |
+| `recordings.read` | Rust 桌面端在 `hello.playback` 为 true 时可读取当前会议录音。传入 `meeting_id`、字节偏移 `offset` 和长度 `length`（0 至 131072），返回文件总字节数 `size`、媒体类型 `mime` 和字节数组 `bytes`。长度为 0 时只读文件信息。录制及转写期间不可用，导入文件需与原文件记录相符 |
 | `recordings.configure` | 同一 `mode`、`count` 与预览的 `confirmation` token；存在待删除录音时必须确认且清理范围未变化，成功后保存设置并清理 |
 | `profiles.save` | `profiles` 列表和 `selected_id`，先校验再原子保存 |
 | `profiles.select` | 配置 `id`；当前总结任务保持旧客户端快照 |
@@ -74,11 +90,100 @@ Tauri 启动时连接后台并读取会议列表，音频设备按需在设置�
 
 `configuration.close_to_tray` 默认 false，持久化在不含密钥的 `data/meeting-appearance.json`，与主题相互保留。开启后关闭主窗口只隐藏到托盘，录音和已打开的字幕窗口继续运行。托盘点击/双击恢复主窗口，右键提供“打开言川”和“退出”；显式退出调用原有后端收尾流程，停止采集、保存尾句并释放模型后关闭窗口和托盘。托盘由 WinUI 层基于已有 WinUIEx 实现，Python 仅保存偏好，不控制 Windows 通知区域。
 
+## Rust 后台的自定义词库
+
+词库保存在数据根目录下的 `data/asr-lexicon.json`。没有这个文件时总开关关闭。旧版词条会作为通用词库读取。保存后，实时转写、独立字幕、文件导入和续写都从下一次开始识别的新片段起使用新版本。同一片段的临时字幕、最终解码、无提示重试和明确纠错使用同一版。已确认的文字保持原样。下面的兼容请求包含一个标准词和一个明确纠错规则。
+
+```json
+{
+  "id": 1,
+  "method": "lexicon.save",
+  "params": {
+    "lexicon": {
+      "enabled": true,
+      "hints": true,
+      "guarded": true,
+      "entries": [
+        {"standard": "灵枢"},
+        {"alias": "延川字幕", "standard": "言川字幕"}
+      ]
+    }
+  }
+}
+```
+
+新版界面通过 `lexicon.book` 读取全部设置。返回的 `universal` 沿用上述 `lexicon` 结构。`groups` 是最多 32 个 `{name, entries}` 对象组成的数组，名称不区分大小写，最长 32 字。`active_group` 为专题原名或 `null`。提交 `lexicon.saveBook` 时把修改后的完整对象放进 `params.book`，保留原修订号。若其他窗口已保存，后台返回 `stale_lexicon`，应重新读取再合并。普通日志、启动参数和广播都不携带专题名称。
+
+- 识别使用通用词库加至多一个专题，合计条数限制针对所有词库，提示字节限制针对本次组合。每个专题分别与通用词库检查冲突，互斥专题允许为同一易错写法设置不同的标准词。
+- `cues` 可省略，最多填 32 个场景词。设置后，初次识别命中场景词才应用提示和规则。此时若同时启用 `hints` 和 `guarded`，临时字幕只解码一次，确认正文保留初次读法。核对接口的 `unprompted` 表示未提示的读法，`suggestion` 表示待人工确认的建议，两者都可能省略。
+- 未设置场景词时，`hints` 让 Qwen3-ASR 在解码前收到去重后的标准词上下文。没有单词权重。开启 `guarded` 后，若本次解码没有命中任何完整标准词，后台再做一次无提示识别并使用第二次结果。该选项增加耗时，也无法避免完整同音词的误识。旧客户端省略 `guarded` 时使用单次提示。
+- `alias` 可为空。非空时，后台在选定的原文中按大小写精确、最长优先匹配，仅执行一遍。两个汉字的易错写法要求独立出现，英文标识符检查边界。规则不跨已确认的识别窗口，不扩展同音字。关闭 `hints` 时，只有填写易错写法的规则可以改动文字。
+- 最多 1000 条，每个字段最多 64 个字符，非空易错写法至少含两个文字或数字。启用识别提示时最多 64 个不同的标准词，按英文逗号和空格拼接后不超过 512 个 UTF-8 字节。不同易错写法可对应同一标准词，拒绝重复规则、冲突和易错写法同时作为标准词的配置。
+- 本地转写、字幕和送入翻译的文本使用同一结果。明确纠错的原文随会议写入 SQLite，独立字幕仅在内存保留。`lexicon.review` 返回含 `start_seconds`、`original`、`text` 的数组。`original` 是所采用的模型解码结果，可能已经受识别提示影响。
+
+## 选中一处更正和撤销
+
+新版桌面端新建的会议在 `MeetingData.edits` 中按正文行编号提供 `revision`、`can_undo` 和 `changed`。空对象表示尚未修改。旧会议没有这一字段，不能更正或撤销。只用选中的文字添加词条时调用词库接口即可。
+
+- `transcript.review` 接收 `meeting_id` 和 `entry_id`，返回 `original`（选定的模型原文）、`automatic`（完成词库纠错后的文本）、`current`（当前正文）与该行的 `state`。
+- `transcript.edit` 只接受当前会议和已确认的正文行。未修改的行使用修订号 0。选区相对于该行正文，按 UTF-16 代码单元计算，不含时间戳和发言人标签。右端不包含在内。后台同时检查修订号、区间和原选中文字，拒绝截断代理对的偏移。选区与替换内容各限 512 字。以下示例更正「🎙言川字幕，言川字幕。」里的第二处。
+
+```json
+{
+  "id": 8, "method": "transcript.edit",
+  "params": {
+    "meeting_id": "example",
+    "edit": {
+      "entry_id": 1, "revision": 0,
+      "action": {
+        "kind": "replace", "start_utf16": 7, "end_utf16": 11,
+        "expected": "言川字幕", "replacement": "言川笔记"
+      }
+    }
+  }
+}
+```
+
+撤销时保留 `entry_id`，传入最新 `revision` 和 `"action": {"kind":"undo"}`。更正和撤销都返回 `{entry,state}`，递增修订号并发送 `meeting.edited`。该事件携带会议编号、`edit` 及可能更新的 `caption`、`translation`，按旧单元的位置替换受影响的字幕和翻译输入。原有总结、问答快照、发言人标注和文件断点保持不变。新问题重新读取正文。
+
+## 本机声纹
+
+声纹默认关闭。启用后，仅在勾选「区分发言人」时自动匹配姓名。完成转写后可通过 `speakers.analyze` 单独分析有录音的旧会议。实时任务通过 `meeting.voice` 异步发送 `meeting_id`、`entry_id`、`revision` 和单条 `label`，同一编辑版本也会有新标注。会后识别及人工更正通过 `meeting.speakers` 更新完整状态。`meeting.voice.status` 携带 `meeting_id`、`generation`、`busy` 和 `status`，可据此过滤前次任务的进度。按发言 ID 查看 `labels`，其中 `group` 是当前编号，`name` 是绑定姓名，`manual` 表示人工指定，`suggestion` 只供提示。整场分析完成后 `reviewed` 为真。手动更正的 `scope` 可取 `entry`、`group` 或恢复单句自动判断的 `reset`。
+
+`voiceprints.list` 的 `meeting`、`generation` 和库 `revision` 分别对应任务所属会议、任务代次和档案版本。以 `meeting_id` 和 `generation` 请求样本，`clip` 另传 `id`，只对可试听片段返回 16 kHz 单声道有符号 16 位采样数组。每段推荐样本的 `assigned` 列出覆盖的发言及同一声音样本关联的手动标注，包含发言起点 `start` 和姓名 `name`。空姓名表示已手动分组。界面排除与目标姓名不符的片段。保存时另传 `revision`、`group`、`ids`（同组 2～3 段）和 `name`，服务按最新会议记录再次检查。提取的向量只在本地工作进程、后台与加密的档案库之间使用。删除档案会清空撤销记录，已有会议中的姓名会保留。
+
+## Rust 后台的发言人分组
+
+`session.start` 省略 `participants` 沿用原有分段。传空数组开启分组并允许匹配本机已启用的全部档案，传姓名数组同时设置本次名单。最多 64 人，姓名不区分大小写查重。独立字幕不支持该字段，续写自动沿用本次会议的设置。编号仅在当前会议有效，声学特征不写入会议数据库。续写会重新读取已处理的音频来恢复分组，不重新识别或改写前段文字。
+
+开启后，会议快照和 `meeting.loaded` 包含 `speakers`。其中 `turns` 将发言 ID 映射到自动分组，`settings` 保存编辑版本、名单、整组绑定和单条更正。新增的 `transcript` 事件包含 `speaker_id`，有音源时还有 `speaker_source`。快照的 `sources` 按发言 ID 记录 `microphone`、`system` 或 `mixed`，文件导入没有设备标注。下面的请求将组 1 绑定到甲，将原本分错的第 6 条单独移到组 2。
+
+```json
+{
+  "id": 2,
+  "method": "speakers.update",
+  "params": {
+    "meeting_id": "<当前会议 ID>",
+    "settings": {
+      "revision": 0,
+      "participants": ["甲", "乙"],
+      "bindings": {"1": "甲", "2": "乙"},
+      "overrides": {"6": 2}
+    }
+  }
+}
+```
+
+给单句指定姓名时，调用 `speakers.correct` 并传 `scope="entry"`。只想把这句归入未命名的会后分组时，在 `speakers.update` 的 `settings.review_links` 中保存这句和该组代表句的 ID。例如 `{"6": 9}` 表示第 6 句跟随第 9 句的会后分组，重新识别时按第 9 句的新编号显示。两句必须属于同一场会议，不能把同一句同时写入 `overrides` 和 `review_links`。匿名分组不会生成姓名或长期声纹样本。
+
+使用读取到的最新 `revision`。提交成功后版本递增，`meeting.speakers` 携带 `meeting_id` 和完整的 `speakers`。会议不符或版本过期时拒绝更新。组 0 表示未区分，1 到 32 为自动编号，33 到 64 为手动分组。删除绑定可恢复匿名，删除单条更正可恢复自动分组。绑定会同步该组的现有发言和后续发言，允许将误拆的多个组绑定给同一人。会议转写导出按当前绑定显示，字幕和翻译输入不加姓名。
+
 ## 事件与生命周期
 
 - `state`：idle / preparing / recording / draining / ended / error，附带 mode 和 active。同一时刻只有一个转写任务。转写结束即释放会话，最后一段总结在后台继续，进度以 `summary.busy` 报告；此时可开始新会议或打开其他会议，未完成的总结只写入所属会议，重新打开该会议时继续报告进度。总结进行中的会议不能删除。退出时最多等待数秒，未完成的总结不推进检查点，下次从原处继续。识别速度低于实时时，内存中的 90 秒采集缓冲之外的音频从临时文件补读：录音期间整段 16 kHz PCM（约 115 MB/小时）写入系统临时目录，以关闭即删除方式打开，会话结束或进程退出时移除，不属于保存录音。停止后 `draining` 会继续识别完剩余部分。临时文件不可写时，录音同样不会中止：跳过已丢失的音频（以静音补齐，后续时间戳不变），发出一条 `error` 提示后继续转写。CPU 推理线程为逻辑处理器数的一半（4–8），GPU 为 4。
 - `session.source`：`source` 为实际音源，`requested_source` 为待切换音源（无请求时 null），`switching` 为切换状态，失败时附 `error`。按事件所属 session_id 应用，完成事件可能早于请求响应。快照中以 `audio_source` 提供同样的状态字段。
 - `progress`：核心启动阶段、状态及秒数；`file.progress`：已处理秒数与块数。
+- Rust 的 `capture.warning` 保留字符串格式。麦克风和系统声音分别累计异常次数、时间戳异常次数、可估算的缺失帧和时长、缺失量未知的次数。客户端以同一路的最新汇总替换旧汇总。每次实际启动后，首个非空包若仅标记数据不连续，后台单独记录 `capture start discontinuity` 信息。后续异常仍计入警告。
 - `meeting.loaded`：元数据、目录、完整转写和总结；`transcript`：新增确认记录。
 - `meeting.recording`：`meeting_id` 与可空的 `recording_path`，更新当前会议的录音操作；快照和 `meeting.loaded` 同样提供 `recording_path`，不写入会议导出。
 - `meeting.renamed`：更新后的会议元数据；`chat.updated`：`meeting_id`、全部消息和 `context` 状态。聊天事件归属以 payload 的会议 ID 为准，外层 session_id 仍属于当前识别会话。
@@ -133,6 +238,7 @@ Tauri 启动时连接后台并读取会议列表，音频设备按需在设置�
 | 方法 | 参数 | 返回 |
 | --- | --- | --- |
 | `notes.groups` | 无 | 分组列表，含 id/title/meeting_id/note_count |
+| `notes.tree` | 无 | 每个分组返回 group 和 notes，均只含 id、title。空分组保留，读取正文用 `notes.list` |
 | `notes.group.create` | title | 新分组 |
 | `notes.group.rename` | group_id, title | 更新后的分组 |
 | `notes.group.delete` | group_id | true，级联删除组内笔记 |
@@ -177,7 +283,9 @@ SQLite `chat_message` 表按需创建，不改已有转写和总结。消息包�
 
 `models.list` 返回 `settings`、`assets`、`sources=["huggingface"]`、`runtime="crispasr-0.8.45-lc1"` 和下载状态。
 `models.configure` 接受 `selected_model`（qwen-0.6b / qwen-1.7b）、`source`、可选绝对 `directory` 和 `model_file`（兼容 Q8 GGUF）；活动会话期间拒绝切换。
-`models.download` 在独立进程下载选定模型和分段模型；`models.cancel` 停止下载，GGUF 分段文件保留供重试续传，大小与格式检查通过后才原子替换。GGUF 检查架构、张量边界、型号和精度，ONNX 检查固定大小与 CPU 运行时输入接口；不计算文件哈希。ONNX 就绪检查按路径、大小和修改时间缓存。
+`models.download` 下载选定的识别和分段模型。Rust 后台的下载状态和事件携带 `target` 与 `generation`。识别和分段模型的目标为 `recognition`，声纹识别模型为 `speakers`。`models.cancel` 须传入当前任务的目标和代次，任务已变更时拒绝取消。Python 对照后台仅支持识别模型下载。
+
+GGUF 分段文件保留供重试续传，大小与格式检查通过后才原子替换。GGUF 检查架构、张量边界、型号和精度，ONNX 检查固定大小与 CPU 运行时输入接口；不计算文件哈希。ONNX 就绪检查按路径、大小和修改时间缓存。
 旧 selected_model/directory 保留；旧 ModelScope 选择映射到当前唯一有效 Hugging Face 源，旧 safetensors 缓存保持原位。
 模型管理不会修改会议、API 密钥、模板、翻译或外观文件。模型切换和服务 close 显式释放原生权重。
 

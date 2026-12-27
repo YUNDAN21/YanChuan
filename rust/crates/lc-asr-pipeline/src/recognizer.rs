@@ -63,14 +63,69 @@ pub struct FileCursor {
 
 pub type FileProgressCallback<'a> = dyn FnMut(FileProgress) -> Result<()> + 'a;
 
+/// Accept a context-conditioned transcript or request a second decode
+/// without the prompt. Implemented by the caller, local to one session.
+pub type ContextFilter = dyn Fn(&str) -> bool + Send + Sync;
+pub type PromptChange = dyn Fn(&str, &str) + Send + Sync;
+
+/// Captured together before a decode, including any unprompted retry.
+#[derive(Default, Clone)]
+pub struct WindowContext {
+    pub context: String,
+    pub filter: Option<Arc<ContextFilter>>,
+}
+
+/// Resolve a window's decoding options. The provider owns any revision pinning.
+pub type WindowContexts = dyn Fn(u64) -> WindowContext + Send + Sync;
+
+/// A conditional prompt always starts with an unprompted transcript. Only
+/// allow a second decode when that transcript passes the supplied predicate.
+/// The original is retained if the prompted pass fails its acceptance test.
+#[derive(Default, Clone)]
+pub struct WindowPlan {
+    /// Conditional prompts are evaluated only for the final revision.
+    pub final_only: bool,
+    pub prompt: WindowContext,
+    pub when: Option<Arc<ContextFilter>>,
+    /// Report only an accepted change. Nothing from a rejected prompt is retained.
+    pub changed: Option<Arc<PromptChange>>,
+}
+
+pub type WindowPlans = dyn Fn(u64) -> WindowPlan + Send + Sync;
+
+impl WindowPlan {
+    pub fn unconditional(contexts: Arc<WindowContexts>) -> Arc<WindowPlans> {
+        Arc::new(move |id| Self {
+            prompt: contexts(id),
+            final_only: false,
+            when: None,
+            changed: None,
+        })
+    }
+
+    /// Never feed a conditional prompt to an adapter without a first pass.
+    pub fn without_conditions(plans: Arc<WindowPlans>) -> Arc<WindowContexts> {
+        Arc::new(move |id| {
+            let plan = plans(id);
+            if plan.when.is_some() {
+                WindowContext::default()
+            } else {
+                plan.prompt
+            }
+        })
+    }
+}
+
 /// One inference path shared by live windows and sequential file chunks.
 pub struct Recognizer {
     engine: Arc<dyn RecognitionEngine>,
     decoder: Arc<dyn FileDecoder>,
     options: RecognizerOptions,
-    inflight: AtomicUsize,
+    inflight: Arc<AtomicUsize>,
+    context_filter: Option<Arc<ContextFilter>>,
+    contexts: Option<Arc<WindowPlans>>,
     // This is also the inference lock. The warmup flag is only accessed under it.
-    warmed: Mutex<bool>,
+    warmed: Arc<Mutex<bool>>,
 }
 
 impl Recognizer {
@@ -84,8 +139,49 @@ impl Recognizer {
             engine,
             decoder: decoder.unwrap_or_else(|| Arc::new(AudioDecoder::default())),
             options,
-            inflight: AtomicUsize::new(0),
-            warmed: Mutex::new(false),
+            inflight: Arc::default(),
+            context_filter: None,
+            contexts: None,
+            warmed: Arc::default(),
+        })
+    }
+
+    /// Share the engine and its queue with a short-lived recognition task.
+    /// Dropping this handle also releases its filter and captured words.
+    pub fn for_session(self: &Arc<Self>, filter: Option<Arc<ContextFilter>>) -> Arc<Self> {
+        self.for_windows(filter, None)
+    }
+
+    /// Dynamic contexts are consulted only by PCM streams and file windows.
+    /// Explicit single-shot recognition retains its caller-supplied context.
+    pub fn for_windows(
+        self: &Arc<Self>,
+        filter: Option<Arc<ContextFilter>>,
+        contexts: Option<Arc<WindowContexts>>,
+    ) -> Arc<Self> {
+        self.for_plans(filter, contexts.map(WindowPlan::unconditional))
+    }
+
+    pub fn for_plans(
+        self: &Arc<Self>,
+        filter: Option<Arc<ContextFilter>>,
+        contexts: Option<Arc<WindowPlans>>,
+    ) -> Arc<Self> {
+        if filter.is_none()
+            && self.context_filter.is_none()
+            && contexts.is_none()
+            && self.contexts.is_none()
+        {
+            return self.clone();
+        }
+        Arc::new(Self {
+            engine: self.engine.clone(),
+            decoder: self.decoder.clone(),
+            options: self.options,
+            inflight: self.inflight.clone(),
+            context_filter: filter,
+            contexts,
+            warmed: self.warmed.clone(),
         })
     }
 
@@ -125,7 +221,20 @@ impl Recognizer {
         language: Option<&str>,
         context: &str,
         cancel: Option<&dyn Cancellation>,
+        id: Option<(u64, bool)>,
     ) -> Result<(Recognition, Timing)> {
+        let window = id.and_then(|(id, final_)| self.contexts.as_ref().map(|resolve| {
+            let plan=resolve(id);
+            if !final_ && plan.final_only { WindowPlan::default() } else { plan }
+        }));
+        let (context, filter, when) = match window.as_ref() {
+            Some(plan) => (
+                plan.prompt.context.as_str(),
+                plan.prompt.filter.as_deref(),
+                plan.when.as_deref(),
+            ),
+            None => (context, self.context_filter.as_deref(), None),
+        };
         let mut timing = Timing::default();
         if audio.is_silent() {
             return Ok((
@@ -149,7 +258,32 @@ impl Recognizer {
             timing.load_seconds = loading.elapsed().as_secs_f64();
         }
         let started = Instant::now();
-        let recognition = self.engine.recognize(audio, language, context)?;
+        let first = if when.is_some() { "" } else { context };
+        let mut recognition = self.engine.recognize(audio, language, first)?;
+        let retry = !context.is_empty()
+            && match when {
+                Some(matches) => matches(&recognition.text),
+                None => filter.is_some_and(|accept| !accept(&recognition.text)),
+            };
+        if retry {
+            if cancel.is_some_and(Cancellation::is_set) {
+                return Err(AsrError::new("cancelled", "已取消识别。"));
+            }
+            let next = self.engine.recognize(
+                audio,
+                language,
+                if when.is_some() { context } else { "" },
+            )?;
+            if when.is_none() || filter.is_none_or(|accept| accept(&next.text)) {
+                if when.is_some()
+                    && recognition.text != next.text
+                    && let Some(report) = window.as_ref().and_then(|plan| plan.changed.as_ref())
+                {
+                    report(&recognition.text, &next.text);
+                }
+                recognition = next;
+            }
+        }
         timing.inference_seconds = started.elapsed().as_secs_f64();
         Ok((recognition, timing))
     }
@@ -196,6 +330,16 @@ impl Recognizer {
         language: Option<&str>,
         context: &str,
     ) -> Result<RecognitionResult> {
+        self.recognize_inner(audio, language, context, None)
+    }
+
+    fn recognize_inner(
+        &self,
+        audio: &AudioData,
+        language: Option<&str>,
+        context: &str,
+        id: Option<(u64, bool)>,
+    ) -> Result<RecognitionResult> {
         if audio.sample_rate() != SAMPLE_RATE {
             return Err(AsrError::new(
                 "invalid_audio",
@@ -205,7 +349,7 @@ impl Recognizer {
         let normalized = normalize_language(language)?;
         let started = Instant::now();
         let _admission = self.admit()?;
-        let (recognition, timing) = self.infer(audio, normalized, context, None)?;
+        let (recognition, timing) = self.infer(audio, normalized, context, None, id)?;
         Ok(self.result(
             recognition,
             normalized,
@@ -245,10 +389,29 @@ impl Recognizer {
         source: AudioSource<'_>,
         language: Option<&str>,
         context: &str,
+        on_segment: Option<&mut FileProgressCallback<'_>>,
+        cancel: Option<&dyn Cancellation>,
+        grouper: Option<&mut dyn SentenceGrouper>,
+        cursor: FileCursor,
+    ) -> Result<TranscriptionResult> {
+        self.transcribe_file_turns(
+            source, language, context, on_segment, cancel, grouper, cursor, None,
+        )
+    }
+
+    /// Optional, per-task turn analysis. Without it decoder windows, grouping
+    /// and the file cursor are identical to transcribe_file_from.
+    #[allow(clippy::too_many_arguments)]
+    pub fn transcribe_file_turns(
+        &self,
+        source: AudioSource<'_>,
+        language: Option<&str>,
+        context: &str,
         mut on_segment: Option<&mut FileProgressCallback<'_>>,
         cancel: Option<&dyn Cancellation>,
         grouper: Option<&mut dyn SentenceGrouper>,
         cursor: FileCursor,
+        turns: Option<&lc_asr_core::TurnObserver>,
     ) -> Result<TranscriptionResult> {
         let normalized = normalize_language(language)?;
         let started = Instant::now();
@@ -276,6 +439,9 @@ impl Recognizer {
                 .decoder
                 .chunks(AudioSource::Reader(reader), chunk_seconds),
         };
+        if turns.is_some() {
+            iterator = crate::turns::turns(iterator, chunk_seconds);
+        }
         loop {
             if cancel.is_some_and(Cancellation::is_set) {
                 return Err(AsrError::new(
@@ -296,6 +462,9 @@ impl Recognizer {
                 if chunk.start != duration || chunk.boundary == "end" {
                     return Err(mismatch());
                 }
+                if let Some(observe) = turns {
+                    observe(skipped, chunk.audio.samples(), true);
+                }
                 skipped += 1;
                 duration = chunk.end;
                 continue;
@@ -305,8 +474,9 @@ impl Recognizer {
             {
                 return Err(mismatch());
             }
+            let id = cursor.chunks + segments.len() as u64;
             let (recognition, chunk_timing) =
-                self.infer(&chunk.audio, normalized, context, cancel)?;
+                self.infer(&chunk.audio, normalized, context, cancel, Some((id,true)))?;
             timing.queue_seconds += chunk_timing.queue_seconds;
             timing.load_seconds += chunk_timing.load_seconds;
             timing.inference_seconds += chunk_timing.inference_seconds;
@@ -320,14 +490,20 @@ impl Recognizer {
                 language: recognition.language,
                 boundary: chunk.boundary,
                 ..Segment::new(
-                    cursor.chunks + segments.len() as u64,
+                    id,
                     round_ndigits(chunk.start, 4),
                     round_ndigits(chunk.end, 4),
                     recognition.text,
                 )
             };
+            if let Some(observe) = turns {
+                observe(segment.id, chunk.audio.samples(), false);
+            }
             segments.push(segment.clone());
-            let completed = grouper.add(segment.clone());
+            let mut completed = grouper.add(segment.clone());
+            if turns.is_some() {
+                completed.extend(grouper.flush());
+            }
             if let Some(callback) = on_segment.as_deref_mut() {
                 sections.extend(completed.iter().cloned());
                 callback(FileProgress {
@@ -405,6 +581,20 @@ impl Recognizer {
 }
 
 impl WindowRecognizer for Recognizer {
+    fn recognize_revision(&self,id:u64,final_:bool,audio:&AudioData,language:Option<&str>,context:&str)->Result<RecognitionResult>{
+        self.recognize_inner(audio,language,context,Some((id,final_)))
+    }
+
+    fn recognize_window(
+        &self,
+        id: u64,
+        audio: &AudioData,
+        language: Option<&str>,
+        context: &str,
+    ) -> Result<RecognitionResult> {
+        self.recognize_inner(audio, language, context, Some((id,true)))
+    }
+
     fn recognize(
         &self,
         audio: &AudioData,
@@ -425,9 +615,18 @@ impl LiveRecognizer for Recognizer {
         language: Option<&str>,
         segmenter: Box<dyn WindowSegmenter>,
     ) -> Result<Box<dyn EventStream + '_>> {
+        self.create_stream_with_context(language, "", segmenter)
+    }
+
+    fn create_stream_with_context(
+        &self,
+        language: Option<&str>,
+        context: &str,
+        segmenter: Box<dyn WindowSegmenter>,
+    ) -> Result<Box<dyn EventStream + '_>> {
         Ok(Box::new(self.create_stream(
             language,
-            "",
+            context,
             None,
             Some(segmenter),
             None,

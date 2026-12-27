@@ -54,3 +54,11 @@ def test_cached_resampling_matches_per_block_resampling(monkeypatch):
     np.testing.assert_array_equal(first, second)
     used = sum(1 for b in blocks if b.offset_seconds < start + duration and b.end_seconds > start)
     assert len(calls) == used, "a block was resampled more than once"
+
+
+def test_active_gain_never_sums_adjacent_blocks_of_one_source():
+    for jitter in (0, -0.00025):
+        blocks = [CapturedBlock(i * 1024 / 48000 + (jitter if i else 0),
+                                48000, np.full(1024, 0.25, np.float32)) for i in range(3)]
+        pcm = mix_samples([blocks], 0.064, active_gain=True)
+        assert 0.15 < pcm[341] < 0.3 and pcm.max() < 0.3

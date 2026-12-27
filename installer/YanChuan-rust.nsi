@@ -88,53 +88,12 @@ Section "言川（必选）" MainSection
   !insertmacro CheckFileUnlocked "$INSTDIR\backend\onnxruntime.dll"
   !insertmacro CheckFileUnlocked "$INSTDIR\backend\native\crispasr.dll"
 
-  ; Inspect the old installation before InstallPayload replaces its marker.
-  StrCpy $R0 0
-  ${If} $INSTDIR == ""
-    Goto InstallRustPayload
-  ${EndIf}
-  ${IfNot} ${FileExists} "$INSTDIR\yanchuan.runtime.json"
-  ${AndIfNot} ${FileExists} "$INSTDIR\livecaptions.runtime.json"
-    Goto InstallRustPayload
-  ${EndIf}
-  ${IfNot} ${FileExists} "$INSTDIR\backend\python\python.exe"
-  ${OrIfNot} ${FileExists} "$INSTDIR\backend\python\Lib\site-packages\livecaptions_backend\__main__.py"
-    Goto InstallRustPayload
-  ${EndIf}
-  ; Mask DIRECTORY (0x10) and REPARSE_POINT (0x400). An attribute error also fails.
-  System::Call 'kernel32::GetFileAttributesW(w "$INSTDIR\backend") i.r1'
-  System::Call 'kernel32::GetFileAttributesW(w "$INSTDIR\backend\python") i.r2'
-  IntOp $1 $1 & 0x410
-  IntOp $2 $2 & 0x410
-  ${If} $1 <> 0x10
-  ${OrIf} $2 <> 0x10
-    Goto InstallRustPayload
-  ${EndIf}
-  ; Only ERROR_FILE_NOT_FOUND proves the protected entry is absent.
-  System::Call 'kernel32::GetFileAttributesW(w "$INSTDIR\backend\python\data") i.r1 ?e'
-  Pop $2
-  ${If} $1 <> -1
-  ${OrIf} $2 <> 2
-    Goto InstallRustPayload
-  ${EndIf}
-  System::Call 'kernel32::GetFileAttributesW(w "$INSTDIR\backend\python\models") i.r1 ?e'
-  Pop $2
-  ${If} $1 <> -1
-  ${OrIf} $2 <> 2
-    Goto InstallRustPayload
-  ${EndIf}
-  StrCpy $R0 1
-
-InstallRustPayload:
+  ; No ownership manifest exists for the old Python tree. Preserve it intact.
   ClearErrors
   !insertmacro InstallPayload
   ${If} ${Errors}
     SetErrorLevel 3
     Abort
-  ${EndIf}
-  ${If} $R0 == 1
-    RMDir /r "$INSTDIR\backend\python"
-    Delete "$INSTDIR\THIRD-PARTY.json"
   ${EndIf}
 
   ; Retire only known old application entry files after the new payload is installed.

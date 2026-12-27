@@ -1,5 +1,5 @@
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use lc_meetings::profiles::ApiProfileLibrary;
@@ -15,7 +15,7 @@ use serde_json::{Map, Value};
 use crate::{AppearanceSettings, CaptionSettings, ConfigureChat, Result, ServiceError};
 
 const INVALID_SETTINGS: &str = "设置文件格式无效";
-pub const RECORDING_BYTES_PER_HOUR: u64 = 16_000 * 2 * 3600 + 44;
+pub const RECORDING_BYTES_PER_HOUR: u64 = 16_000 * 4 * 3600 + 44;
 
 pub(crate) fn read_settings(path: &Path) -> Result<Option<Map<String, Value>>> {
     match fs::read(path) {
@@ -41,7 +41,7 @@ pub(crate) fn write_settings(
     let text =
         json_dumps(&value, options).map_err(|_| ServiceError::request_failed(INVALID_SETTINGS))?;
     let text = windows_newlines(text);
-    let temporary = path.with_extension("tmp");
+    let temporary = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
     (|| -> io::Result<()> {
         if let Some(parent) = path
             .parent()
@@ -49,8 +49,15 @@ pub(crate) fn write_settings(
         {
             fs::create_dir_all(parent)?;
         }
-        fs::write(&temporary, text)?;
-        fs::rename(&temporary, path)
+        let _owner = lc_meetings::ownership::acquire(&path.with_extension("lc-settings.lock"))?;
+        let mut file = fs::File::create_new(&temporary)?;
+        let write = file.write_all(text.as_bytes());
+        drop(file);
+        let result = write.and_then(|()| fs::rename(&temporary, path));
+        if result.is_err() {
+            let _ = fs::remove_file(&temporary);
+        }
+        result
     })()
     .map_err(|error| ServiceError::request_failed(error.to_string()))
 }
@@ -98,6 +105,8 @@ pub struct MeetingSettings {
     pub chat_reasoning_effort: Option<String>,
     pub recording_retention: String,
     pub recording_retention_count: i64,
+    #[serde(default)]
+    pub recording_kbps: u32,
 }
 
 impl Default for MeetingSettings {
@@ -131,6 +140,7 @@ impl Default for MeetingSettings {
             chat_reasoning_effort: Some("default".into()),
             recording_retention: "none".into(),
             recording_retention_count: 10,
+            recording_kbps: 0,
         }
     }
 }
@@ -172,6 +182,9 @@ impl MeetingSettings {
             }
         }
         let mut settings: Self = deserialize_settings(Value::Object(defaults))?;
+        if !matches!(settings.recording_kbps, 0 | 16 | 24 | 32) {
+            settings.recording_kbps = 0;
+        }
         validate_retention(
             &settings.recording_retention,
             settings.recording_retention_count,
@@ -363,11 +376,16 @@ impl MeetingSettings {
             chat_reasoning_effort: self.chat_reasoning_effort.clone(),
             recording_retention: self.recording_retention.clone(),
             recording_retention_count: self.recording_retention_count,
+            recording_kbps: self.recording_kbps,
             appearance: appearance.mode.clone(),
             close_to_tray: appearance.close_to_tray,
             captions: captions.clone(),
             recording_directory,
-            recording_bytes_per_hour: RECORDING_BYTES_PER_HOUR,
+            recording_bytes_per_hour: if self.recording_kbps == 0 {
+                RECORDING_BYTES_PER_HOUR
+            } else {
+                u64::from(self.recording_kbps) * 900_000
+            },
         }
     }
 }
@@ -392,6 +410,8 @@ pub struct Configuration {
     pub chat_reasoning_effort: Option<String>,
     pub recording_retention: String,
     pub recording_retention_count: i64,
+    #[serde(default)]
+    pub recording_kbps: u32,
     pub appearance: String,
     pub close_to_tray: bool,
     pub captions: CaptionSettings,

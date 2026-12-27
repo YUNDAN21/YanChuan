@@ -118,3 +118,26 @@ fn test_detection_components_run_with_other_functions_blocked() {
         assert_eq!(call.audio[..64], [0.0; 64]);
     }
 }
+
+#[test]
+fn invalid_outputs_do_not_advance_state_or_context() {
+    struct Broken(f32, f32);
+    impl InferenceSession for Broken {
+        fn providers(&self) -> &[&str] { &[CPU_PROVIDER] }
+        fn run(&self, inputs: &[(&str, Tensor<'_>)]) -> Result<Vec<Vec<f32>>> {
+            let Tensor::F32 { data: state, .. } = &inputs[1].1 else { panic!() };
+            let Tensor::F32 { data: audio, .. } = &inputs[0].1 else { panic!() };
+            assert_eq!(*state, [0.; 256]);
+            assert_eq!(audio[..64], [0.; 64]);
+            Ok(vec![vec![self.0], vec![self.1; 256]])
+        }
+    }
+    for (p, state) in [(f32::NAN, 1.), (-0.1, 1.), (1.1, 1.), (0.5, f32::NAN)] {
+        let model = SileroVADModel::new(Arc::new(Broken(p, state)));
+        assert_eq!(model.prepare().unwrap_err().code, "inference_failed");
+        let mut detector = model.create_detector();
+        for _ in 0..2 {
+            assert_eq!(detector.probability(&[0.5; 512]).unwrap_err().code, "inference_failed");
+        }
+    }
+}

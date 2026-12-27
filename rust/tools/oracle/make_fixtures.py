@@ -348,6 +348,11 @@ def subtitles():
     return len(data)
 
 
+def generated_bytes():
+    return sum(path.stat().st_size for root in (FIXTURES, TEXT)
+               for path in root.rglob("*") if path.is_file())
+
+
 def main():
     if np.__version__.split(".", 1)[0] != "2":
         raise RuntimeError("These reduction fixtures require NumPy 2.x")
@@ -361,8 +366,8 @@ def main():
         subtitles,
     ):
         print(f"{generate.__name__}: {generate()}")
-    size = sum(path.stat().st_size for path in TESTDATA.rglob("*") if path.is_file())
-    print(f"rust/testdata: {size} bytes")
+    size = generated_bytes()
+    print(f"rust/testdata/fixtures + text: {size} bytes")
     return int(size > 5_000_000)
 
 

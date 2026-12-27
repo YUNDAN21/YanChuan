@@ -107,9 +107,12 @@ Section "言川（必选）" MainSection
   !insertmacro CheckFileUnlocked "$INSTDIR\backend\yanchuan-backend.exe"
   !insertmacro CheckFileUnlocked "$INSTDIR\backend\onnxruntime.dll"
   !insertmacro CheckFileUnlocked "$INSTDIR\backend\native\crispasr.dll"
+  !insertmacro CheckFileUnlocked "$INSTDIR\backend\voice\voice-worker.exe"
+  !insertmacro CheckFileUnlocked "$INSTDIR\backend\voice\sherpa-onnx-c-api.dll"
+  !insertmacro CheckFileUnlocked "$INSTDIR\backend\voice\onnxruntime.dll"
+  !insertmacro CheckFileUnlocked "$INSTDIR\backend\voice\onnxruntime_providers_shared.dll"
 
   ; Inspect the old installation before InstallPayload replaces its marker.
-  StrCpy $R0 0
   StrCpy $R1 0
   ${If} $INSTDIR == ""
     Goto InstallTauriPayload
@@ -122,44 +125,13 @@ Section "言川（必选）" MainSection
   ${AndIf} ${FileExists} "$INSTDIR\YanChuan.runtimeconfig.json"
     StrCpy $R1 1
   ${EndIf}
-  ${IfNot} ${FileExists} "$INSTDIR\backend\python\python.exe"
-  ${OrIfNot} ${FileExists} "$INSTDIR\backend\python\Lib\site-packages\livecaptions_backend\__main__.py"
-    Goto InstallTauriPayload
-  ${EndIf}
-  ; Mask DIRECTORY (0x10) and REPARSE_POINT (0x400). An attribute error also fails.
-  System::Call 'kernel32::GetFileAttributesW(w "$INSTDIR\backend") i.r1'
-  System::Call 'kernel32::GetFileAttributesW(w "$INSTDIR\backend\python") i.r2'
-  IntOp $1 $1 & 0x410
-  IntOp $2 $2 & 0x410
-  ${If} $1 <> 0x10
-  ${OrIf} $2 <> 0x10
-    Goto InstallTauriPayload
-  ${EndIf}
-  ; Only ERROR_FILE_NOT_FOUND proves the protected entry is absent.
-  System::Call 'kernel32::GetFileAttributesW(w "$INSTDIR\backend\python\data") i.r1 ?e'
-  Pop $2
-  ${If} $1 <> -1
-  ${OrIf} $2 <> 2
-    Goto InstallTauriPayload
-  ${EndIf}
-  System::Call 'kernel32::GetFileAttributesW(w "$INSTDIR\backend\python\models") i.r1 ?e'
-  Pop $2
-  ${If} $1 <> -1
-  ${OrIf} $2 <> 2
-    Goto InstallTauriPayload
-  ${EndIf}
-  StrCpy $R0 1
-
+  ; Old Python trees have no trustworthy per-file ownership manifest. Keep them intact.
 InstallTauriPayload:
   ClearErrors
   !insertmacro InstallPayload
   ${If} ${Errors}
     SetErrorLevel 3
     Abort
-  ${EndIf}
-  ${If} $R0 == 1
-    RMDir /r "$INSTDIR\backend\python"
-    Delete "$INSTDIR\THIRD-PARTY.json"
   ${EndIf}
 
   ; Retire only known old application entry files after the new payload is installed.
@@ -216,11 +188,18 @@ Function un.onInit
   !insertmacro CheckFileUnlocked "$INSTDIR\backend\yanchuan-backend.exe"
   !insertmacro CheckFileUnlocked "$INSTDIR\backend\onnxruntime.dll"
   !insertmacro CheckFileUnlocked "$INSTDIR\backend\native\crispasr.dll"
+  !insertmacro CheckFileUnlocked "$INSTDIR\backend\voice\voice-worker.exe"
+  !insertmacro CheckFileUnlocked "$INSTDIR\backend\voice\sherpa-onnx-c-api.dll"
+  !insertmacro CheckFileUnlocked "$INSTDIR\backend\voice\onnxruntime.dll"
+  !insertmacro CheckFileUnlocked "$INSTDIR\backend\voice\onnxruntime_providers_shared.dll"
 FunctionEnd
 
 Section "Uninstall"
   SetShellVarContext current
   SetRegView 64
+  SetOutPath "$TEMP"
+  ; Generated exact file list; never recursively delete application or user data.
+  !insertmacro UninstallPayload
   ; Only remove this installation's registration and shortcuts.
   ReadRegStr $1 HKCU "Software\LiveCaptions" "InstallDir"
   ${If} $1 == $INSTDIR
@@ -232,9 +211,6 @@ Section "Uninstall"
     DeleteRegValue HKCU "Software\LiveCaptions" "InstallDir"
     DeleteRegKey /ifempty HKCU "Software\LiveCaptions"
   ${EndIf}
-  SetOutPath "$TEMP"
-  ; Generated exact file list; never recursively delete application or user data.
-  !insertmacro UninstallPayload
   Delete "$INSTDIR\Uninstall.exe"
   RMDir "$INSTDIR"
 SectionEnd

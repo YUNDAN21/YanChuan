@@ -82,7 +82,11 @@ fn test_service_switch_persistence_reject_active_and_failed_save() {
         "请先停止转写，再切换模型、推理设备或目录"
     );
     end(&service, false);
-    fs::create_dir(path.with_extension("tmp")).unwrap();
+    // Temporary files are now unique to each save. Force the write to fail
+    // at the shared settings lock without changing the saved configuration.
+    let lock = path.with_extension("lc-settings.lock");
+    fs::rename(&lock, root.path().join("previous-lock")).unwrap();
+    fs::create_dir(&lock).unwrap();
     assert!(service.configure_models(model(Some("Vulkan0"))).is_err());
     assert_eq!(fs::read(&path).unwrap(), before);
     assert_eq!(runtime.configured.lock().as_ref().unwrap().device, "cpu");

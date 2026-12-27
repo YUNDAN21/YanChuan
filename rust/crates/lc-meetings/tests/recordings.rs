@@ -338,3 +338,22 @@ fn test_existing_recording_is_not_overwritten() {
     assert_eq!(errors.lock().unwrap().len(), 1);
     assert_eq!(fs::read(path).unwrap(), b"keep");
 }
+
+#[test]
+fn active_writer_excluded_from_other_instance_repair_and_plan() {
+    let dir = TestDir::new();
+    let store = MeetingStore::create(dir.path(), "共享").unwrap();
+    let writer = recording(store.directory());
+    writer.append_pcm(&[1, 2, 3, 4]);
+    repair_recording(store.directory()).unwrap();
+    assert!(
+        plan_recording_retention(dir.path(), "none", 1, &[])
+            .unwrap()
+            .is_empty()
+    );
+    writer.append_pcm(&[5, 6]);
+    writer.finish();
+    let plan = plan_recording_retention(dir.path(), "none", 1, &[]).unwrap();
+    assert_eq!(plan.len(), 1);
+    assert_eq!(&fs::read(&plan[0].path).unwrap()[44..], &[1, 2, 3, 4, 5, 6]);
+}

@@ -83,8 +83,7 @@ fn test_delete_waits_for_manual_summary_to_finish_before_permitting() {
         LIMIT,
     );
     service.open_meeting(&directory).unwrap();
-    hook.worker.store(true, SeqCst);
-    hook.busy.store(true, SeqCst);
+    assert!(service.summary_request().unwrap());
     assert!(service.snapshot().unwrap().summary_busy);
     assert_eq!(
         service.delete_meeting(&directory).unwrap_err().message,
@@ -92,6 +91,9 @@ fn test_delete_waits_for_manual_summary_to_finish_before_permitting() {
     );
     assert!(directory.exists());
     hook.busy.store(false, SeqCst);
+    let observer = hook.observer.lock().clone().unwrap();
+    observer(lc_meetings::worker::SummaryUpdate::Busy(false));
+    assert!(!service.snapshot().unwrap().summary_busy);
     assert!(service.delete_meeting(&directory).unwrap().current);
 }
 

@@ -58,11 +58,12 @@ MeetingListChecks.Run();
 await OpenMeetingChecks.RunAsync();
 await StartupChecks.RunAsync();
 await WindowLifetimeChecks.RunAsync();
+await ClientRegressionChecks.RunAsync();
 await CaptionHistoryChecks.RunAsync();
 await RecordingRetentionChecks.RunAsync();
 var contextUsage = new ChatContextUsage("m", 4000, 4096, 8096, 8192, false);
 Check(contextUsage.Percent > 98 && contextUsage.Percent < 99, "Context ring ratio omitted output reserve");
-Check(contextUsage.Description.Contains("8,192") && contextUsage.Description.Contains("4,096"), "Context tooltip missing limit/reserve");
+Check(contextUsage.Description.Contains(8192.ToString("N0")) && contextUsage.Description.Contains(4096.ToString("N0")), "Context tooltip missing limit/reserve");
 Check((contextUsage with { TotalTokens = 10000, OverBudget = true }).Percent == 100, "Over-budget ring must be clamped");
 var fake = new MeetingBackend();
 var viewModel = new DesktopViewModel(fake);
@@ -110,7 +111,7 @@ Check(!viewModel.ChatBusy && viewModel.ChatContext.Summary == "摘要",
     "Stale context response replaced completed compression");
 var splitUsage = new ChatContextUsage("a", 9000, 4096, 13096, 8192, true,
     MeetingTokens: 8500, HistoryTokens: 300, QuestionTokens: 10, SourceTokens: 900000, ToolTokens: 2048, RetrievalMode: true);
-Check(splitUsage.Description.Contains("8,500") && splitUsage.Description.Contains("按需读取"),
+Check(splitUsage.Description.Contains(8500.ToString("N0")) && splitUsage.Description.Contains("按需读取"),
     "Context tooltip omitted meeting budget diagnosis");
 fake.Emit("meeting.renamed", sampleMeeting.Metadata with { Title = "新名" });
 Check(viewModel.MeetingTitle == "新名", "Rename event was not projected");
@@ -279,8 +280,11 @@ await using (var client = new BackendClient(root, temporary, backend: backend))
         DisplayMode = "translated", TargetLanguage = "ja" });
     var captionConfiguration = WireJson.Read<Configuration>(await client.CallAsync("configuration.get"));
     Check(captionConfiguration.Captions.DisplayMode == "translated" && captionConfiguration.Captions.TargetLanguage == "ja", "Caption settings roundtrip failed");
-    var calls = await Task.WhenAll(Enumerable.Range(0, 12).Select(_ => client.CallAsync("snapshot")));
-    Check(calls.All(result => !result.GetProperty("active").GetBoolean()), "Response correlation failed");
+    var probes = Enumerable.Range(0, 12).Select(i => $"probe-{i}").ToArray();
+    var calls = await Task.WhenAll(probes.Select(text => client.CallAsync("subtitle.split",
+        new { text, width = 1000, glyph_widths = text.Distinct().ToDictionary(c => c.ToString(), _ => 10d) })));
+    Check(calls.Select(result => string.Concat(WireJson.Read<List<string>>(result))).SequenceEqual(probes),
+        "Response correlation failed");
     await client.CallAsync("appearance.set", new { mode = "dark" });
     var configuration = WireJson.Read<Configuration>(await client.CallAsync("configuration.get"));
     Check(configuration.Appearance == "dark", "UTF8 configuration failed");

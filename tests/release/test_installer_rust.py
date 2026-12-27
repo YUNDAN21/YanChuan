@@ -316,51 +316,11 @@ def test_installer_branding_and_occupancy_checks():
     assert "RMDir /r" not in uninstall
 
 
-def test_recursive_cleanup_is_fixed_and_guarded_by_legacy_evidence_and_extraction():
+def test_upgrade_preserves_unknown_files_in_old_python_tree():
     source = (ROOT / "installer/YanChuan-rust.nsi").read_text("utf-8")
-    install = source.split('Section "言川（必选）"', 1)[1].split("SectionEnd", 1)[0]
-    preflight, extraction = install.split("InstallRustPayload:\n", 1)
-    assert preflight.count("StrCpy $R0 1") == 1
-    assert preflight.index(r'CheckFileUnlocked "$INSTDIR\backend\python\python.exe"') < (
-        preflight.index("StrCpy $R0 0")
-    )
-    guards = [
-        '${If} $INSTDIR == ""',
-        r'''${IfNot} ${FileExists} "$INSTDIR\yanchuan.runtime.json"
-  ${AndIfNot} ${FileExists} "$INSTDIR\livecaptions.runtime.json"''',
-        r'''${IfNot} ${FileExists} "$INSTDIR\backend\python\python.exe"
-  ${OrIfNot} ${FileExists} "$INSTDIR\backend\python\Lib\site-packages\livecaptions_backend\__main__.py"''',
-        "${If} $1 <> 0x10\n  ${OrIf} $2 <> 0x10",
-    ]
-    for guard in guards:
-        assert guard + "\n    Goto InstallRustPayload\n  ${EndIf}" in preflight
-    assert r'GetFileAttributesW(w "$INSTDIR\backend") i.r1' in preflight
-    assert r'GetFileAttributesW(w "$INSTDIR\backend\python") i.r2' in preflight
-    assert "IntOp $1 $1 & 0x410" in preflight and "IntOp $2 $2 & 0x410" in preflight
-    for protected in ("data", "models"):
-        assert (
-            rf"""GetFileAttributesW(w "$INSTDIR\backend\python\{protected}") i.r1 ?e'
-  Pop $2
-  ${{If}} $1 <> -1
-  ${{OrIf}} $2 <> 2
-    Goto InstallRustPayload
-  ${{EndIf}}"""
-            in preflight
-        )
-    assert preflight.rstrip().endswith("StrCpy $R0 1")
-    assert re.findall(r"(?mi)^\s*RMDir\s+/r\b[^\n]+", source) == [
-        r'    RMDir /r "$INSTDIR\backend\python"'
-    ]
-    assert extraction.startswith(r"""  ClearErrors
-  !insertmacro InstallPayload
-  ${If} ${Errors}
-    SetErrorLevel 3
-    Abort
-  ${EndIf}
-  ${If} $R0 == 1
-    RMDir /r "$INSTDIR\backend\python"
-    Delete "$INSTDIR\THIRD-PARTY.json"
-  ${EndIf}""")
+    assert "rmdir /r" not in source.lower()
+    assert not re.search(r'(?mi)^\s*(?:Delete|RMDir).*backend\\python', source)
+    assert 'Delete "$INSTDIR\\THIRD-PARTY.json"' not in source
 
 
 def test_upstream_native_dll_test_key_is_allowed_but_not_elsewhere(installer, package):

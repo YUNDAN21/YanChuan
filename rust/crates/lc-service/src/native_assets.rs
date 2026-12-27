@@ -179,6 +179,12 @@ pub fn download_verified(
     {
         fs::create_dir_all(parent).map_err(download_io)?;
     }
+    let _owner = crate::models::lock_destination(destination)?;
+    if verified(destination) {
+        progress("模型已就绪，跳过下载", size)?;
+        return Ok(destination.to_owned());
+    }
+    crate::models::require_empty(destination)?;
     let mut extension = destination
         .extension()
         .map_or_else(std::ffi::OsString::new, |extension| {
@@ -187,15 +193,35 @@ pub fn download_verified(
             value
         });
     extension.push("download");
-    let partial = destination.with_extension(extension);
-    let mut offset = match fs::metadata(&partial) {
-        Ok(info) => info.len(),
+    // A fixed-name partial in a user-selected directory could belong to another
+    // program. Use it only as a read-only seed, never truncate or publish it.
+    let legacy = destination.with_extension(extension);
+    let cache = destination.with_file_name(".lc-downloads");
+    fs::create_dir_all(&cache).map_err(download_io)?;
+    if !fs::symlink_metadata(&cache).map_err(download_io)?.is_dir() {
+        return Err(ServiceError::request_failed(crate::models::CONFLICT));
+    }
+    let partial = cache.join(legacy.file_name().unwrap_or_default());
+    let invalid = partial.with_extension("invalid");
+    if !partial.try_exists().map_err(download_io)?
+        && !invalid.try_exists().map_err(download_io)?
+        && let Ok(meta) = fs::symlink_metadata(&legacy)
+        && meta.is_file()
+        && meta.len() > 0
+        && meta.len() <= size
+    {
+        let mut input = File::open(&legacy).map_err(download_io)?;
+        let mut staging = File::create_new(&partial).map_err(download_io)?;
+        io::copy(&mut input, &mut staging).map_err(download_io)?;
+    }
+    let mut offset = match fs::symlink_metadata(&partial) {
+        Ok(info) if info.is_file() => info.len(),
+        Ok(_) => return Err(ServiceError::request_failed(crate::models::CONFLICT)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
         Err(error) => return Err(download_io(error)),
     };
     if offset > size {
-        File::create(&partial).map_err(download_io)?;
-        offset = 0;
+        return Err(ServiceError::request_failed(crate::models::CONFLICT));
     }
     if offset < size {
         let mut headers = vec![("Accept-Encoding".into(), "identity".into())];
@@ -245,12 +271,19 @@ pub fn download_verified(
     if !verified(&partial) {
         if asset_file_size(&partial) == Some(size) {
             download.check_cancelled()?;
-            fs::rename(&partial, partial.with_extension("invalid")).map_err(download_io)?;
+            let rejected = if invalid.exists() {
+                cache.join(format!("{}.invalid", uuid::Uuid::new_v4()))
+            } else {
+                invalid
+            };
+            fs::hard_link(&partial, &rejected).map_err(download_io)?;
+            fs::remove_file(&partial).map_err(download_io)?;
         }
         return Err(ServiceError::request_failed("模型下载校验失败，请重试"));
     }
     download.check_cancelled()?;
-    fs::rename(&partial, destination).map_err(download_io)?;
+    fs::hard_link(&partial, destination).map_err(download_io)?;
+    let _ = fs::remove_file(&partial);
     progress("模型下载校验完成", size)?;
     Ok(destination.to_owned())
 }

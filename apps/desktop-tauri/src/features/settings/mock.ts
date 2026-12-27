@@ -1,6 +1,6 @@
 import type { BrowserMockSource, EmitMockEvent, RegisterMock } from '../../dev/mock';
 import { initial } from '../../model';
-import { backend_call } from '../../protocol/client';
+import { backend_call, type LexiconBook } from '../../protocol/client';
 import type { Configuration, ModelDownload, ModelInventory, PromptTemplate } from '../../protocol/types';
 import { usesLocalAgent } from '../../protocol/profileCatalog';
 
@@ -18,9 +18,25 @@ export function registerBrowserMocks(register: RegisterMock, source: BrowserMock
 }
 
 export function registerMocks(register: RegisterMock, loadConfiguration = readBase, downloadStepMs = 500) {
+  let vocabulary: LexiconBook = {
+    revision: 0, universal: { enabled: false, hints: true, guarded: true, entries: [] }, active_group: null, groups: [],
+  };
+  register('lexicon.get', async () => structuredClone(vocabulary.universal));
+  register('lexicon.save', async ({ lexicon }) => {
+    vocabulary.universal = structuredClone(lexicon);
+    vocabulary.revision++;
+    return true;
+  });
+  register('lexicon.book', async () => structuredClone(vocabulary));
+  register('lexicon.saveBook', async ({ book }) => {
+    if (book.revision !== vocabulary.revision) throw new Error('词库已更新，请重新读取后再保存。');
+    vocabulary = structuredClone({ ...book, revision: book.revision + 1 });
+    return structuredClone(vocabulary);
+  });
+  register('lexicon.review', async () => []);
   const overrides: Partial<Configuration> = {};
   const inventory: ModelInventory = {
-    settings: { device: 'vulkan', selected_model: 'preview-asr', source: 'huggingface', model_file: null },
+    settings: { device: 'vulkan', selected_model: 'preview-asr', source: 'huggingface', directory: null, model_file: null },
     directory: fixtureRoot + '/models', runtime: 'crispasr', sources: ['huggingface', 'modelscope'],
     assets: [
       { id: 'preview-asr', name: 'Qwen3-ASR Q8（开发预览）', kind: 'asr', ready: false, path: '' },
@@ -47,7 +63,9 @@ export function registerMocks(register: RegisterMock, loadConfiguration = readBa
     return { token: [mode, count, recordings].join(':'), deletion_count, total_bytes: deletion_count * 16_000 };
   }
 
+  let generation = 0;
   function updateDownload(value: ModelDownload, emit: EmitMockEvent) {
+    value = { ...value, target: 'recognition', generation };
     inventory.download = value;
     emit('models.download', { ...value });
     return { ...value };
@@ -87,13 +105,14 @@ export function registerMocks(register: RegisterMock, loadConfiguration = readBa
   register('models.list', () => structuredClone(inventory));
   register('models.configure', ({ directory, ...settings }, emit) => {
     if (inventory.download.state === 'downloading') throw new Error('模型下载中，请先取消或等待完成');
-    inventory.settings = { ...inventory.settings, ...settings };
-    inventory.directory = directory || inventory.directory;
+    inventory.settings = { ...inventory.settings, ...settings, directory: directory ?? null };
+    inventory.directory = directory ?? fixtureRoot + '/models';
     emit('models.configured', { device: inventory.settings.device });
     return structuredClone(inventory);
   });
   register('models.download', (_params, emit) => {
     if (timer !== undefined) return { ...inventory.download };
+    generation++;
     const result = updateDownload({ state: 'downloading', message: '正在下载模型…', current: 0, total: 0 }, emit);
     let current = 0;
     timer = setInterval(() => {
@@ -109,8 +128,8 @@ export function registerMocks(register: RegisterMock, loadConfiguration = readBa
     }, downloadStepMs);
     return result;
   });
-  register('models.cancel', (_params, emit) => {
-    if (timer === undefined) return false;
+  register('models.cancel', (params, emit) => {
+    if (timer === undefined || params.target !== 'recognition' || params.generation !== generation) return false;
     clearInterval(timer);
     timer = undefined;
     updateDownload({ state: 'cancelled', message: '已取消模型下载' }, emit);

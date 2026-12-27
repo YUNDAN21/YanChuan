@@ -521,3 +521,54 @@ fn japanese_and_english_retry_only_after_an_explicit_resubmission() {
     assert_eq!(endpoint.0.load(Ordering::SeqCst), 3);
     worker.close();
 }
+
+#[test]
+fn worker_start_failure_is_local_and_retries_identical_settings() {
+    let (bad, _) = worker_with_options(TranslationWorkerOptions {
+        queue_limit: 0,
+        ..Default::default()
+    });
+    let mut state = CaptionTranslationState::default();
+    let config = CaptionSettings::default();
+    assert!(sync(&mut state, &bad, &config, &*factory()));
+    assert!(!state.should_submit("captions"));
+    assert!(!state.status.is_empty());
+    let (good, _) = worker();
+    assert!(sync(&mut state, &good, &config, &*factory()));
+    assert!(state.should_submit("captions"));
+    good.close();
+}
+
+#[test]
+fn indexed_translation_results_preserve_order_and_revisions() {
+    let (worker, _) = worker();
+    let mut state = CaptionTranslationState::default();
+    let config = CaptionSettings::default();
+    sync(&mut state, &worker, &config, &*factory());
+    for i in 0..4000 {
+        let c = caption(&format!("k{i}"), "one", false);
+        let unit = state.project(&[c], None).unwrap().units.pop().unwrap();
+        let mut result = TranslationResult {
+            key: unit.key.clone(),
+            source_text: unit.text,
+            text: "".into(),
+            state: "queued".into(),
+            pending: false,
+            start_seconds: unit.start_seconds,
+            target_language: config.target_language.clone(),
+            generation: 0,
+            error: String::new(),
+        };
+        state
+            .apply_result(&worker, result.clone(), str::to_owned)
+            .unwrap();
+        result.state = "ready".into();
+        state.apply_result(&worker, result, str::to_owned).unwrap();
+        assert_eq!(state.result_for(&unit.key).unwrap().state, "ready");
+        assert_eq!(state.translations[i].key, unit.key);
+    }
+    assert_eq!(state.recent_units("captions").len(), 8);
+    state.begin(&worker, "en", "zh").unwrap();
+    assert!(state.result_for("k0:0").is_none());
+    worker.close();
+}

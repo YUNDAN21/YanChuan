@@ -13,8 +13,6 @@ class CaptionTranslationMixin:
             before = len(self.history.confirmed)
             for event in batch:
                 self.history.apply(event)
-                if event.segment and event.segment.language not in {"unknown", "auto"}:
-                    self._source_language = event.segment.language
             pending = self.history.pending
             self._emit(
                 "captions",
@@ -34,7 +32,13 @@ class CaptionTranslationMixin:
             ):
                 return
             unit = self.translation_units.get(result.key)
-            if unit is None or unit.text != result.source_text:
+            if (
+                unit is None
+                or unit.text != result.source_text
+                or unit.source_language != result.source_language
+                or unit.start_seconds != result.start_seconds
+                or unit.pending != result.pending
+            ):
                 return
             if result.target_language != self.caption_settings.target_language:
                 return
@@ -85,6 +89,10 @@ class CaptionTranslationMixin:
         except ValueError:
             self.translation_state = "请在 API 配置中设置翻译模型和密钥"
             self._emit("translation.status", self.translation_state)
+        except (RuntimeError, OSError):
+            self._translation_fingerprint = None
+            self.translation_state = "翻译启动失败，稍后重试"
+            self._emit("translation.status", self.translation_state)
 
     def _translate_captions(self, confirmed, pending):
         self._sync_translation()
@@ -99,7 +107,7 @@ class CaptionTranslationMixin:
                     f"{entry.key}:{cue.start}",
                     cue.text.strip(),
                     entry.start_seconds,
-                    self._source_language,
+                    self.history.languages.get(entry.key, self._source_language),
                     entry.pending,
                 )
                 self.translation_units[unit.key] = unit
@@ -109,7 +117,13 @@ class CaptionTranslationMixin:
         # A revised or confirmed pending cue must not leave its old translation behind.
         for key in removed:
             unit, result = self.translation_units.get(key), self.translations.get(key)
-            if result is not None and (unit is None or unit.text != result.source_text):
+            if result is not None and (
+                unit is None
+                or unit.text != result.source_text
+                or unit.source_language != result.source_language
+                or unit.start_seconds != result.start_seconds
+                or unit.pending != result.pending
+            ):
                 del self.translations[key]
         self._emit("translation.units", {"units": [asdict(u) for u in units], "removed": removed})
         if self.translation_worker:

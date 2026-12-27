@@ -2,6 +2,10 @@
 
 mod recognizer;
 mod stream;
+mod turns;
 
-pub use recognizer::{FileCursor, FileProgressCallback, Recognizer, RecognizerOptions};
+pub use recognizer::{
+    ContextFilter, FileCursor, FileProgressCallback, PromptChange, Recognizer, RecognizerOptions,
+    WindowContext, WindowContexts, WindowPlan, WindowPlans,
+};
 pub use stream::{MIN_WINDOW_SECONDS, PCMStream, StreamOptions};

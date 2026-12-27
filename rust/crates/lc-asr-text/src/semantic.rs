@@ -9,6 +9,25 @@ const CONTINUATIONS: &[&str] = &[
     "and", "but", "because", "if", "although", "however", "dr", "mr", "mrs", "e.g",
 ];
 
+/// Preserve the grouper's original inter-segment spacing when a spelling is
+/// revised. Boundaries come from recognition and are never inferred again.
+pub fn join_fragments<'a>(parts: impl IntoIterator<Item = &'a str>) -> String {
+    let mut text = String::new();
+    for part in parts {
+        let value = strip(part);
+        if value.is_empty() {
+            continue;
+        }
+        if text.as_bytes().last().is_some_and(u8::is_ascii)
+            && value.as_bytes().first().is_some_and(u8::is_ascii)
+        {
+            text.push(' ');
+        }
+        text.push_str(value);
+    }
+    text
+}
+
 pub struct SemanticGrouper {
     max_seconds: f64,
     pending: Vec<Segment>,
@@ -71,16 +90,7 @@ impl SemanticGrouper {
     }
 
     fn finish(&mut self, reason: &str) -> Sentence {
-        let mut text = String::new();
-        for segment in &self.pending {
-            let value = strip(&segment.text);
-            if text.as_bytes().last().is_some_and(u8::is_ascii)
-                && value.as_bytes().first().is_some_and(u8::is_ascii)
-            {
-                text.push(' ');
-            }
-            text.push_str(value);
-        }
+        let text = join_fragments(self.pending.iter().map(|segment| segment.text.as_str()));
         let sentence = Sentence {
             id: self.next_id,
             start_seconds: self.pending[0].start_seconds,

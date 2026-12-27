@@ -4,7 +4,11 @@ export type Language = 'auto' | 'zh' | 'ja' | 'en';
 export type SessionMode = 'idle' | 'meeting' | 'file' | 'captions';
 
 export interface DeviceInfo { id: string; name: string; kind: 'microphone' | 'system' }
+export type TurnSource = 'microphone' | 'system' | 'mixed';
 export interface TranscriptEntry {
+  speaker_source?: TurnSource;
+  continued_from?: number;
+  speaker_id?: number;
   id: number; source_key: string; start_seconds: number; end_seconds: number; text: string;
 }
 export interface SummaryEntry {
@@ -27,7 +31,52 @@ export interface MeetingMetadata {
   id: string; title: string; started_at: string; ended_at: string | null;
   status: string; summary_cursor: number;
 }
+export interface SpeakerEdit {
+  revision: number; participants: string[];
+  bindings: Record<number, string>; overrides: Record<number, number>;
+  review_links?: Record<number, number>;
+  display_names?: Record<string, string>;
+}
+export interface VoiceLabel {reference?:boolean;group_reference?:boolean;reviewed?:boolean;group:number;name:string;manual:boolean;suggestion:string}
+export interface VoicePick {
+  id: number; start: number; end: number; seconds: number; quality: number;
+  score: number; agreement: number; margin: number; audio: boolean;
+  assigned?: { start: number; name: string }[];
+}
+export interface VoiceProgress {
+  meeting_id: string; generation: number; busy: boolean; status: string; percent?: number | null;
+}
+export interface VoiceLibrary {
+  restore_meeting?: string | null;
+  percent?: number | null;
+  runtime_ready?: boolean;
+  download:ModelDownload;
+  enabled:boolean; models:string; ready:boolean; full:boolean; revision:number; undo:boolean; status:string; busy:boolean; generation:number; meeting:string;
+  groups:{group:number;items:VoicePick[]}[];
+  people:{id:string;name:string;samples:{tier:string;score:number;seconds:number;support:number;corrected:boolean}[]}[];
+}
+export interface Speakers { undo_group_entry?: number; continuations?: Record<number, number>; labels?:Record<number,VoiceLabel>; settings: SpeakerEdit; turns: Record<number, number>; sources?: Record<number, TurnSource> }
+export interface EditState { revision: number; can_undo: boolean; changed: boolean }
+export interface TextReview { entry_id: number; unprompted?: string; suggestion?: string; original: string; automatic: string; current: string; state: EditState }
+export interface EditedText { entry: TranscriptEntry; state: EditState }
+export type SegmentSpeaker = { kind: 'keep' | 'unknown' } | { kind: 'name'; name: string }
+  | { kind: 'group'; group: number } | { kind: 'review'; anchor: number };
+export interface SegmentEdit {
+  entry_id: number; revision: number; layout: number; speakers: number | null;
+  action: { kind: 'split'; offset: number; at: number; left: SegmentSpeaker; right: SegmentSpeaker }
+    | { kind: 'merge'; next: number; next_revision: number; speaker: SegmentSpeaker }
+    | { kind: 'undo' };
+}
+export interface SegmentInfo {
+  revision: number; undo: 'split' | 'merge' | null; affected: number[]; energy?: number[];
+}
+export interface TextEdit {
+  entry_id: number; revision: number;
+  action: { kind: 'undo' } | { kind: 'replace'; start_utf16: number; end_utf16: number; expected: string; replacement: string };
+}
 export interface MeetingData {
+  edits?: Record<number, EditState>;
+  speakers?: Speakers;
   directory: string; metadata: MeetingMetadata; entries: TranscriptEntry[]; summaries: SummaryEntry[];
   export_error?: string; recording_path?: string | null;
 }
@@ -85,7 +134,7 @@ export interface Configuration {
   appearance: Theme; close_to_tray: boolean; captions: CaptionSettings;
   chat_api_profile: string | null; chat_context_tokens: number | null; chat_model: string | null;
   chat_reasoning_effort: string | null; recording_retention: 'none' | 'recent' | 'all';
-  recording_retention_count: number; recording_directory: string; recording_bytes_per_hour: number;
+  recording_retention_count: number; recording_directory: string; recording_bytes_per_hour: number; recording_kbps?: 0 | 16 | 24 | 32;
 }
 export interface AudioSourceState { source: AudioSource; requested_source?: AudioSource | null; switching?: boolean; error?: string }
 export interface Snapshot {
@@ -95,22 +144,23 @@ export interface Snapshot {
   translations?: TranslationResult[] | null; translation_state?: string;
   audio_source?: AudioSourceState | null;
 }
-export interface Hello { protocol: number; configuration: Configuration; snapshot: Snapshot }
+export interface Hello { speakers?: boolean; playback?: boolean; protocol: number; configuration: Configuration; snapshot: Snapshot }
 export interface ModelPreferences { device: string; selected_model: string; source: string; directory?: string | null; model_file?: string | null }
 export interface ModelAsset { id: string; name: string; kind: string; ready: boolean; path: string }
-export interface ModelDownload { state: string; message: string; current?: number; total?: number }
+export interface ModelDownload { target?: 'recognition' | 'speakers'; generation?: number; state: string; message: string; current?: number; total?: number }
 export interface ModelInventory {
   settings: ModelPreferences; directory: string; assets: ModelAsset[];
   download: ModelDownload; sources?: string[] | null; runtime?: string;
 }
 export interface InputSelection { source: AudioSource; language: Language; microphone_id?: string | null; system_id?: string | null }
 export interface StartupInfo {
+  supports_file_resume?: boolean;
   theme: Theme; verify_startup: boolean; verify_exit: boolean; verify_pcm: string | null;
   scene?: 'meeting' | 'captions' | null; accent?: { light: string; dark: string }; version: string;
 }
-export interface CaptionVisibility { visible: boolean; epoch: number; revision: number }
+export interface CaptionVisibility { history?: boolean; view?: number; visible: boolean; epoch: number; revision: number }
 export interface CaptionState {
-  captionEpoch?: number; captionRevision?: number;
+  captionEpoch?: number; captionRevision?: number; captionView?: number; captionCount?: number;
   state: string; active: boolean; connected: boolean; mode: SessionMode; status: string; error: string;
   session_id: string | null; audio_source: AudioSourceState; captions: CaptionEntry[];
   pending: CaptionEntry | null; translation_units: TranslationUnit[]; translations: TranslationResult[];

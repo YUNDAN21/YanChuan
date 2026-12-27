@@ -103,7 +103,7 @@ impl HttpSummaryClient {
         self.chat_with_cancel(messages, Some(cancelled))
     }
 
-    fn generate_with_cancel(
+    pub fn generate_with_cancel(
         &self,
         content: &str,
         cancelled: Option<&AtomicBool>,
@@ -112,6 +112,7 @@ impl HttpSummaryClient {
             .wire
             .body(&self.settings.model, &self.settings.system_prompt, content);
         self.request(&body, cancelled)
+            .map(|text| redact(&text, &self.settings.api_key))
     }
 
     fn chat_with_cancel(
@@ -126,6 +127,7 @@ impl HttpSummaryClient {
             &self.settings.reasoning_effort,
         );
         self.request(&body, cancelled)
+            .map(|text| redact_chat(&text, &self.settings.api_key))
     }
 
     fn request(&self, body: &Value, cancelled: Option<&AtomicBool>) -> Result<String> {
@@ -248,10 +250,7 @@ impl HttpSummaryClient {
                 EMPTY_TEXT
             }));
         };
-        Ok(redact(
-            strip(&normalize_html_space(&text)),
-            &self.settings.api_key,
-        ))
+        Ok(strip(&normalize_html_space(&text)).to_owned())
     }
 }
 
@@ -490,6 +489,63 @@ fn status_error(response: &HttpResponse) -> MeetingError {
         _ => "服务请求失败",
     };
     summary_error(format!("AI 服务：{detail}（HTTP {}）。", response.status))
+}
+
+fn redact_chat(text: &str, key: &str) -> String {
+    fn scrub(value: &mut Value, key: &str) {
+        match value {
+            Value::String(s) => *s = redact(s, key),
+            Value::Array(values) => {
+                for v in values {
+                    scrub(v, key)
+                }
+            }
+            Value::Object(fields) => {
+                for (field, mut v) in std::mem::take(fields) {
+                    if !matches!(
+                        (field.as_str(), v.as_str()),
+                        (
+                            "action",
+                            Some("search" | "read" | "answer" | "directory" | "scan")
+                        ) | ("mode", Some("global" | "targeted"))
+                    ) {
+                        scrub(&mut v, key);
+                    }
+                    let name = match field.as_str() {
+                        "text" | "citations" | "action" | "terms" | "cursor" | "findings"
+                        | "mode" => field,
+                        _ => redact(&field, key),
+                    };
+                    fields.insert(name, v);
+                }
+            }
+            _ => {}
+        }
+    }
+    let content = text
+        .strip_prefix("```")
+        .and_then(|s| s.strip_suffix("```"))
+        .map(|s| s.strip_prefix("json").unwrap_or(s).trim())
+        .unwrap_or(text);
+    if let Ok(mut value @ Value::Object(_)) = serde_json::from_str::<Value>(content) {
+        scrub(&mut value, key);
+        return value.to_string();
+    }
+    redact(text, key)
+}
+
+#[test]
+fn redaction_preserves_chat_contract() {
+    for key in ["x", "1", "answer"] {
+        let text = redact_chat(
+            r#"{"action":"answer","text":"x1answer","citations":[1]}"#,
+            key,
+        );
+        let value: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["action"], "answer");
+        assert_eq!(value["citations"][0], 1);
+        assert!(value["text"].as_str().unwrap().contains("[redacted]"));
+    }
 }
 
 fn redact(text: &str, api_key: &str) -> String {

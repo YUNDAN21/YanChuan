@@ -60,6 +60,65 @@ pub trait ServiceFacade: Send + Sync {
         Err(ServiceError::not_implemented())
     }
 
+    fn review_text(
+        &self,
+        _meeting_id: &str,
+        _entry_id: i64,
+    ) -> Result<lc_meetings::store::TextReview> {
+        Err(ServiceError::not_implemented())
+    }
+
+    fn edit_text(
+        &self,
+        _meeting_id: &str,
+        _edit: lc_meetings::store::TextEdit,
+    ) -> Result<lc_meetings::store::EditedText> {
+        Err(ServiceError::not_implemented())
+    }
+
+    fn transcript_segments(
+        &self,
+        _meeting_id: &str,
+        _entry: Option<i64>,
+        _edit: Option<lc_meetings::store::SegmentEdit>,
+    ) -> Result<serde_json::Value> {
+        Err(ServiceError::not_implemented())
+    }
+
+    fn recording_track(
+        &self,
+        id: &str,
+        offset: u64,
+        length: u64,
+        _track: &str,
+    ) -> Result<serde_json::Value> {
+        self.recording_range(id, offset, length)
+    }
+    fn recording_range(
+        &self,
+        _meeting_id: &str,
+        _offset: u64,
+        _length: u64,
+    ) -> Result<serde_json::Value> {
+        Err(ServiceError::not_implemented())
+    }
+
+    fn voice_action(
+        &self,
+        _method: &str,
+        _params: &serde_json::Map<String, serde_json::Value>,
+    ) -> Result<serde_json::Value> {
+        Err(ServiceError::not_implemented())
+    }
+
+    fn update_speakers(
+        &self,
+        _meeting_id: &str,
+        _edit: lc_meetings::store::SpeakerEdit,
+    ) -> Result<lc_meetings::store::Speakers> {
+        Err(ServiceError::not_implemented())
+    }
+
     fn rename_meeting(&self, _title: &str) -> Result<MeetingMetadata> {
         Err(ServiceError::not_implemented())
     }
@@ -88,6 +147,15 @@ pub trait ServiceFacade: Send + Sync {
         Err(ServiceError::not_implemented())
     }
 
+    fn configure_recording_quality(
+        &self,
+        mode: &str,
+        count: i64,
+        confirmation: Option<&str>,
+        _kbps: Option<u32>,
+    ) -> Result<Configuration> {
+        self.configure_recording_retention(mode, count, confirmation)
+    }
     fn configure_recording_retention(
         &self,
         _mode: &str,
@@ -105,7 +173,18 @@ pub trait ServiceFacade: Send + Sync {
         Err(ServiceError::not_implemented())
     }
 
+    fn configure_ready_models(&self, _request: ConfigureModels) -> Result<ModelInventory> {
+        Err(ServiceError::not_implemented())
+    }
+
+    fn download_selection(&self, _request: ConfigureModels) -> Result<ModelDownload> {
+        Err(ServiceError::not_implemented())
+    }
     fn download_models(&self) -> Result<ModelDownload> {
+        Err(ServiceError::not_implemented())
+    }
+
+    fn cancel_download(&self, _target: &str, _generation: u64) -> Result<()> {
         Err(ServiceError::not_implemented())
     }
 
@@ -138,6 +217,32 @@ pub trait ServiceFacade: Send + Sync {
     }
 
     fn set_appearance(&self, _mode: &str) -> Result<()> {
+        Err(ServiceError::not_implemented())
+    }
+
+    fn lexicon(&self) -> Result<crate::lexicon::Lexicon> {
+        Err(ServiceError::not_implemented())
+    }
+
+    fn save_lexicon(&self, _settings: crate::lexicon::Lexicon) -> Result<()> {
+        Err(ServiceError::not_implemented())
+    }
+
+    fn lexicon_book(&self) -> Result<crate::lexicon::LexiconBook> {
+        Err(ServiceError::not_implemented())
+    }
+
+    fn save_lexicon_book(
+        &self,
+        _book: crate::lexicon::LexiconBook,
+    ) -> Result<crate::lexicon::LexiconBook> {
+        Err(ServiceError::not_implemented())
+    }
+
+    fn corrections(
+        &self,
+        _meeting_id: Option<&str>,
+    ) -> Result<Vec<lc_meetings::store::TextCorrection>> {
         Err(ServiceError::not_implemented())
     }
 

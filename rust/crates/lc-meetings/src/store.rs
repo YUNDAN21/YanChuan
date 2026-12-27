@@ -13,6 +13,14 @@ use uuid::Uuid;
 
 use crate::{MeetingError, Result};
 
+mod segments;
+pub use segments::{SegmentAction, SegmentEdit, SegmentInfo, SegmentSpeaker};
+mod edits;
+pub use edits::{EditAction, EditState, EditedText, TextEdit, TextReview};
+
+mod speakers;
+pub use speakers::{SpeakerEdit, Speakers, TurnSource, VoiceLabel, validate_participants};
+
 pub const EXPORT_ERROR: &str =
     "会议内容已保存，导出文件写入失败；请检查目录权限或磁盘空间后重试导出。";
 
@@ -47,10 +55,82 @@ pub struct TranscriptEntry {
     pub text: String,
 }
 
+#[derive(Clone, Serialize)]
+pub struct TextCorrection {
+    pub start_seconds: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unprompted: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suggestion: Option<String>,
+    pub original: String,
+    pub text: String,
+}
+
+/// The original is the recognizer output before explicit spelling corrections.
+#[derive(Clone, Copy)]
+pub struct RecognizedText<'a> {
+    pub text: &'a str,
+    pub original: Option<&'a str>,
+    pub speaker: Option<u32>,
+}
+
+/// The conditional first pass stays in the local review, never in exports.
+pub struct RecognitionTrace<'a> {
+    result: RecognizedText<'a>,
+    unprompted: Option<&'a str>,
+    suggestion: Option<&'a str>,
+    source: Option<TurnSource>,
+}
+
+impl<'a> RecognizedText<'a> {
+    pub fn with_first_pass(self, unprompted: Option<&'a str>) -> RecognitionTrace<'a> {
+        RecognitionTrace {
+            result: self,
+            unprompted,
+            suggestion: None,
+            source: None,
+        }
+    }
+}
+
+impl<'a> RecognitionTrace<'a> {
+    pub fn with_source(mut self, value: Option<TurnSource>) -> Self {
+        self.source = value;
+        self
+    }
+
+    pub fn with_suggestion(mut self, value: Option<&'a str>) -> Self {
+        self.suggestion = value;
+        self
+    }
+}
+
+fn has_suggestions(db: &Connection) -> Result<bool> {
+    db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='transcript_suggestion')",[],|row|row.get(0)).map_err(db_error)
+}
+
+impl<'a> From<RecognizedText<'a>> for RecognitionTrace<'a> {
+    fn from(result: RecognizedText<'a>) -> Self {
+        result.with_first_pass(None)
+    }
+}
+
+fn has_first_pass(db: &Connection) -> Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='transcript_first_pass')",
+        [], |row| row.get(0)
+    ).map_err(db_error)
+}
+
 impl TranscriptEntry {
     pub fn markdown(&self) -> String {
+        self.markdown_with_speaker(None)
+    }
+
+    fn markdown_with_speaker(&self, label: Option<&str>) -> String {
+        let prefix = label.map(|name| format!("{name}：")).unwrap_or_default();
         format!(
-            "[{}–{}] {}",
+            "[{}–{}] {prefix}{}",
             timestamp(self.start_seconds),
             timestamp(self.end_seconds),
             self.text
@@ -145,6 +225,7 @@ pub struct MeetingStore {
 struct Inner {
     db: Option<Connection>,
     export_error: String,
+    reference_version: i64,
     reference_cache: Option<std::sync::Arc<crate::meeting_reference::MeetingReference>>,
 }
 
@@ -200,12 +281,199 @@ fn io_error(error: std::io::Error) -> MeetingError {
 }
 
 pub(crate) fn read_database(directory: &Path) -> Result<Connection> {
-    Connection::open_with_flags(directory.join(DATABASE), OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .and_then(|db| {
-            db.busy_timeout(Duration::from_secs(5))?;
-            Ok(db)
-        })
-        .map_err(db_error)
+    let path = directory.join(DATABASE);
+    let open = |flags| {
+        let db = Connection::open_with_flags(&path, flags)?;
+        db.busy_timeout(Duration::from_millis(25))?;
+        Ok::<_, rusqlite::Error>(db)
+    };
+    let probe = |db: Connection| {
+        db.query_row("PRAGMA schema_version", [], |_| Ok(()))?;
+        Ok::<_, rusqlite::Error>(db)
+    };
+    // An interrupted writer can leave a WAL requiring a writable connection
+    // before even a read-only metadata query can run. Never create a database.
+    let db = match open(OpenFlags::SQLITE_OPEN_READ_ONLY).and_then(probe) {
+        Err(rusqlite::Error::SqliteFailure(code, _))
+            if matches!(
+                code.extended_code,
+                rusqlite::ffi::SQLITE_READONLY_RECOVERY | rusqlite::ffi::SQLITE_READONLY_CANTINIT
+            ) =>
+        {
+            crate::deletion::reject_link(&path)?;
+            let db = open(OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(db_error)?;
+            db.execute_batch("PRAGMA query_only=ON;")
+                .map_err(db_error)?;
+            probe(db).map_err(db_error)?
+        }
+        result => result.map_err(db_error)?,
+    };
+    db.busy_timeout(Duration::from_secs(5)).map_err(db_error)?;
+    Ok(db)
+}
+
+/// A finalized window is persisted in one transaction, even when it contains
+/// several voices. No existing transcript ID or summary cursor is moved.
+pub struct LiveTurn<'a> {
+    pub start: f64,
+    pub end: f64,
+    pub trace: RecognitionTrace<'a>,
+    pub continued: bool,
+}
+
+impl MeetingStore {
+    pub fn append_live_turns(
+        &self,
+        key: &str,
+        parts: Vec<LiveTurn<'_>>,
+    ) -> Result<Vec<TranscriptEntry>> {
+        let invalid = || MeetingError::request_failed("发言时间或分段无效。");
+        if parts.is_empty()
+            || parts.windows(2).any(|w| w[0].end != w[1].start)
+            || parts.iter().any(|p| {
+                !p.start.is_finite()
+                    || !p.end.is_finite()
+                    || p.start < 0.
+                    || p.end <= p.start
+                    || strip(p.trace.result.text).is_empty()
+                    || p.trace.result.speaker.is_none()
+            })
+        {
+            return Err(invalid());
+        }
+        let mut inner = self.inner.lock();
+        let export_guard = crate::ownership::acquire(&self.directory.join(".lc-export.lock"));
+        let tx = inner
+            .db_mut()?
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(db_error)?;
+        let mut entries = Vec::with_capacity(parts.len());
+        let mut markdown = String::new();
+        for (i, part) in parts.into_iter().enumerate() {
+            let source_key = if i == 0 {
+                key.to_owned()
+            } else {
+                format!("{key}:part:{i}")
+            };
+            let text = part.trace.result.text;
+            let (inserted, id, label) =
+                Self::insert_recognition(&tx, &source_key, part.start, part.end, text, part.trace)?;
+            if !inserted {
+                // A replay must not append extra parts after an existing key.
+                if i == 0 {
+                    return Ok(vec![]);
+                }
+                return Err(invalid());
+            }
+            if part.continued && id > 1 {
+                tx.execute_batch(
+                    "CREATE TABLE IF NOT EXISTS speaker_continuations(
+                    entry_id INTEGER PRIMARY KEY REFERENCES speaker_turns(entry_id),
+                    previous INTEGER NOT NULL REFERENCES speaker_turns(entry_id))",
+                )
+                .map_err(db_error)?;
+                tx.execute(
+                    "INSERT INTO speaker_continuations(entry_id,previous) VALUES(?,?)",
+                    params![id, id - 1],
+                )
+                .map_err(db_error)?;
+            }
+            let entry = TranscriptEntry {
+                id,
+                source_key,
+                start_seconds: part.start,
+                end_seconds: part.end,
+                text: text.to_owned(),
+            };
+            markdown.push_str(&format!(
+                "\n{}\n",
+                entry.markdown_with_speaker(label.as_deref())
+            ));
+            entries.push(entry);
+        }
+        tx.commit().map_err(db_error)?;
+        if export_guard.is_err() {
+            inner.export_error = EXPORT_ERROR.into();
+        } else if !inner.export_error.is_empty() || entries[0].id == 1 {
+            drop(export_guard);
+            let targets = if inner.export_error.is_empty() {
+                &["transcript.md"][..]
+            } else {
+                ALL_EXPORTS
+            };
+            self.retry_export_locked(&mut inner, targets);
+        } else if append_text(&self.directory.join("transcript.md"), &markdown).is_err() {
+            inner.export_error = EXPORT_ERROR.into();
+        }
+        Ok(entries)
+    }
+
+    fn insert_recognition(
+        tx: &Connection,
+        source_key: &str,
+        start_seconds: f64,
+        end_seconds: f64,
+        text: &str,
+        trace: RecognitionTrace<'_>,
+    ) -> Result<(bool, i64, Option<String>)> {
+        let RecognizedText {
+            original, speaker, ..
+        } = trace.result;
+        if segments::enabled(tx)? {
+            return Err(MeetingError::request_failed(
+                "会议已手动调整分段，不能继续追加转写。",
+            ));
+        }
+        let inserted = tx
+            .execute(
+                "INSERT INTO transcript(source_key,start_seconds,end_seconds,text)
+             SELECT ?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM transcript WHERE source_key=?)",
+                params![source_key, start_seconds, end_seconds, text, source_key],
+            )
+            .map_err(db_error)?;
+        let id = tx.last_insert_rowid();
+        let raw = original.unwrap_or(text);
+        let first = trace
+            .unprompted
+            .filter(|v| !v.trim().is_empty() && *v != raw);
+        if inserted != 0 && (raw != text || first.is_some() || trace.suggestion.is_some()) {
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS transcript_original(
+                entry_id INTEGER PRIMARY KEY REFERENCES transcript(id), original TEXT NOT NULL)",
+            )
+            .map_err(db_error)?;
+            tx.execute(
+                "INSERT INTO transcript_original(entry_id,original) VALUES (?,?)",
+                params![id, raw],
+            )
+            .map_err(db_error)?;
+            if let Some(proposed) = trace.suggestion {
+                tx.execute_batch("CREATE TABLE IF NOT EXISTS transcript_suggestion(
+                    entry_id INTEGER PRIMARY KEY REFERENCES transcript_original(entry_id), text TEXT NOT NULL)").map_err(db_error)?;
+                tx.execute(
+                    "INSERT INTO transcript_suggestion(entry_id,text) VALUES (?,?)",
+                    params![id, proposed],
+                )
+                .map_err(db_error)?;
+            }
+            if let Some(first) = first {
+                tx.execute_batch(
+                    "CREATE TABLE IF NOT EXISTS transcript_first_pass(
+                    entry_id INTEGER PRIMARY KEY REFERENCES transcript_original(entry_id), text TEXT NOT NULL)"
+                ).map_err(db_error)?;
+                tx.execute(
+                    "INSERT INTO transcript_first_pass(entry_id,text) VALUES (?,?)",
+                    params![id, first],
+                )
+                .map_err(db_error)?;
+            }
+        }
+        let label = speaker
+            .filter(|_| inserted != 0)
+            .map(|number| speakers::append(tx, id, number, trace.source))
+            .transpose()?;
+        Ok((inserted != 0, id, label))
+    }
 }
 
 impl MeetingStore {
@@ -213,10 +481,15 @@ impl MeetingStore {
         &self,
     ) -> Result<std::sync::Arc<crate::meeting_reference::MeetingReference>> {
         let mut inner = self.inner.lock();
-        let db = inner.db()?;
+        let snapshot = inner.db()?.unchecked_transaction().map_err(db_error)?;
+        let db = &snapshot;
+        let version: i64 = db
+            .query_row("PRAGMA data_version", [], |row| row.get(0))
+            .map_err(db_error)?;
         let metadata = metadata_locked(db)?;
         let last = last_entry_locked(db)?;
         if let Some(cache) = &inner.reference_cache
+            && inner.reference_version == version
             && cache.meeting_id == metadata.id
             && cache.through_entry <= last
         {
@@ -224,6 +497,7 @@ impl MeetingStore {
                 return Ok(cache.clone());
             }
             let tail = entries_locked(db, cache.through_entry, last)?;
+            drop(snapshot);
             // In-flight questions own immutable Arcs. Only copy the prefix when it is still shared.
             let cache = inner.reference_cache.as_mut().unwrap();
             let reference = std::sync::Arc::make_mut(cache);
@@ -232,11 +506,15 @@ impl MeetingStore {
             return Ok(cache.clone());
         }
         let entries = entries_locked(db, 0, last)?;
-        let reference = std::sync::Arc::new(crate::meeting_reference::MeetingReference::new(
+        let mut reference = crate::meeting_reference::MeetingReference::new(
             &metadata.id,
             &metadata.title,
             &entries,
-        ));
+        );
+        reference.through_entry = last;
+        let reference = std::sync::Arc::new(reference);
+        drop(snapshot);
+        inner.reference_version = version;
         inner.reference_cache = Some(reference.clone());
         Ok(reference)
     }
@@ -255,20 +533,27 @@ impl MeetingStore {
             inner: Mutex::new(Inner {
                 db: Some(db),
                 export_error: String::new(),
+                reference_version: -1,
                 reference_cache: None,
             }),
         })
     }
 
     pub fn create(root: &Path, title: &str) -> Result<Self> {
-        Self::create_session(root, title, false)
+        Self::create_session(root, title, false, false)
     }
 
     pub fn create_file(root: &Path, title: &str) -> Result<Self> {
-        Self::create_session(root, title, true)
+        Self::create_session(root, title, true, false)
     }
 
-    fn create_session(root: &Path, title: &str, file: bool) -> Result<Self> {
+    /// Opt in only while creating a new desktop recording or file transcript.
+    /// Opening an existing database never enables or migrates this capability.
+    pub fn create_with_edits(root: &Path, title: &str, file: bool) -> Result<Self> {
+        Self::create_session(root, title, file, true)
+    }
+
+    fn create_session(root: &Path, title: &str, file: bool, editable: bool) -> Result<Self> {
         let id = Uuid::new_v4().simple().to_string();
         let directory = root.join(format!(
             "{}-{}",
@@ -286,6 +571,9 @@ impl MeetingStore {
             let db = inner.db_mut()?;
             db.execute_batch(SCHEMA).map_err(db_error)?;
             let tx = db.transaction().map_err(db_error)?;
+            if editable {
+                tx.execute_batch(edits::SCHEMA).map_err(db_error)?;
+            }
             if file {
                 tx.execute_batch(
                     "ALTER TABLE meeting ADD COLUMN file_processed_ms INTEGER NOT NULL DEFAULT 0;
@@ -343,7 +631,35 @@ impl MeetingStore {
         end_seconds: f64,
         text: &str,
     ) -> Result<Option<TranscriptEntry>> {
-        self.append_chunk(source_key, start_seconds, end_seconds, text, None, None)
+        self.append_recognition(
+            source_key,
+            start_seconds,
+            end_seconds,
+            RecognizedText {
+                text,
+                original: None,
+                speaker: None,
+            },
+            None,
+        )
+    }
+
+    pub fn append_recognition<'a>(
+        &self,
+        source_key: &str,
+        start_seconds: f64,
+        end_seconds: f64,
+        text: impl Into<RecognitionTrace<'a>>,
+        processed_ms: Option<i64>,
+    ) -> Result<Option<TranscriptEntry>> {
+        self.append_chunk(
+            source_key,
+            start_seconds,
+            end_seconds,
+            text.into(),
+            processed_ms,
+            None,
+        )
     }
 
     /// The private source descriptor stays in SQLite, never in meeting exports.
@@ -422,6 +738,29 @@ impl MeetingStore {
         position: f64,
         eof: bool,
     ) -> Result<Option<TranscriptEntry>> {
+        self.commit_recognition_window(
+            index,
+            start,
+            end,
+            RecognizedText {
+                text,
+                original: None,
+                speaker: None,
+            },
+            position,
+            eof,
+        )
+    }
+
+    pub fn commit_recognition_window<'a>(
+        &self,
+        index: u64,
+        start: f64,
+        end: f64,
+        text: impl Into<RecognitionTrace<'a>>,
+        position: f64,
+        eof: bool,
+    ) -> Result<Option<TranscriptEntry>> {
         if !position.is_finite() || position <= 0. || (position - end).abs() > 0.000051 {
             return Err(invalid_cursor());
         }
@@ -429,7 +768,7 @@ impl MeetingStore {
             &format!("file:{index}"),
             start,
             end,
-            text,
+            text.into(),
             Some((position * 1000.).round() as i64),
             Some((index, position, eof)),
         )
@@ -456,7 +795,12 @@ impl MeetingStore {
             source_key,
             start_seconds,
             end_seconds,
-            text,
+            RecognizedText {
+                text,
+                original: None,
+                speaker: None,
+            }
+            .into(),
             Some(processed_ms),
             None,
         )
@@ -467,10 +811,11 @@ impl MeetingStore {
         source_key: &str,
         start_seconds: f64,
         end_seconds: f64,
-        text: &str,
+        trace: RecognitionTrace<'_>,
         processed_ms: Option<i64>,
         window: Option<(u64, f64, bool)>,
     ) -> Result<Option<TranscriptEntry>> {
+        let text = trace.result.text;
         if !start_seconds.is_finite()
             || !end_seconds.is_finite()
             || start_seconds < 0.0
@@ -483,7 +828,12 @@ impl MeetingStore {
             return Ok(None);
         }
         let mut inner = self.inner.lock();
-        let tx = inner.db_mut()?.transaction().map_err(db_error)?;
+        // No export may include the committed row before its incremental append.
+        let export_guard = crate::ownership::acquire(&self.directory.join(".lc-export.lock"));
+        let tx = inner
+            .db_mut()?
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(db_error)?;
         // The checkpoint and its transcript must become durable together.
         // Silent windows advance the checkpoint without adding a blank row.
         if let Some(processed) = processed_ms {
@@ -510,19 +860,13 @@ impl MeetingStore {
                 return Ok(None);
             }
         }
-        let inserted = tx
-            .execute(
-                "INSERT INTO transcript(source_key,start_seconds,end_seconds,text)
-             SELECT ?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM transcript WHERE source_key=?)",
-                params![source_key, start_seconds, end_seconds, text, source_key],
-            )
-            .map_err(db_error)?;
-        let id = tx.last_insert_rowid();
-        if inserted == 0 && window.is_some() {
+        let (inserted, id, label) =
+            Self::insert_recognition(&tx, source_key, start_seconds, end_seconds, text, trace)?;
+        if !inserted && window.is_some() {
             return Err(invalid_cursor());
         }
         tx.commit().map_err(db_error)?;
-        if inserted == 0 {
+        if !inserted {
             return Ok(None);
         }
         let entry = TranscriptEntry {
@@ -532,17 +876,75 @@ impl MeetingStore {
             end_seconds,
             text: text.into(),
         };
-        if !inner.export_error.is_empty() {
-            self.retry_export_locked(&mut inner, ALL_EXPORTS);
-        } else if append_text(
-            &self.directory.join("transcript.md"),
-            &format!("{}\n\n", entry.markdown()),
-        )
-        .is_err()
-        {
+        if export_guard.is_err() {
             inner.export_error = EXPORT_ERROR.into();
+        } else if !inner.export_error.is_empty() {
+            drop(export_guard);
+            self.retry_export_locked(&mut inner, ALL_EXPORTS);
+        } else if id == 1 {
+            drop(export_guard);
+            // A rename, edit or resume can regenerate the whole file between
+            // any two appends. Use the same paragraph spacing in both paths.
+            self.retry_export_locked(&mut inner, &["transcript.md"]);
+        } else {
+            let row = format!("\n{}\n", entry.markdown_with_speaker(label.as_deref()));
+            if append_text(&self.directory.join("transcript.md"), &row).is_err() {
+                inner.export_error = EXPORT_ERROR.into();
+            }
         }
         Ok(Some(entry))
+    }
+
+    /// Lazy side table. Reading an older meeting does not create or modify it.
+    pub fn corrections(&self) -> Result<Vec<TextCorrection>> {
+        let inner = self.inner.lock();
+        let db = inner.db()?;
+        let exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='transcript_original')",
+            [], |row| row.get(0)).map_err(db_error)?;
+        if !exists {
+            return Ok(Vec::new());
+        }
+        // Only select available local stages. Never change an old schema on read.
+        let (automatic, edits) = if edits::enabled(db)? {
+            (
+                "COALESCE(e.before_text,t.text)",
+                "LEFT JOIN transcript_edits e ON e.entry_id=t.id AND e.revision=1",
+            )
+        } else {
+            ("t.text", "")
+        };
+        let (initial, first) = if has_first_pass(db)? {
+            (
+                "f.text",
+                "LEFT JOIN transcript_first_pass f ON f.entry_id=t.id",
+            )
+        } else {
+            ("NULL", "")
+        };
+        let suggestion = if has_suggestions(db)? {
+            "(SELECT text FROM transcript_suggestion WHERE entry_id=t.id)"
+        } else {
+            "NULL"
+        };
+        let sql = format!(
+            "SELECT t.start_seconds,o.original,{automatic},{initial},{suggestion}
+             FROM transcript_original o JOIN transcript t ON t.id=o.entry_id
+             {edits} {first} ORDER BY o.entry_id"
+        );
+        let mut query = db.prepare(&sql).map_err(db_error)?;
+        query
+            .query_map([], |row| {
+                Ok(TextCorrection {
+                    start_seconds: row.get(0)?,
+                    original: row.get(1)?,
+                    text: row.get(2)?,
+                    unprompted: row.get(3)?,
+                    suggestion: row.get(4)?,
+                })
+            })
+            .map_err(db_error)?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(db_error)
     }
 
     pub fn entries(&self, after: i64, through: Option<i64>) -> Result<Vec<TranscriptEntry>> {
@@ -559,7 +961,7 @@ impl MeetingStore {
         let inner = self.inner.lock();
         let db = inner.db()?;
         let cursor = metadata_locked(db)?.summary_cursor;
-        let mut statement = db.prepare(ENTRIES).map_err(db_error)?;
+        let mut statement = db.prepare(segments::query(db)?).map_err(db_error)?;
         let rows = statement
             .query_map(params![cursor, through], transcript_row)
             .map_err(db_error)?;
@@ -612,14 +1014,14 @@ impl MeetingStore {
             return Err(MeetingError::request_failed("总结内容或范围为空"));
         };
         let mut inner = self.inner.lock();
-        let tx = inner.db_mut()?.transaction().map_err(db_error)?;
+        let tx = inner
+            .db_mut()?
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(db_error)?;
         let cursor = metadata_locked(&tx)?.summary_cursor;
-        let expected = entries_locked(&tx, cursor, last.id)?;
-        if expected
-            .iter()
-            .map(|entry| entry.id)
-            .ne(entries.iter().map(|entry| entry.id))
-        {
+        let end = cursor + entries.len() as i64;
+        let expected = entries_locked(&tx, cursor, end)?;
+        if expected.as_slice() != entries {
             return Err(MeetingError::request_failed("总结范围与当前进度不一致"));
         }
         finite_time(first.start_seconds)?;
@@ -628,10 +1030,10 @@ impl MeetingStore {
         tx.execute(
             "INSERT INTO summary(first_entry,last_entry,start_seconds,end_seconds,text,model,created_at)
              VALUES(?,?,?,?,?,?,?)",
-            params![first.id,last.id,first.start_seconds,last.end_seconds,text,model,created_at],
+            params![cursor + 1,end,first.start_seconds,last.end_seconds,text,model,created_at],
         ).map_err(db_error)?;
         let id = tx.last_insert_rowid();
-        tx.execute("UPDATE meeting SET summary_cursor=?", [last.id])
+        tx.execute("UPDATE meeting SET summary_cursor=?", [end])
             .map_err(db_error)?;
         tx.commit().map_err(db_error)?;
         let exports = if inner.export_error.is_empty() {
@@ -648,7 +1050,10 @@ impl MeetingStore {
 
     pub fn record_summary_error(&self, message: &str) -> Result<()> {
         let mut inner = self.inner.lock();
-        let tx = inner.db_mut()?.transaction().map_err(db_error)?;
+        let tx = inner
+            .db_mut()?
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(db_error)?;
         tx.execute(
             "INSERT INTO summary_error(message,created_at) VALUES(?,?)",
             params![message, utc_now()],
@@ -678,7 +1083,10 @@ impl MeetingStore {
 
     pub fn set_status(&self, status: &str, ended: bool) -> Result<()> {
         let mut inner = self.inner.lock();
-        let tx = inner.db_mut()?.transaction().map_err(db_error)?;
+        let tx = inner
+            .db_mut()?
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(db_error)?;
         tx.execute(
             "UPDATE meeting SET status=?, ended_at=COALESCE(?,ended_at)",
             params![status, ended.then(utc_now)],
@@ -695,7 +1103,10 @@ impl MeetingStore {
             return Err(MeetingError::request_failed("会议名称须为非空单行文字"));
         }
         let mut inner = self.inner.lock();
-        let tx = inner.db_mut()?.transaction().map_err(db_error)?;
+        let tx = inner
+            .db_mut()?
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(db_error)?;
         tx.execute("UPDATE meeting SET title=?", [title])
             .map_err(db_error)?;
         tx.commit().map_err(db_error)?;
@@ -707,7 +1118,7 @@ impl MeetingStore {
         if !matches!(kind, "all" | "transcript" | "summaries") {
             return Err(MeetingError::request_failed("不支持的会议内容类型"));
         }
-        content_locked(self.inner.lock().db()?, kind)
+        content_locked(self.inner.lock().db()?, kind, true)
     }
 
     pub fn context_snapshot(&self) -> Result<MeetingContextSnapshot> {
@@ -716,7 +1127,7 @@ impl MeetingStore {
         Ok(MeetingContextSnapshot {
             meeting_id: metadata_locked(db)?.id,
             through_entry: last_entry_locked(db)?,
-            content: content_locked(db, "all")?,
+            content: content_locked(db, "all", false)?,
         })
     }
 
@@ -733,13 +1144,24 @@ impl MeetingStore {
         &self,
     ) -> Result<(MeetingMetadata, Vec<TranscriptEntry>, Vec<MeetingSummary>)> {
         let mut inner = self.inner.lock();
-        let db = inner.db()?;
+        let export_guard = crate::ownership::acquire(&self.directory.join(".lc-export.lock"));
+        let view = inner.db()?.unchecked_transaction().map_err(db_error)?;
+        let db = &view;
         let meta = metadata_locked(db)?;
         let entries = entries_locked(db, 0, last_entry_locked(db)?)?;
         let summaries = summaries_locked(db)?;
-        let ok = self
-            .write_rows(&meta, Some(&entries), Some(&summaries), ALL_EXPORTS, true)
-            .is_ok();
+        let ok = export_guard.is_ok()
+            && self
+                .write_rows(
+                    db,
+                    &meta,
+                    Some(&entries),
+                    Some(&summaries),
+                    ALL_EXPORTS,
+                    true,
+                )
+                .is_ok();
+        drop(view);
         inner.export_error = if ok {
             String::new()
         } else {
@@ -763,7 +1185,10 @@ impl MeetingStore {
     }
 
     fn write_exports_locked(&self, inner: &Inner, names: &[&str]) -> Result<()> {
-        let db = inner.db()?;
+        let _owner =
+            crate::ownership::acquire(&self.directory.join(".lc-export.lock")).map_err(io_error)?;
+        let view = inner.db()?.unchecked_transaction().map_err(db_error)?;
+        let db = &view;
         let meta = metadata_locked(db)?;
         let entries = names
             .contains(&"transcript.md")
@@ -774,6 +1199,7 @@ impl MeetingStore {
             .then(|| summaries_locked(db))
             .transpose()?;
         self.write_rows(
+            db,
             &meta,
             entries.as_deref(),
             summaries.as_deref(),
@@ -784,6 +1210,7 @@ impl MeetingStore {
 
     fn write_rows(
         &self,
+        db: &Connection,
         meta: &MeetingMetadata,
         entries: Option<&[TranscriptEntry]>,
         summaries: Option<&[MeetingSummary]>,
@@ -792,8 +1219,10 @@ impl MeetingStore {
     ) -> Result<()> {
         for name in names {
             let rendered = match *name {
-                "transcript.md" => render_content(meta, entries, None),
-                "summaries.md" => render_content(meta, None, summaries),
+                "transcript.md" => {
+                    render_content(meta, entries, None, Speakers::read(db)?.as_ref())
+                }
+                "summaries.md" => render_content(meta, None, summaries, None),
                 _ => {
                     let value = serde_json::to_value(&meta)
                         .map_err(|error| MeetingError::request_failed(error.to_string()))?;
@@ -875,6 +1304,13 @@ fn metadata_locked(db: &Connection) -> Result<MeetingMetadata> {
 }
 
 fn last_entry_locked(db: &Connection) -> Result<i64> {
+    if segments::enabled(db)? {
+        return db
+            .query_row("SELECT COUNT(*) FROM transcript_order", [], |row| {
+                row.get(0)
+            })
+            .map_err(db_error);
+    }
     db.query_row("SELECT COALESCE(MAX(id),0) FROM transcript", [], |row| {
         row.get(0)
     })
@@ -911,7 +1347,7 @@ fn transcript_row(row: &Row<'_>) -> rusqlite::Result<TranscriptEntry> {
 }
 
 fn entries_locked(db: &Connection, after: i64, through: i64) -> Result<Vec<TranscriptEntry>> {
-    let mut statement = db.prepare(ENTRIES).map_err(db_error)?;
+    let mut statement = db.prepare(segments::query(db)?).map_err(db_error)?;
     statement
         .query_map(params![after, through], transcript_row)
         .map_err(db_error)?
@@ -943,7 +1379,7 @@ fn summaries_locked(db: &Connection) -> Result<Vec<MeetingSummary>> {
         .map_err(db_error)
 }
 
-fn content_locked(db: &Connection, kind: &str) -> Result<String> {
+fn content_locked(db: &Connection, kind: &str, labels: bool) -> Result<String> {
     let meta = metadata_locked(db)?;
     let entries = matches!(kind, "all" | "transcript")
         .then(|| entries_locked(db, 0, last_entry_locked(db)?))
@@ -951,10 +1387,16 @@ fn content_locked(db: &Connection, kind: &str) -> Result<String> {
     let summaries = matches!(kind, "all" | "summaries")
         .then(|| summaries_locked(db))
         .transpose()?;
+    let speakers = if labels && entries.is_some() {
+        Speakers::read(db)?
+    } else {
+        None
+    };
     Ok(render_content(
         &meta,
         entries.as_deref(),
         summaries.as_deref(),
+        speakers.as_ref(),
     ))
 }
 
@@ -962,12 +1404,13 @@ fn render_content(
     meta: &MeetingMetadata,
     entries: Option<&[TranscriptEntry]>,
     summaries: Option<&[MeetingSummary]>,
+    speakers: Option<&Speakers>,
 ) -> String {
     let mut parts = vec![format!("# {}\n\n开始时间：{}", meta.title, meta.started_at)];
     if let Some(entries) = entries {
         let rendered = entries
             .iter()
-            .map(TranscriptEntry::markdown)
+            .map(|entry| speakers.map_or_else(|| entry.markdown(), |state| state.render(entry)))
             .collect::<Vec<_>>();
         parts.push(format!("## 会议转写\n\n{}", rendered.join("\n\n")));
     }
@@ -1124,6 +1567,98 @@ fn list_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_transcript_matches_full_export_after_appends_rename_and_resume() {
+        let root = std::env::temp_dir().join(format!("lc-append-{}", Uuid::new_v4()));
+        let check = |store: &MeetingStore| {
+            let disk = fs::read_to_string(store.directory().join("transcript.md")).unwrap();
+            assert_eq!(disk, disk_text(&store.content("transcript").unwrap()));
+        };
+        let live = MeetingStore::create(&root, "合成会议").unwrap();
+        live.append("a", 0., 1., "第一句").unwrap();
+        check(&live);
+        live.append("b", 1., 2., "第二句").unwrap();
+        check(&live);
+        live.rename("改名").unwrap();
+        live.append("c", 2., 3., "第三句").unwrap();
+        check(&live);
+        live.close().unwrap();
+
+        let file = MeetingStore::create_file(&root, "合成文件").unwrap();
+        file.bind_file("synthetic", Some(2000)).unwrap();
+        file.commit_file_window(0, 0., 1., "暂停前", 1., false)
+            .unwrap();
+        file.set_status("stopped", true).unwrap();
+        file.begin_resume(1, "synthetic").unwrap();
+        file.commit_file_window(1, 1., 2., "续写后", 2., true)
+            .unwrap();
+        check(&file);
+        file.close().unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn summary_waits_for_an_independent_writer_before_reading_the_cursor() {
+        let root = std::env::temp_dir().join(format!("lc-summary-{}", Uuid::new_v4()));
+        let store = MeetingStore::create(&root, "合成会议").unwrap();
+        let entry = store.append("a", 0., 1., "摘要输入").unwrap().unwrap();
+        let writer = Connection::open(store.directory().join(DATABASE)).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        std::thread::scope(|scope| {
+            let (started, wait) = std::sync::mpsc::channel();
+            let target = &store;
+            let saving = scope.spawn(move || {
+                started.send(()).unwrap();
+                target.save_summary(&[entry], "合成总结", "fixture")
+            });
+            wait.recv_timeout(Duration::from_secs(2)).unwrap();
+            std::thread::sleep(Duration::from_millis(60));
+            writer.execute_batch("COMMIT").unwrap();
+            saving.join().unwrap().unwrap();
+        });
+        assert_eq!(store.metadata().unwrap().summary_cursor, 1);
+        drop(writer);
+        store.close().unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn listing_recovers_an_uncheckpointed_meeting_without_allowing_edits() {
+        let root = std::env::temp_dir().join(format!("lc-wal-{}", Uuid::new_v4()));
+        let original = MeetingStore::create(&root.join("original"), "原名").unwrap();
+        let restored = root.join("restored");
+        let copy = restored.join("interrupted");
+        fs::create_dir_all(&copy).unwrap();
+        {
+            let inner = original.inner.lock();
+            let db = inner.db().unwrap();
+            db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA wal_autocheckpoint=0;")
+                .unwrap();
+            db.execute("UPDATE meeting SET title='已提交'", []).unwrap();
+            // Snapshot only the database and its live WAL, with no shared index.
+            for file in [DATABASE, "meeting.sqlite3-wal"] {
+                assert!(fs::copy(original.directory().join(file), copy.join(file)).unwrap() > 0);
+            }
+        }
+        original.close().unwrap();
+        let list = list_meetings(&restored).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].title, "已提交");
+        let reader = read_database(&copy).unwrap();
+        assert!(
+            reader
+                .execute("UPDATE meeting SET title='不应写入'", [])
+                .is_err()
+        );
+        drop(reader);
+        let target = crate::deletion::meeting_for_deletion(&restored, &copy).unwrap();
+        assert_eq!(target.title, "已提交");
+        let reopened = MeetingStore::open(&copy).unwrap();
+        assert_eq!(reopened.metadata().unwrap().title, "已提交");
+        reopened.close().unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn python_ddl_and_connection_pragmas() {

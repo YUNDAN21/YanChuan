@@ -57,6 +57,7 @@ fn allowed(package: &str) -> Option<Dependencies> {
                 "windows-sys",
             ],
         ),
+        "lc-voice" => (&[], &["serde"]),
         "lc-service" => (
             &[
                 "lc-asr-core",
@@ -72,6 +73,7 @@ fn allowed(package: &str) -> Option<Dependencies> {
                 "lc-capture-wasapi",
                 "lc-meetings",
                 "lc-translation",
+                "lc-voice",
                 "lc-pycompat",
             ],
             &[
@@ -82,6 +84,8 @@ fn allowed(package: &str) -> Option<Dependencies> {
                 "crossbeam-channel",
                 "uuid",
                 "chrono",
+                "rusqlite",
+                "windows",
                 "windows-sys",
             ],
         ),
@@ -119,7 +123,8 @@ const DESKTOP: &[&str] = &["lc-meetings", "lc-translation", "lc-service", "lc-ba
 const POLICIES: &[&str] = &["lc-asr-segment", "lc-asr-pipeline", "lc-capture"];
 
 fn forbidden(source: &str, target: &str, direct: bool) -> bool {
-    (DETECTORS.contains(&source) && DETECTORS.contains(&target))
+    source == "lc-voice"
+        || (DETECTORS.contains(&source) && DETECTORS.contains(&target))
         || (POLICIES.contains(&source) && MODELS.contains(&target))
         || (MODELS.contains(&source) && POLICIES.contains(&target))
         || (source.starts_with("lc-asr-")
@@ -191,7 +196,7 @@ fn normal_dependencies_follow_workspace_contract() {
         .iter()
         .map(|&id| (packages[id]["name"].as_str().unwrap(), id))
         .collect();
-    assert_eq!(names.len(), 19, "workspace crate inventory");
+    assert_eq!(names.len(), 20, "workspace crate inventory");
 
     let mut findings = BTreeSet::new();
     let mut graph: InternalGraph<'_> = names.keys().map(|&name| (name, BTreeSet::new())).collect();
@@ -260,4 +265,13 @@ fn normal_dependencies_follow_workspace_contract() {
         "dependency contract violations:\n{}",
         findings.into_iter().collect::<Vec<_>>().join("\n"),
     );
+}
+
+#[test]
+fn voice_is_composed_only_by_outer_layers() {
+    let voice = allowed("lc-voice").unwrap();
+    assert!(voice.internal.is_empty());
+    assert!(forbidden("lc-voice", "lc-service", true));
+    assert!(allowed("lc-service").unwrap().internal.contains(&"lc-voice"));
+    assert!(!allowed("lc-asr-core").unwrap().internal.contains(&"lc-voice"));
 }

@@ -37,6 +37,20 @@ class Backend:
         return Process(self, root)
 
 
+def common_hello(frame, backend):
+    """Check implementation-specific capabilities before comparing common fields."""
+    result = frame.get("result")
+    if not isinstance(result, dict):
+        raise CheckError("hello 缺少对象结果")
+    if backend == "Rust":
+        if result.get("speakers") is not True:
+            raise CheckError("Rust hello 缺少 speakers=true")
+        return {**frame, "result": {key: val for key, val in result.items() if key != "speakers"}}
+    if "speakers" in result:
+        raise CheckError("Python hello 返回未声明的 speakers 能力")
+    return frame
+
+
 class Process:
     def __init__(self, backend, root):
         self.backend = backend
@@ -47,6 +61,7 @@ class Process:
         self.sequence = 0
         self.secrets = set()
         self.eof_request = None
+        self.hello_ids = []
 
     def __enter__(self):
         self.stderr = TemporaryFile()
@@ -109,7 +124,12 @@ class Process:
             self.sequence += 1
             if type(frame.get("seq")) is not int or frame["seq"] != self.sequence:
                 raise CheckError(f"{self.backend.name} 事件序号应为 {self.sequence}")
-        self.frames.append(frame)
+        common = frame
+        if frame["type"] == "response" and frame.get("id") in self.hello_ids:
+            self.hello_ids.remove(frame.get("id"))
+            if "error" not in frame:
+                common = common_hello(frame, self.backend.name)
+        self.frames.append(common)
         return frame
 
     def submit(self, raw):
@@ -119,6 +139,8 @@ class Process:
         except ValueError:
             request = None
         self.track_keys(request)
+        if isinstance(request, dict) and request.get("method") == "hello":
+            self.hello_ids.append(request.get("id"))
         try:
             self.proc.stdin.write((raw + "\n").encode("utf-8"))
             self.proc.stdin.flush()

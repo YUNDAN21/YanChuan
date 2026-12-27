@@ -20,6 +20,34 @@ class Translator:
         return f"{target}:{text}"
 
 
+def test_same_text_language_revision_aba_drops_stale_response():
+    entered, release = threading.Event(), threading.Event()
+    results = []
+
+    class Slow(Translator):
+        def translate(self, text, source, target):
+            self.calls.append(source)
+            entered.set()
+            release.wait(3)
+            return str(len(self.calls))
+
+    translator = Slow()
+    worker = TranslationWorker(translator, on_update=results.append)
+    try:
+        worker.submit(TranslationUnit("key", "text", 0, "en"))
+        assert entered.wait(2)
+        for lang in ["ja", "en"]:
+            worker.submit(TranslationUnit("key", "text", 0, lang))
+        release.set()
+        wait(lambda: len(results) == 1)
+        assert results[0].text == "2"
+        worker.submit(TranslationUnit("key", "text", 0, "ja"))
+        wait(lambda: len(results) == 2)
+        assert results[-1].source_language == "ja"
+    finally:
+        worker.close()
+
+
 def test_partial_coalescing_cache_and_confirmation_reuse():
     translator, results = Translator(), []
     worker = TranslationWorker(translator, on_update=results.append, debounce_seconds=0.1)
@@ -128,3 +156,58 @@ def test_retired_pending_request_cannot_publish():
     finally:
         release.set()
         worker.close()
+
+
+def test_empty_error_can_retry_identical_unit_and_is_never_cached():
+    class Flaky(Translator):
+        def translate(self, text, source, target):
+            self.calls.append(text)
+            if len(self.calls) == 1:
+                raise TimeoutError()
+            return "ok"
+
+    provider = Flaky()
+    results = []
+    worker = TranslationWorker(provider, on_update=results.append)
+    try:
+        item = TranslationUnit("key", "body", 0)
+        worker.submit(item)
+        wait(lambda: len(results) == 1)
+        assert results[0].state == "error" and results[0].error
+        worker.submit(item)
+        wait(lambda: len(results) == 2)
+        assert results[-1].text == "ok"
+    finally:
+        worker.close()
+
+
+def test_skipped_retry_and_close_interrupt():
+    entered, release = threading.Event(), threading.Event()
+    results = []
+
+    class Blocking:
+        def translate_cancellable(self, text, source, target, cancelled):
+            if text == "first":
+                entered.set()
+                assert release.wait(3)
+            if text == "last":
+                entered.set()
+                assert cancelled.wait(3)
+            return text
+
+    worker = TranslationWorker(Blocking(), queue_limit=1, on_update=results.append)
+    worker.submit(TranslationUnit("a", "first", 0))
+    assert entered.wait(2)
+    item = TranslationUnit("b", "retry", 1)
+    worker.submit(item)
+    worker.submit(TranslationUnit("c", "next", 2))
+    assert results[0].state == "skipped"
+    release.set()
+    wait(lambda: any(r.key == "c" for r in results))
+    worker.submit(item)
+    wait(lambda: any(r.key == "b" and r.state == "ready" for r in results))
+    entered.clear()
+    worker.submit(TranslationUnit("d", "last", 3))
+    assert entered.wait(2)
+    worker.close()
+    assert not worker._thread.is_alive() and not any(r.key == "d" for r in results)

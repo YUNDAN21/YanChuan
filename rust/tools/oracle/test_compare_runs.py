@@ -22,6 +22,7 @@ META = {
     "appended_silence_samples": 2,
     "packet_samples": 1600,
     "python": "3.12.14",
+    "pcm_source": "recorded",
     "numpy": "2.5.4",
     "onnxruntime": "1.31.1",
     "crispasr_version": "0.8.45",
@@ -434,3 +435,60 @@ def test_legacy_rate_default_does_not_hide_missing_rust_meta(runs):
     assert compare(*runs(metas=(META, other)))["exact_match"]
     other.pop("sample_rate")
     assert "sample_rate" in rejected(runs(metas=(META, other)), "meta")["reason"]
+
+
+def test_same_path_and_unattributed_pcm(runs):
+    from compare_runs import load_pcm
+    paths = runs()
+    with pytest.raises(ValueError, match="itself"):
+        compare(paths[0], paths[0])
+    np.ones(6, dtype="<f4").tofile(paths[0].with_suffix(".f32"))
+    historical = {k:v for k,v in META.items() if k != "pcm_source"}
+    assert load_pcm(paths[0], historical, None) is None
+
+
+def test_matrix_reuse_checks_identity_body_and_actual_pcm(tmp_path):
+    from compare_runs import load_pcm
+    from run_case import Trace
+    from run_matrix import run_result
+    path = tmp_path / "sample.v2.jsonl"
+    path.write_text(json.dumps(END))
+    assert run_result(path, False)[0] != "passed"
+    trace = Trace.__new__(Trace)
+    trace.destination = path
+    trace.meta = dict(META)
+    trace.records = [{"kind":"vad", "frame":0, "p":0.5}, END]
+    for sample in (0.1, 0.2):
+        trace.pcm = [np.full(6, sample, dtype="<f4")]
+        trace.save()
+        assert run_result(path, False, {"device":"cpu"})[0] == "passed"
+        assert run_result(path, False, {"device":"vulkan"})[0] == "wrong_scenario"
+        np.testing.assert_array_equal(load_pcm(path, trace.meta, None), trace.pcm[0])
+    trace.records = [{"kind": "vad"}, END]
+    trace.save()
+    assert run_result(path, False)[0] == "invalid_record"
+    trace.records = [
+        {"kind": "vad", "frame": 0, "p": 0.5},
+        {"kind": "endpoint", "probe": 0, "frame": 0, "p": 0.6}, END,
+    ]
+    trace.save()
+    assert run_result(path, False)[0] != "passed"
+    trace.feature(0, np.zeros((1, 80, 800), dtype=np.float32))
+    assert run_result(path, False)[0] == "passed"
+    trace.records = [{"kind":"end","ok":False,"error_code":"audio_too_short"}]
+    trace.save()
+    assert run_result(path, True)[0] == "expected_error"
+    path.with_suffix(".jsonl.tmp").write_text("pending", "utf-8")
+    assert run_result(path, True)[0] == "incomplete_record"
+    with pytest.raises(ValueError, match="incomplete"):
+        compare(path, path)
+
+
+def test_generation_budget_excludes_independently_generated_inputs(tmp_path, monkeypatch):
+    import make_fixtures
+    for name in ("fixtures", "text", "synthetic"):
+        folder = tmp_path / name
+        folder.mkdir()
+        (folder / "fixture").write_bytes(b"123")
+        monkeypatch.setattr(make_fixtures, name.upper(), folder, raising=False)
+    assert make_fixtures.generated_bytes() == 6

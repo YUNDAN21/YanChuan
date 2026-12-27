@@ -4,6 +4,7 @@ mod diagnostics;
 mod metrics;
 mod options;
 mod platform;
+mod playback;
 mod system;
 use bridge::Bridge;
 use metrics::Metrics;
@@ -28,10 +29,12 @@ struct AppState {
     bridge: Arc<Bridge>,
     options: Options,
     metrics: Metrics,
+    editor_ready: AtomicBool,
     exiting: AtomicBool,
     finished: AtomicBool,
     close_to_tray: AtomicBool,
     caption: Mutex<caption::CaptionFeed>,
+    caption_session: tokio::sync::Mutex<()>,
     theme: Mutex<String>,
     caption_presentation: Mutex<Value>,
     accent: Value,
@@ -176,6 +179,12 @@ fn quit(app: tauri::AppHandle) {
     if app.state::<AppState>().exiting.load(Ordering::SeqCst) {
         return;
     }
+    if !app.state::<AppState>().editor_ready.load(Ordering::SeqCst) {
+        tauri::async_runtime::spawn(async move {
+            let _ = finish_exit(app).await;
+        });
+        return;
+    }
     restore(&app);
     if app.emit_to("main", "exit-requested", ()).is_err() {
         app.state::<AppState>().bridge.inbox.push(json!({
@@ -245,6 +254,11 @@ const BACKEND_METHODS: &[&str] = &[
     "meetings.open",
     "meetings.rename",
     "models.cancel",
+    "lexicon.get",
+    "lexicon.book",
+    "lexicon.saveBook",
+    "lexicon.review",
+    "lexicon.save",
     "models.configure",
     "models.download",
     "models.list",
@@ -257,6 +271,7 @@ const BACKEND_METHODS: &[&str] = &[
     "notes.groups",
     "notes.list",
     "notes.meeting_group",
+    "notes.tree",
     "notes.update",
     "profiles.agent_catalog",
     "profiles.models",
@@ -268,6 +283,21 @@ const BACKEND_METHODS: &[&str] = &[
     "session.start",
     "session.stop",
     "snapshot",
+    "transcript.review",
+    "transcript.edit",
+    "transcript.segments",
+    "speakers.update",
+    "speakers.correct",
+    "speakers.analyze",
+    "speakers.cancel",
+    "voiceprints.list",
+    "voiceprints.configure",
+    "voiceprints.download",
+    "voiceprints.enroll",
+    "voiceprints.clip",
+    "voiceprints.undo",
+    "voiceprints.rename",
+    "voiceprints.forget",
     "subtitle.split",
     "summary.request",
     "templates.defaults",
@@ -304,6 +334,17 @@ async fn backend_call(
     params: Value,
 ) -> Result<Value, String> {
     validate_backend_call(window.label(), &method, &params)?;
+    // Serialize standalone starts with both close paths, even before the
+    // corresponding caption-state projection has reached the webview.
+    let _caption_session = if method == "session.start" && window.label() == "captions" {
+        let guard = state.caption_session.lock().await;
+        if !state.caption.lock().unwrap().visible {
+            return Err("字幕窗口已关闭。".into());
+        }
+        Some(guard)
+    } else {
+        None
+    };
     let close_to_tray = (method == "window.configure")
         .then(|| params["close_to_tray"].as_bool())
         .flatten();
@@ -315,9 +356,12 @@ async fn backend_call(
     Ok(result)
 }
 #[tauri::command]
-fn backend_subscribe(window: WebviewWindow, state: State<'_, AppState>) -> Result<Value, String> {
+async fn backend_subscribe(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
     require_main(window.label())?;
-    Ok(state.bridge.inbox.subscribe())
+    state.bridge.subscribe().await
 }
 #[tauri::command]
 fn startup_info(
@@ -327,7 +371,7 @@ fn startup_info(
 ) -> Result<Value, String> {
     require_app_window(window.label())?;
     Ok(
-        json!({"theme":state.theme.lock().unwrap().clone(),"verify_startup":state.options.startup,"verify_exit":state.options.exit,"verify_pcm":state.options.launch.pcm,"scene":state.options.scene,"accent":state.accent,"version":app.package_info().version.to_string()}),
+        json!({"theme":state.theme.lock().unwrap().clone(),"supports_file_resume":!state.options.launch.is_python,"verify_startup":state.options.startup,"verify_exit":state.options.exit,"verify_pcm":state.options.launch.pcm,"scene":state.options.scene,"accent":state.accent,"version":app.package_info().version.to_string()}),
     )
 }
 #[tauri::command]
@@ -337,6 +381,9 @@ fn startup_stage(
     name: String,
 ) -> Result<(), String> {
     require_app_window(window.label())?;
+    if name == "editor_ready" && window.label() == "main" {
+        state.editor_ready.store(true, Ordering::SeqCst);
+    }
     if [
         "window_activated",
         "meetings_ready",
@@ -376,6 +423,7 @@ async fn captions_open(
     state: State<'_, AppState>,
 ) -> Result<(), String> {
     require_main(window.label())?;
+    let _guard = state.caption_session.lock().await;
     if let Some(window) = app.get_webview_window("captions") {
         platform::memory_target(&window, false);
         window
@@ -425,16 +473,33 @@ async fn captions_close(
     hide_captions(&app, &state).await
 }
 async fn hide_captions(app: &tauri::AppHandle, state: &AppState) -> Result<(), String> {
+    let _guard = match caption::begin_close(
+        &state.caption_session,
+        &state.caption,
+        |method, params| state.bridge.call(method, params),
+        state.bridge.backend_exited(),
+    )
+    .await
+    {
+        Ok(Some(guard)) => guard,
+        Ok(None) => return Ok(()),
+        Err(error) => {
+            let _ = app.emit_to("captions", "caption-close-error", &error);
+            return Err(error);
+        }
+    };
     if let Some(window) = app.get_webview_window("captions") {
         platform::memory_target(&window, true);
         window.hide().map_err(|e| e.to_string())?;
     }
     let visibility = state.caption.lock().unwrap().transition(false);
     let _ = app.emit_to("main", "caption-visibility", visibility);
-    state
-        .bridge
-        .call("captions.watch", json!({"enabled":false}))
-        .await?;
+    if !state.bridge.backend_exited().await {
+        state
+            .bridge
+            .call("captions.watch", json!({"enabled":false}))
+            .await?;
+    }
     Ok(())
 }
 #[tauri::command]
@@ -521,9 +586,28 @@ fn captions_state(
     Ok(state.caption.lock().unwrap().current.clone())
 }
 #[tauri::command]
-fn captions_resize(window: tauri::WebviewWindow, expanded: bool) -> Result<(), String> {
+fn captions_resize(
+    window: tauri::WebviewWindow,
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    expanded: bool,
+    history: Option<bool>,
+    epoch: Option<u64>,
+) -> Result<(), String> {
     if window.label() != "captions" {
         return Err(WINDOW_DENIED.into());
+    }
+    if let (Some(history), Some(epoch)) = (history, epoch) {
+        let mut feed = state.caption.lock().unwrap();
+        if !feed.visible || feed.epoch != epoch {
+            return Ok(());
+        }
+        if feed.history != history {
+            feed.history = history;
+            feed.view += 1;
+            app.emit_to("main", "caption-visibility", feed.visibility())
+                .map_err(|e| e.to_string())?;
+        }
     }
     let width = window
         .inner_size()
@@ -576,8 +660,22 @@ fn verification_report(
     Ok(())
 }
 #[tauri::command]
+fn hide_to_tray(window: WebviewWindow, app: tauri::AppHandle) -> Result<(), String> {
+    require_main(window.label())?;
+    let tray = app
+        .tray_by_id("main-tray")
+        .ok_or("托盘不可用，请保持窗口打开。")?;
+    tray.set_visible(true).map_err(|e| e.to_string())?;
+    window.hide().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn app_exit(window: WebviewWindow, app: tauri::AppHandle) -> Result<(), String> {
     require_main(window.label())?;
+    finish_exit(app).await
+}
+
+async fn finish_exit(app: tauri::AppHandle) -> Result<(), String> {
     let state = app.state::<AppState>();
     if state.exiting.swap(true, Ordering::SeqCst) {
         return Ok(());
@@ -621,10 +719,12 @@ pub fn run() {
         bridge: bridge.clone(),
         options: options.clone(),
         metrics,
+        editor_ready: AtomicBool::new(false),
         exiting: AtomicBool::new(false),
         finished: AtomicBool::new(false),
         close_to_tray: AtomicBool::new(false),
         caption: Mutex::default(),
+        caption_session: tokio::sync::Mutex::default(),
         theme: Mutex::new(cached_theme(&options.launch.data)),
         caption_presentation: Mutex::new(json!({})),
         accent: platform::accent_colors().unwrap_or_else(|error| {
@@ -634,7 +734,7 @@ pub fn run() {
         _instance_lock: instance_lock,
     };
     let shutdown_bridge = bridge.clone();
-    let app = tauri::Builder::default()
+    let app = playback::register(tauri::Builder::default())
         .manage(state)
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
@@ -657,7 +757,10 @@ pub fn run() {
             captions_presentation,
             verification_report,
             app_exit,
+            hide_to_tray,
             system::recording_open,
+            system::lexicon_export,
+            system::export_text,
             system::clipboard_write,
             system::verification_clipboard,
             system::open_directory,
@@ -759,22 +862,9 @@ pub fn run() {
                 }
                 api.prevent_close();
                 if window.label() == "captions" {
-                    // Capture the displayed session before any asynchronous hide/watch work.
-                    let session = {
-                        let feed = state.caption.lock().unwrap();
-                        let caption = &feed.current;
-                        (caption["active"] == true && caption["mode"] == "captions")
-                            .then(|| caption["session_id"].clone())
-                    };
                     let handle = window.app_handle().clone();
                     tauri::async_runtime::spawn(async move {
                         let state = handle.state::<AppState>();
-                        if let Some(id) = session {
-                            let _ = state
-                                .bridge
-                                .call("session.stop", json!({"session_id": id}))
-                                .await;
-                        }
                         let _ = hide_captions(&handle, &state).await;
                     });
                 } else if !state.options.verifying() && state.close_to_tray.load(Ordering::SeqCst) {
@@ -885,7 +975,43 @@ mod tests {
 
     #[test]
     fn main_accepts_recording_preview_and_rejects_internal_methods() {
-        for method in ["recordings.preview", "configuration.get", "meetings.delete"] {
+        let client = include_str!("../../src/protocol/client.ts");
+        let methods = client
+            .split_once("export interface BackendMethods {")
+            .unwrap()
+            .1
+            .split_once("\n}")
+            .unwrap()
+            .0;
+        let declared: Vec<_> = methods
+            .lines()
+            .filter_map(|line| {
+                line.split_once(": Method<")
+                    .map(|(key, _)| key.trim().trim_matches('\''))
+            })
+            .collect();
+        assert_eq!(declared.len(), BACKEND_METHODS.len());
+        for method in declared {
+            assert!(
+                validate_backend_call("main", method, &json!({})).is_ok(),
+                "{method}"
+            );
+        }
+        for method in [
+            "notes.tree",
+            "recordings.preview",
+            "configuration.get",
+            "meetings.delete",
+            "lexicon.get",
+            "lexicon.book",
+            "lexicon.saveBook",
+            "lexicon.save",
+            "lexicon.review",
+            "transcript.review",
+            "transcript.edit",
+            "transcript.segments",
+            "speakers.update",
+        ] {
             assert!(validate_backend_call("main", method, &json!({})).is_ok());
         }
         for method in ["shutdown", "hello", ""] {

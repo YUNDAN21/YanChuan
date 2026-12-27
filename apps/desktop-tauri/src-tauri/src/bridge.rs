@@ -26,6 +26,7 @@ pub fn timeout_for(method: &str) -> Duration {
         | "profiles.models"
         | "profiles.agent_version"
         | "profiles.agent_catalog" => 120,
+        "recordings.read" => 300,
         _ => 60,
     })
 }
@@ -36,6 +37,7 @@ struct InboxState {
     queue: VecDeque<Value>,
     sequence: u64,
     subscribed: bool,
+    delivery_failed: bool,
     hello: Option<Value>,
     connected: bool,
     sink: Option<EventSink>,
@@ -56,6 +58,10 @@ impl Inbox {
                 return;
             }
             state.subscribed = false;
+            state.delivery_failed = true;
+        }
+        if state.queue.len() >= 2048 {
+            state.queue.pop_front();
         }
         state.queue.push_back(value);
     }
@@ -69,10 +75,51 @@ impl Inbox {
     }
     fn connected(&self, hello: Value) {
         let mut state = self.0.lock().unwrap();
+        if state.delivery_failed {
+            state.subscribed = true;
+            state.delivery_failed = false;
+            state.queue.clear();
+        }
         state.hello = Some(hello.clone());
         state.connected = true;
         Self::deliver(&mut state, json!({"type":"connected", "hello":hello}));
     }
+    // Pause delivery before sending hello. The reader can advance past the reply
+    // before the request task wakes up, so publish the snapshot and replay under
+    // the same lock, with new bridge sequence numbers.
+    fn pause_delivery(&self) -> (bool, u64) {
+        let mut state = self.0.lock().unwrap();
+        let listening = state.subscribed || state.delivery_failed;
+        state.subscribed = false;
+        state.delivery_failed = false;
+        state.queue.clear();
+        (listening, state.sequence)
+    }
+
+    fn resume_delivery(&self, listening: bool, start: u64, hello: Option<&Value>) -> bool {
+        let mut state = self.0.lock().unwrap();
+        if hello.is_some() && state.connected && state.sequence - start > state.queue.len() as u64 {
+            return false; // Overflow during hello. Take a newer snapshot.
+        }
+        let events = std::mem::take(&mut state.queue);
+        state.subscribed = listening;
+        let mut through = None;
+        if let Some(value) = hello.filter(|_| state.connected) {
+            through = value["snapshot"]["sequence"].as_u64();
+            state.hello = Some(value.clone());
+            Self::deliver(&mut state, json!({"type":"connected", "hello":value}));
+        }
+        for event in events {
+            if let (Some(seq), Some(limit)) = (event["data"]["seq"].as_u64(), through)
+                && seq <= limit
+            {
+                continue;
+            }
+            Self::deliver(&mut state, event);
+        }
+        true
+    }
+
     pub fn disconnected(&self, message: &str) {
         let mut state = self.0.lock().unwrap();
         state.connected = false;
@@ -82,10 +129,35 @@ impl Inbox {
             json!({"type":"disconnected", "message":message}),
         );
     }
+    async fn refresh_snapshot(
+        &self,
+        hello: impl std::future::Future<Output = Reply>,
+    ) -> Result<(), String> {
+        // Queue events that arrive between installing the listener and taking the snapshot.
+        {
+            let mut state = self.0.lock().unwrap();
+            state.subscribed = false;
+            state.delivery_failed = false;
+            state.queue.clear();
+        }
+        let fresh = hello.await;
+        let mut state = self.0.lock().unwrap();
+        match fresh {
+            Ok(value) if state.connected => state.hello = Some(value),
+            Err(error) => {
+                state.delivery_failed = true;
+                return Err(error);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     pub fn subscribe(&self) -> Value {
         let mut state = self.0.lock().unwrap();
         let events: Vec<Value> = state.queue.drain(..).collect();
         state.subscribed = true;
+        state.delivery_failed = false;
         json!({"hello":state.hello, "connected":state.connected, "events":events})
     }
 }
@@ -215,15 +287,9 @@ impl Connection {
             let check = async {
                 let snapshot = self.call("snapshot", json!({}), shutdown_timeout).await?;
                 if snapshot["active"] == true {
-                    if snapshot["state"] != "draining" {
-                        self.call(
-                            "session.stop",
-                            json!({"session_id": snapshot["session_id"]}),
-                            shutdown_timeout,
-                        )
-                        .await?;
-                    }
-                    return Err("正在补识别并保存，请在任务结束后再次退出。".to_owned());
+                    // Only the explicit foreground action may stop an identified session.
+                    // A queued start can race the UI's last idle snapshot.
+                    return Err("任务仍在进行，请先结束任务或等待保存完成。".to_owned());
                 }
                 Ok(())
             }
@@ -425,23 +491,27 @@ impl Bridge {
             if old.connected.load(Ordering::SeqCst) {
                 // A response timeout does not invalidate framing. Refresh authoritative
                 // state on this connection without interrupting a live session.
-                let hello = match old.call("hello", json!({}), Duration::from_secs(5)).await {
-                    Ok(hello) => hello,
-                    Err(_) => {
-                        // Require a second, explicit reconnect before replacing a
-                        // process that may still be finishing a write or capture.
-                        let message =
-                            "无法确认后端状态。再次连接将重启后端，未保存的转写可能丢失。";
-                        old.disconnect(&self.inbox, message);
-                        return Err(message.into());
+                let (listening, mut start) = self.inbox.pause_delivery();
+                loop {
+                    let reply = old.call("hello", json!({}), Duration::from_secs(5)).await;
+                    if !self
+                        .inbox
+                        .resume_delivery(listening, start, reply.as_ref().ok())
+                    {
+                        start = self.inbox.pause_delivery().1;
+                        continue;
                     }
-                };
-                let _gate = old.pending.lock().unwrap();
-                if !old.connected.load(Ordering::SeqCst) {
-                    return Err("后端已断开，请重新连接。".into());
+                    if !old.connected.load(Ordering::SeqCst) {
+                        return Err("后端已断开，请重新连接。".into());
+                    }
+                    if let Ok(hello) = reply {
+                        return Ok((hello, true));
+                    }
+                    // Require another explicit reconnect before replacing a live process.
+                    let message = "无法确认后端状态。再次连接将重启后端，未保存的转写可能丢失。";
+                    old.disconnect(&self.inbox, message);
+                    return Err(message.into());
                 }
-                self.inbox.connected(hello.clone());
-                return Ok((hello, true));
             }
             self.inbox.begin_connect();
             old.end(false).await?;
@@ -538,6 +608,16 @@ impl Bridge {
         }
         Ok(hello)
     }
+    pub async fn subscribe(&self) -> Reply {
+        let _guard = self.lifecycle.lock().await;
+        let active = self.active.lock().await.clone();
+        if let Some(connection) = active.filter(|c| c.connected.load(Ordering::SeqCst)) {
+            self.inbox
+                .refresh_snapshot(connection.call("hello", json!({}), timeout_for("hello")))
+                .await?;
+        }
+        Ok(self.inbox.subscribe())
+    }
     pub async fn call(&self, method: &str, params: Value) -> Reply {
         let connection = self
             .active
@@ -547,6 +627,14 @@ impl Bridge {
             .ok_or("后端未连接，请重新连接。")?;
         connection.call(method, params, timeout_for(method)).await
     }
+    pub async fn backend_exited(&self) -> bool {
+        let active = self.active.lock().await;
+        match active.as_ref() {
+            None => true,
+            Some(connection) => matches!(connection.child.lock().await.try_wait(), Ok(Some(_))),
+        }
+    }
+
     pub async fn close(&self) -> Result<(), String> {
         let _guard = self.lifecycle.lock().await;
         let connection = self.active.lock().await.clone();
@@ -722,6 +810,93 @@ mod tests {
         }
         assert!(inbox.subscribe()["events"].as_array().unwrap().is_empty());
     }
+    #[test]
+    fn resubscribe_refreshes_recording_and_preserves_events_during_hello() {
+        let inbox = Inbox::default();
+        inbox.connected(json!({"snapshot":{"active":false}}));
+        inbox.subscribe();
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(inbox.refresh_snapshot(async {
+                inbox.push(json!({"name":"transcript","data":{"seq":6,"session_id":"A"}}));
+                Ok(json!({"snapshot":{"active":true,"session_id":"A","sequence":5}}))
+            }))
+            .unwrap();
+        let next = inbox.subscribe();
+        assert_eq!(next["hello"]["snapshot"]["active"], true);
+        assert_eq!(next["hello"]["snapshot"]["session_id"], "A");
+        assert_eq!(next["events"][0]["data"]["seq"], 6);
+        assert!(inbox.subscribe()["events"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn reconnect_after_delivery_failure_restores_current_session() {
+        let inbox = Inbox::default();
+        inbox.connected(json!({"snapshot":{"active":false}}));
+        inbox.subscribe();
+        inbox.set_sink(Arc::new(|_| Err("window unavailable".into())));
+        for i in 0..3000 {
+            inbox.push(json!({"index":i}));
+        }
+        assert_eq!(inbox.0.lock().unwrap().queue.len(), 2048);
+        let delivered = Arc::new(Mutex::new(vec![]));
+        let observed = delivered.clone();
+        inbox.set_sink(Arc::new(move |v| {
+            observed.lock().unwrap().push(v.clone());
+            Ok(())
+        }));
+        inbox.connected(json!({"snapshot":{"active":true,"session_id":"A"}}));
+        inbox.push(json!({"name":"transcript"}));
+        let messages = delivered.lock().unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0]["hello"]["snapshot"]["session_id"], "A");
+        assert_eq!(messages[1]["name"], "transcript");
+        assert!(inbox.subscribe()["events"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn hot_reconnect_orders_snapshot_before_newer_events() {
+        for failed in [false, true] {
+            let inbox = Inbox::default();
+            inbox.connected(json!({"snapshot":{"sequence":1}}));
+            inbox.subscribe();
+            if failed {
+                inbox.set_sink(Arc::new(|_| Err("lost".into())));
+                inbox.push(json!({"data":{"seq":2}}));
+            }
+            let delivered = Arc::new(Mutex::new(vec![]));
+            let observed = delivered.clone();
+            inbox.set_sink(Arc::new(move |v| {
+                observed.lock().unwrap().push(v.clone());
+                Ok(())
+            }));
+            let (listening, start) = inbox.pause_delivery();
+            for (name, seq) in [("state", 50), ("transcript", 51), ("finished", 52)] {
+                inbox.push(json!({"type":"event","name":name,"data":{"seq":seq}}));
+            }
+            assert!(delivered.lock().unwrap().is_empty());
+            let hello = json!({"snapshot":{"sequence":50}});
+            assert!(inbox.resume_delivery(listening, start, Some(&hello)));
+            let values = delivered.lock().unwrap();
+            assert_eq!(values.len(), 3);
+            assert_eq!(values[0]["type"], "connected");
+            assert_eq!(values[1]["name"], "transcript");
+            assert_eq!(values[2]["name"], "finished");
+            assert!(
+                values
+                    .windows(2)
+                    .all(|w| w[0]["seq"].as_u64() < w[1]["seq"].as_u64())
+            );
+            drop(values);
+            let (_, start) = inbox.pause_delivery();
+            for _ in 0..2049 {
+                inbox.push(json!({}));
+            }
+            assert!(!inbox.resume_delivery(true, start, Some(&hello)));
+        }
+    }
+
     #[test]
     fn failed_push_remains_available_to_next_subscription() {
         let inbox = Inbox::default();

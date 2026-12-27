@@ -31,58 +31,60 @@ def main():
             )
         )
     )
-    recognizer.prepare()
-    report = {"providers": providers, "capture": False, "playback": False, "cases": {}}
-    for language in ("zh", "en"):
-        audio = next(AudioDecoder().chunks(f"data/samples/asr_{language}.wav")).audio
-        sample, rate = audio.samples, audio.sample_rate
-        pcm = np.concatenate((sample, np.zeros(16000, dtype=np.float32)))
-        segmenter = ModelSegmenter(speech.create_detector(), endpoint)
-        stream = recognizer.create_stream(language, segmenter=segmenter)
-        events = []
-        peak_asr_buffer = peak_detector_buffer = 0
-        started = perf_counter()
-        for offset in range(0, len(pcm), 1600):
-            events.extend(stream.feed(pcm[offset : offset + 1600]))
-            peak_asr_buffer = max(peak_asr_buffer, stream.buffered_seconds)
-            peak_detector_buffer = max(peak_detector_buffer, segmenter.buffered_seconds)
-            assert stream.buffered_seconds <= 16.3 and segmenter.buffered_seconds <= 8.04
-        events.extend(stream.finish())
-        finals = [event.segment for event in events if event.kind == "final"]
-        assert finals and any(segment.text for segment in finals)
-        assert segmenter.endpoint_calls > 0
-        assert all(a.end_seconds <= b.start_seconds for a, b in pairwise(finals))
-        assert stream.buffered_seconds == segmenter.buffered_seconds == 0
-        assert abs(stream.duration_seconds - len(pcm) / rate) < 1e-7
-        case = {
-            "duration_seconds": stream.duration_seconds,
-            "processing_seconds": perf_counter() - started,
-            "endpoint_calls": segmenter.endpoint_calls,
-            "last_endpoint_probability": segmenter.last_endpoint_probability,
-            "peak_asr_buffer_seconds": peak_asr_buffer,
-            "peak_detector_buffer_seconds": peak_detector_buffer,
-            "final_buffer_seconds": stream.buffered_seconds,
-            "events": [event.to_dict() for event in events],
-        }
-        report["cases"][language] = case
-        print(
-            json.dumps(
-                {
-                    "language": language,
-                    "endpoint_calls": segmenter.endpoint_calls,
-                    "finals": [segment.to_dict() for segment in finals],
-                },
-                ensure_ascii=True,
-            ),
-            flush=True,
-        )
-    report["model"] = asdict(recognizer.status())
-    assert report["model"]["load_count"] == 1
-    path = Path("data/verification") / f"model-segmentation-{datetime.now(UTC):%Y%m%dT%H%M%SZ}.json"
-    path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
-    print(f"Report: {path}", flush=True)
-
-    recognizer.close()
+    try:
+        recognizer.prepare()
+        report = {"providers": providers, "capture": False, "playback": False, "cases": {}}
+        for language in ("zh", "en"):
+            audio = next(AudioDecoder().chunks(f"data/samples/asr_{language}.wav")).audio
+            sample, rate = audio.samples, audio.sample_rate
+            pcm = np.concatenate((sample, np.zeros(16000, dtype=np.float32)))
+            segmenter = ModelSegmenter(speech.create_detector(), endpoint)
+            stream = recognizer.create_stream(language, segmenter=segmenter)
+            events = []
+            peak_asr_buffer = peak_detector_buffer = 0
+            started = perf_counter()
+            for offset in range(0, len(pcm), 1600):
+                events.extend(stream.feed(pcm[offset : offset + 1600]))
+                peak_asr_buffer = max(peak_asr_buffer, stream.buffered_seconds)
+                peak_detector_buffer = max(peak_detector_buffer, segmenter.buffered_seconds)
+                assert stream.buffered_seconds <= 16.3 and segmenter.buffered_seconds <= 8.04
+            events.extend(stream.finish())
+            finals = [event.segment for event in events if event.kind == "final"]
+            assert finals and any(segment.text for segment in finals)
+            assert segmenter.endpoint_calls > 0
+            assert all(a.end_seconds <= b.start_seconds for a, b in pairwise(finals))
+            assert stream.buffered_seconds == segmenter.buffered_seconds == 0
+            assert abs(stream.duration_seconds - len(pcm) / rate) < 1e-7
+            case = {
+                "duration_seconds": stream.duration_seconds,
+                "processing_seconds": perf_counter() - started,
+                "endpoint_calls": segmenter.endpoint_calls,
+                "last_endpoint_probability": segmenter.last_endpoint_probability,
+                "peak_asr_buffer_seconds": peak_asr_buffer,
+                "peak_detector_buffer_seconds": peak_detector_buffer,
+                "final_buffer_seconds": stream.buffered_seconds,
+                "events": [event.to_dict() for event in events],
+            }
+            report["cases"][language] = case
+            print(
+                json.dumps(
+                    {
+                        "language": language,
+                        "endpoint_calls": segmenter.endpoint_calls,
+                        "finals": [segment.to_dict() for segment in finals],
+                    },
+                    ensure_ascii=True,
+                ),
+                flush=True,
+            )
+        report["model"] = asdict(recognizer.status())
+        assert report["model"]["load_count"] == 1
+        path = Path("data/verification") / f"model-segmentation-{datetime.now(UTC):%Y%m%dT%H%M%SZ}.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+        print(f"Report: {path}", flush=True)
+    finally:
+        recognizer.close()
 
 
 if __name__ == "__main__":

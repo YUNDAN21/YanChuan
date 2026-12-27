@@ -483,3 +483,103 @@ fn damaged_media_never_advances_a_checkpoint() {
     assert_eq!(desktop.list_meetings().unwrap().len(), 1);
     desktop.close().unwrap();
 }
+
+#[test]
+fn correcting_a_committed_row_before_semantic_flush_survives_the_tail() {
+    use lc_meetings::store::{EditAction, TextEdit};
+    let root = Scratch::new();
+    let runtime = Arc::new(FakeRuntime::default());
+    let (gate, hold) = Gate::setup();
+    *runtime.file_recognizer.lock() = Some(
+        Recognizer::new(
+            Arc::new(Engine {
+                calls: AtomicUsize::new(0),
+                pause: 2,
+                gate: Mutex::new(Some(gate)),
+                fail: false,
+            }),
+            None,
+            RecognizerOptions {
+                chunk_seconds: 1.,
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
+    let (desktop, _) = service(root.path(), runtime);
+    desktop.configure_schedule(5, false).unwrap();
+    let start = file_request(root.path());
+    std::fs::write(start.file.as_ref().unwrap(), wave(false)).unwrap();
+    desktop.start(start).unwrap();
+    hold.entered();
+    let snap = desktop.snapshot().unwrap();
+    let meeting = snap.meeting.unwrap();
+    let id = &meeting.metadata.id;
+    assert_eq!(snap.pending.unwrap().text, "第1段。");
+    desktop
+        .edit_text(
+            id,
+            TextEdit {
+                entry_id: meeting.entries[0].id,
+                revision: 0,
+                action: EditAction::Replace {
+                    start_utf16: 1,
+                    end_utf16: 2,
+                    expected: "1".into(),
+                    replacement: "一".into(),
+                },
+            },
+        )
+        .unwrap();
+    let edited = desktop.snapshot().unwrap();
+    assert_eq!(edited.pending.unwrap().text, "第一段。");
+    assert_eq!(edited.translation_units[0].text, "第一段。");
+    hold.release();
+    assert!(desktop.wait(LIMIT));
+    let done = desktop.snapshot().unwrap();
+    assert!(done.pending.is_none());
+    assert_eq!(done.captions.len(), 1);
+    assert_eq!(done.captions[0].text, "第一段。第2段。第3段。");
+    // A semantic caption can contain multiple punctuation-delimited cues.
+    let cues = |view: &lc_service::Snapshot| {
+        view.translation_units
+            .iter()
+            .map(|unit| {
+                assert!(!unit.pending);
+                unit.text.clone()
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(cues(&done), ["第一段。", "第2段。", "第3段。"]);
+    assert_eq!(cues(&done).concat(), done.captions[0].text);
+    desktop
+        .edit_text(
+            id,
+            TextEdit {
+                entry_id: 2,
+                revision: 0,
+                action: EditAction::Replace {
+                    start_utf16: 1,
+                    end_utf16: 2,
+                    expected: "2".into(),
+                    replacement: "二".into(),
+                },
+            },
+        )
+        .unwrap();
+    let final_view = desktop.snapshot().unwrap();
+    assert_eq!(final_view.captions[0].text, "第一段。第二段。第3段。");
+    assert_eq!(cues(&final_view), ["第一段。", "第二段。", "第3段。"]);
+    assert_eq!(cues(&final_view).concat(), final_view.captions[0].text);
+    assert_eq!(
+        final_view
+            .meeting
+            .unwrap()
+            .entries
+            .iter()
+            .map(|entry| entry.text.as_str())
+            .collect::<String>(),
+        final_view.captions[0].text
+    );
+    desktop.close().unwrap();
+}

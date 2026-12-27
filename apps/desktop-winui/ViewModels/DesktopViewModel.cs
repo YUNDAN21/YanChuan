@@ -92,7 +92,7 @@ public sealed class DesktopViewModel : INotifyPropertyChanged
         if (Connected) await Backend.CallAsync("captions.watch", new { enabled });
     }
 
-    public async Task RetryExportAsync() => await Backend.CallAsync("meetings.export");
+    public async Task RetryExportAsync() => await Backend.CallAsync("meetings.export", new { meeting_id = MeetingId });
 
     public async Task<bool> ConfigureRecordingRetentionAsync(string mode, int count,
         Func<RecordingRetentionPreview, Task<bool>> confirm)
@@ -116,12 +116,13 @@ public sealed class DesktopViewModel : INotifyPropertyChanged
         Meetings.Clear(); foreach (var item in meetings) Meetings.Add(item);
     }
 
-    public async Task StartAsync(string mode, string title, string source, string language,
+    public async Task<string> StartAsync(string mode, string title, string source, string language,
                                  string? microphoneId, string? systemId, string? file = null)
     {
         Error = "";
-        await Backend.CallAsync("session.start", new { mode, title, file,
+        var started = await Backend.CallAsync("session.start", new { mode, title, file,
             selection = new { source, language, microphone_id = microphoneId, system_id = systemId } });
+        return started.GetProperty("session_id").GetString() ?? throw new InvalidDataException("启动响应缺少会话标识。");
     }
 
     public async Task OpenAsync(MeetingItem item)
@@ -152,14 +153,17 @@ public sealed class DesktopViewModel : INotifyPropertyChanged
 
     public async Task SummarizeAsync()
     {
-        var requested = await Backend.CallAsync("summary.request");
+        var requested = await Backend.CallAsync("summary.request", new { meeting_id = MeetingId });
         if (requested.ValueKind == JsonValueKind.False)
         { SummaryStatus = "暂无未总结的新内容"; Notify("summary"); }
     }
 
-    public async Task RenameAsync(string title)
+    public Task RenameAsync(string title) => RenameAsync(title, MeetingId);
+
+    public async Task RenameAsync(string title, string owner)
     {
-        await Backend.CallAsync("meetings.rename", new { title });
+        if (owner.Length == 0 || owner != MeetingId) throw new InvalidOperationException("会议已切换，请重新操作。");
+        await Backend.CallAsync("meetings.rename", new { title, meeting_id = owner });
         await RefreshMeetingsAsync();
     }
 
@@ -177,6 +181,11 @@ public sealed class DesktopViewModel : INotifyPropertyChanged
             string.Equals(item.Directory, deleted.Directory, StringComparison.OrdinalIgnoreCase)).ToList())
             Meetings.Remove(item);
         if (MeetingId != deleted.Id) return;
+        ClearMeeting();
+    }
+
+    private void ClearMeeting()
+    {
         Directory = MeetingTitle = MeetingId = MeetingStartedAt = "";
         MeetingEndedAt = null;
         RecordingPath = null;
@@ -189,12 +198,13 @@ public sealed class DesktopViewModel : INotifyPropertyChanged
 
     public async Task RefreshChatAsync()
     {
-        var conversation = WireJson.Read<ChatConversation>(await Backend.CallAsync("chat.list"));
+        var conversation = WireJson.Read<ChatConversation>(await Backend.CallAsync("chat.list",
+            MeetingId.Length > 0 ? new { meeting_id = MeetingId } : null));
         LoadChat(conversation);
     }
 
     public async Task SendChatAsync(string question) =>
-        await Backend.CallAsync("chat.send", new { question });
+        await Backend.CallAsync("chat.send", new { question, meeting_id = MeetingId });
 
     public async Task RetryChatAsync(string requestId)
     {
@@ -267,6 +277,9 @@ public sealed class DesktopViewModel : INotifyPropertyChanged
                 if (!string.IsNullOrEmpty(AudioSource.Error)) Error = AudioSource.Error;
                 break;
             case "meeting.loaded": LoadMeeting(WireJson.Read<MeetingData>(value.Payload)); break;
+            case "meeting.cleared":
+                if (value.Payload.GetString() == MeetingId) ClearMeeting();
+                break;
             case "meeting.recording":
                 var recording = WireJson.Read<MeetingRecordingInfo>(value.Payload);
                 if (recording.MeetingId == MeetingId) RecordingPath = recording.RecordingPath;
@@ -302,21 +315,31 @@ public sealed class DesktopViewModel : INotifyPropertyChanged
                 Pending = pending.ValueKind == JsonValueKind.Null ? null : WireJson.Read<CaptionEntry>(pending);
                 RecordFirstCaption(Pending?.Text);
                 break;
+            case "captions.cleared":
+                if (value.SessionId != SessionId) break;
+                goto case "captions.reset";
             case "captions.reset":
                 Captions.Clear(); Pending = null;
                 TranslationUnits.Clear(); Translations.Clear(); TranslationStatus = "";
                 break;
             case "translation.units":
-                var removed = WireJson.Read<List<string>>(value.Payload.GetProperty("removed"));
-                TranslationUnits.RemoveAll(unit => removed.Contains(unit.Key));
-                foreach (var unit in WireJson.Read<List<TranslationUnit>>(value.Payload.GetProperty("units")))
-                {
-                    TranslationUnits.RemoveAll(old => old.Key == unit.Key);
-                    TranslationUnits.Add(unit);
-                }
+                var removed = WireJson.Read<List<string>>(value.Payload.GetProperty("removed")).ToHashSet();
+                var incoming = WireJson.Read<List<TranslationUnit>>(value.Payload.GetProperty("units"));
+                var updates = incoming.ToDictionary(unit => unit.Key);
+                TranslationUnits.RemoveAll(old => {
+                    if (!removed.Contains(old.Key) && !updates.ContainsKey(old.Key)) return false;
+                    if (!updates.TryGetValue(old.Key, out var replacement) || replacement != old)
+                        Translations.Remove(old.Key);
+                    return true;
+                });
+                foreach (var key in removed)
+                    if (!updates.ContainsKey(key)) Translations.Remove(key);
+                TranslationUnits.AddRange(incoming);
                 break;
             case "translation":
                 var result = WireJson.Read<TranslationResult>(value.Payload);
+                var source = TranslationUnits.FindLast(unit => unit.Key == result.Key);
+                if (source is null || !SubtitleProjection.SameUnit(source, result)) return;
                 Translations[result.Key] = result;
                 TranslationStatus = result.Error;
                 break;
@@ -428,4 +451,36 @@ public sealed class DesktopViewModel : INotifyPropertyChanged
         "warmup" => "首次推理预热",
         "stream_setup" => "创建识别会话", "audio_start" => "打开音频设备", _ => stage,
     };
+}
+
+/// <summary>Ownership of a standalone caption start survives its window closing.</summary>
+public sealed class CaptionSessionControl(DesktopViewModel model)
+{
+    private Task<string>? launch;
+    private string? stopped;
+    public bool Starting => launch is { IsCompleted: false };
+
+    public async Task StartAsync(string source, string language, string? microphone, string? system)
+    {
+        if (Starting) return;
+        var pending = launch = model.StartAsync("captions", "", source, language, microphone, system);
+        try { await pending; }
+        catch { if (launch == pending) launch = null; throw; }
+    }
+
+    public async Task StopAsync()
+    {
+        var pending = launch;
+        var id = pending is not null ? await pending
+            : model.Active && model.Mode == "captions" ? model.SessionId : null;
+        if (string.IsNullOrEmpty(id) || id == stopped) return;
+        stopped = id;
+        try { await model.Backend.CallAsync("session.stop", new { session_id = id }); }
+        catch { if (stopped == id) stopped = null; throw; }
+    }
+
+    public void Finished(string? id)
+    {
+        if (launch is { IsCompletedSuccessfully: true } && launch.Result == id) launch = null;
+    }
 }

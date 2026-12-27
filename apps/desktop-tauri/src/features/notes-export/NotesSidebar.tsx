@@ -13,29 +13,40 @@ export function NotesSidebar({ meetingId, connected, busy, reconnect }: NotesSid
   const [selected, setSelected] = useState<{ groupId: string; noteId?: string } | null>(null);
   const [editor, setEditor] = useState<NotebookTarget | null>(null);
   const [error, setError] = useState('');
-  const [refresh, setRefresh] = useState(0);
   const disabled = !connected || busy;
   const selectedGroup = tree.find(({ group, notes }) =>
     group.id === selected?.groupId && (!selected.noteId || notes.some(note => note.id === selected.noteId)));
 
   useEffect(() => {
     if (!connected) return;
-    let revision = 0;
     let disposed = false;
+    let queued = false;
+    let running = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     async function refreshNotes() {
-      const current = ++revision;
+      if (disposed || running) return;
+      running = true;
+      queued = false;
       try {
         const next = await loadNotesTree();
-        if (!disposed && current === revision) { setTree(next); setError(''); }
+        if (!disposed && !queued) { setTree(next); setError(''); }
       } catch (error) {
-        if (!disposed && current === revision) setError(notesError(error));
+        if (!disposed && !queued) setError(notesError(error));
+      } finally {
+        running = false;
+        if (queued && !disposed) schedule();
       }
     }
-    const unsubscribe = subscribeEvent('notes.changed', () => void refreshNotes());
-    const unsubscribeConfiguration = subscribeEvent('configuration', () => void refreshNotes());
+    function schedule() {
+      queued = true;
+      if (running || disposed) return;
+      clearTimeout(timer);
+      timer = setTimeout(() => void refreshNotes(), 60);
+    }
+    const unsubscribe = subscribeEvent('notes.changed', schedule);
     void refreshNotes();
-    return () => { disposed = true; unsubscribe(); unsubscribeConfiguration(); };
-  }, [connected, refresh]);
+    return () => { disposed = true; clearTimeout(timer); unsubscribe(); };
+  }, [connected]);
 
   function toggleGroup(groupId: string) {
     setSelected({ groupId });
@@ -75,10 +86,9 @@ export function NotesSidebar({ meetingId, connected, busy, reconnect }: NotesSid
           </li>)}</ul>}
         </li>;
       })}
-    </ul> : <p>暂无笔记，点击 + 新建</p>}
+    </ul> : !error && <p>暂无笔记，点击「+」新建</p>}
     {editor && <NotesDialog target={editor} reconnect={reconnect} onClose={() => {
       setEditor(null);
-      setRefresh(value => value + 1);
     }} />}
   </section>;
 }

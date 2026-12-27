@@ -6,6 +6,15 @@ use lc_asr_core::{AsrError, AudioData, Result};
 use parking_lot::{Condvar, Mutex};
 
 pub trait AudioSink: Send + Sync {
+    fn saves_tracks(&self) -> bool {
+        false
+    }
+    fn append_tracks(&self, _mic: &[f32], _system: &[f32]) -> io::Result<()> {
+        Err(io::Error::other("该接收器不支持双路录音"))
+    }
+    fn tracks(&self, _start: f64, _end: f64) -> Result<[Vec<f32>; 2]> {
+        Err(AsrError::new("capture_backlog", "无法读取两路音频。"))
+    }
     fn duration(&self) -> f64;
     fn append(&self, samples: &[f32]) -> io::Result<()>;
     fn samples(&self, start: f64, end: f64) -> Result<Vec<f32>>;
@@ -64,6 +73,14 @@ impl CaptureStatus {
 }
 
 pub trait Capture: Send + Sync {
+    fn has_tracks(&self) -> bool {
+        false
+    }
+    fn track_window(&self, _start: f64, _end: f64) -> Result<[Vec<f32>; 2]> {
+        Err(AsrError::new("capture_backlog", "无法读取两路音频。"))
+    }
+    /// Optional per-session evidence, installed before starting a live capture.
+    fn observe_sources(&self, _timeline: Arc<crate::SourceTimeline>) {}
     fn start(&self) -> Result<()>;
     fn status(&self) -> CaptureStatus;
     fn heartbeat(&self);
@@ -72,6 +89,11 @@ pub trait Capture: Send + Sync {
     fn backlog_end(&self) -> f64 {
         0.0
     }
+    /// Cumulative packet diagnostics for microphone and system sound, in that order.
+    fn continuity(&self) -> [crate::ContinuityStats; 2] {
+        Default::default()
+    }
+    /// A snapshot, including cumulative anomaly counts when available.
     fn warnings(&self) -> Vec<String> {
         Vec::new()
     }

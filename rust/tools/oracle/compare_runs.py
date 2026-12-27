@@ -7,7 +7,7 @@ from decimal import Decimal
 from itertools import zip_longest
 from pathlib import Path
 
-from oracle_common import ORACLE, PACKET, RATE, as_json, write_json
+from oracle_common import PACKET, RATE, as_json, write_json
 
 # isort: split
 import numpy as np
@@ -91,13 +91,14 @@ def read_run(path):
 
 def load_pcm(run_path, meta, explicit):
     path = explicit if explicit is not None else run_path.with_suffix(".f32")
-    using_reference = False
-    if explicit is None and not path.is_file() and ("python" in meta or "python_version" in meta):
-        decode = (ORACLE / "decode").resolve()
-        candidate = (decode / (meta["input"] + ".f32")).resolve()
-        if candidate.is_relative_to(decode):
-            path = candidate
-            using_reference = True
+    # Historical Python runs did not capture PCM. An unrelated sidecar or
+    # decode cache is not evidence for relaxing this run's VAD tolerance.
+    if (
+        explicit is None
+        and ("python" in meta or "python_version" in meta)
+        and meta.get("pcm_source") != "recorded"
+    ):
+        return None
     if explicit is None and not path.is_file():
         return None
     if path.stat().st_size % 4 != 0:
@@ -108,8 +109,6 @@ def load_pcm(run_path, meta, explicit):
     if len(pcm) == count and silence:
         pcm = np.concatenate((pcm, np.zeros(silence, dtype="<f4")))
     if len(pcm) != count + silence:
-        if using_reference:
-            return None
         raise ValueError(f"{path}: PCM length does not match meta")
     if not np.isfinite(pcm).all():
         raise ValueError(f"{path}: nonfinite PCM")
@@ -150,7 +149,7 @@ def meta_comparison(left, right, ignore_meta):
         if not a.keys() & set(names) or not b.keys() & set(names):
             differences.add(version)
     differences.update(key for key in extra_versions if key not in a or key not in b)
-    known = {*compared, "kind", *aliases, *extra_versions}
+    known = {*compared, "kind", "pcm_source", *aliases, *extra_versions}
     ignored = {side: sorted(meta.keys() - known) for side, meta in (("left", a), ("right", b))}
     reason = "meta fields differ or are missing: " + ", ".join(sorted(differences))
     return (reason if differences else None), ignored
@@ -575,6 +574,10 @@ def incomplete_run(records, require_nonempty):
 def compare(
     left_path, right_path, left_pcm=None, right_pcm=None, *, require_nonempty=False, ignore_meta=()
 ):
+    if any(path.with_suffix(".jsonl.tmp").exists() for path in (left_path, right_path)):
+        raise ValueError("cannot compare an incomplete record")
+    if left_path.samefile(right_path):
+        raise ValueError("cannot compare a record with itself")
     ignore_meta = set(ignore_meta)
     if invalid := ignore_meta.difference(BEHAVIOR_FIELDS):
         raise ValueError("unknown --ignore-meta fields: " + ", ".join(sorted(invalid)))

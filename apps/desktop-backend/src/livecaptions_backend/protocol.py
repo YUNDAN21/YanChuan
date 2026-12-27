@@ -20,6 +20,30 @@ class Router:
         self.service = service
 
     def dispatch(self, method, params):
+        if method == "chat.cancel" and ("meeting_id" in params or "request_id" in params):
+            request_id = params.get("request_id")
+            if not isinstance(request_id, str) or not request_id.strip():
+                raise ValueError("问答请求编号无效")
+        if "meeting_id" in params and method in {
+            "meetings.rename",
+            "meetings.content",
+            "meetings.export",
+            "summary.request",
+            "chat.list",
+            "chat.usage",
+            "chat.send",
+            "chat.cancel",
+        }:
+            target = params["meeting_id"]
+            if not isinstance(target, str) or not target:
+                raise ValueError("会议标识无效")
+            if method == "chat.cancel":
+                return self.service.cancel_chat(params.get("request_id"), meeting_id=target)
+            with self.service.meeting_command(target):
+                return self._dispatch(method, params)
+        return self._dispatch(method, params)
+
+    def _dispatch(self, method, params):
         s = self.service
         if method == "hello":
             return {"protocol": 1, "configuration": s.configuration(), "snapshot": s.snapshot()}
@@ -30,6 +54,10 @@ class Router:
         if method.startswith("notes."):
             return s.note_call(method.removeprefix("notes."), **params)
         if method == "session.start":
+            if params.get("participants") is not None:
+                raise ValueError("Python 后台不支持区分发言人，请使用 Rust 后台")
+            if params.get("resume") is not None:
+                raise ValueError("Python 后台不支持文件断点续写，请使用 Rust 后台")
             return s.start(
                 params.get("mode", "meeting"),
                 title=params.get("title", ""),
@@ -39,7 +67,13 @@ class Router:
         if method == "session.source":
             return s.set_source(params["source"], session_id=params["session_id"])
         if method == "session.stop":
-            s.stop(cancel=params.get("cancel", False))
+            if "session_id" in params:
+                target = params["session_id"]
+                if not isinstance(target, str) or not target:
+                    raise ValueError("会话标识无效")
+                s.stop(cancel=params.get("cancel", False), session_id=target)
+            else:
+                s.stop(cancel=params.get("cancel", False))
         elif method == "meetings.list":
             return s.list_meetings()
         elif method == "meetings.open":
@@ -96,7 +130,13 @@ class Router:
         elif method == "models.download":
             return s.download_models()
         elif method == "models.cancel":
-            s.models.cancel()
+            if "target" in params or "generation" in params:
+                target, generation = params.get("target"), params.get("generation")
+                if not target or type(generation) is not int:
+                    raise ValueError("取消下载需要目标和代次")
+                s.models.cancel(target, generation)
+            else:
+                s.models.cancel()
         elif method == "profiles.save":
             s.set_api_profiles(params["profiles"], params["selected_id"])
         elif method == "profiles.select":

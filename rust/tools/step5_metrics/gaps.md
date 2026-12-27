@@ -1,6 +1,6 @@
-﻿### 协议与服务覆盖
+﻿### 协议与服务覆盖（Step 5 当时的基线）
 
-按文档、Python 路由和 Rust 分发器的实际方法名集合核对，均为 51 个方法（含 10 个 notes 子方法和 4 个在模型管理小节定义的方法）。Python 与 Rust 服务各发出 29 种事件，名称集合一致。文档可明确识别 28 种事件；尚缺 `models.download` 作为事件的描述（同名方法已记录）。路由已接线，以下实机验证仍按各自门禁判定。
+以下数字为 Step 5 原始记录。当前方法与事件数量见下节按源码生成的统计表。按文档、Python 路由和 Rust 分发器的实际方法名集合核对，均为 51 个方法（含 10 个 notes 子方法和 4 个在模型管理小节定义的方法）。Python 与 Rust 服务各发出 29 种事件，名称集合一致。文档可明确识别 28 种事件；尚缺 `models.download` 作为事件的描述（同名方法已记录）。路由已接线，以下实机验证仍按各自门禁判定。
 
 依据：`docs/desktop-api.md:27–65,81–94,125,135–146,180–196`；`apps/desktop-backend/src/livecaptions_backend/protocol.py:24–140`；`packages/desktop-service/src/livecaptions_service/service.py:303–321`；`rust/crates/lc-backend/src/router.rs:28–237`；`rust/crates/lc-service/src/settings.rs:118–130`；`rust/crates/lc-service/src/service.rs:2209–2327`。可复算工具为同目录 `collect_maintenance_metrics.ps1`。
 

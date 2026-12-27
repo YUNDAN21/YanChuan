@@ -5,12 +5,16 @@ import type { DesktopSnapshot } from '../../model';
 import { run } from '../../state/actions';
 import { ModelManagement } from './ModelManagement';
 import { RecordingRetention } from './RecordingRetention';
+import { LexiconEditor } from './LexiconEditor';
 import { TemplateEditor } from './TemplateEditor';
 import { usesLocalAgent } from '../../protocol/profileCatalog';
 
 export interface SettingsViewProps {
   configuration: Configuration;
+  meetingId?: string;
   connected: boolean;
+  needsRefresh?: boolean;
+  openModelsRequest?: number;
   active: boolean;
   busy: boolean;
   version: string;
@@ -20,11 +24,25 @@ export interface SettingsViewProps {
   onRefreshDevices: () => void;
   onReconnect: () => void;
   onManageProfiles: () => void;
+  onVoices?: () => void;
+  identify?: boolean;
+  onIdentify?: (enabled: boolean) => void;
+}
+
+export function diagnosticsConnectionState(connected: boolean, needsRefresh?: boolean) {
+  if (!connected) {
+    return { description: '已断开，选择「重新连接」可重启服务', canReconnect: true };
+  }
+  if (needsRefresh) {
+    return { description: '响应超时，选择「重新连接」可刷新状态并恢复连接', canReconnect: true };
+  }
+  return { description: '已连接', canReconnect: false };
 }
 
 const categories = [
   ['appearance', '外观与窗口', '\uE790'],
   ['audio', '音频设备', '\uE720'],
+  ['speakers', '发言人识别', '\uE716'],
   ['models', '识别模型', '\uE950'],
   ['ai', 'AI 连接', '\uE774'],
   ['templates', '提示词模板', '\uE8A5'],
@@ -49,14 +67,38 @@ function SettingCard({ glyph, title, description, children }: {
 }
 
 export function SettingsView({
-  configuration, connected, active, busy, version, devices, selectedDevices,
-  onSelectDevice, onRefreshDevices, onReconnect, onManageProfiles,
+  configuration, connected, needsRefresh, openModelsRequest, active, busy, version, devices, selectedDevices, meetingId,
+  onSelectDevice, onRefreshDevices, onReconnect, onManageProfiles, onVoices, identify, onIdentify,
 }: SettingsViewProps) {
-  const [category, setCategory] = useState(lastCategory);
-  const [dialog, setDialog] = useState<'models' | 'templates' | null>(null);
+  const initialOpenModels = Boolean(openModelsRequest && openModelsRequest > 0);
+  const [category, setCategory] = useState<Category>(() => {
+    if (initialOpenModels) {
+      lastCategory = 'models';
+      return 'models';
+    }
+    return lastCategory;
+  });
+  const [dialog, setDialog] = useState<'models' | 'templates' | 'lexicon' | null>(() =>
+    initialOpenModels ? 'models' : null,
+  );
+  const handledModelsRequest = useRef(initialOpenModels ? openModelsRequest! : 0);
   const manageProfiles = useRef<HTMLButtonElement>(null);
   const locked = !connected || busy;
+  const connectionState = diagnosticsConnectionState(connected, needsRefresh);
   const { microphone_id: microphone, system_id: system } = selectedDevices;
+
+  useEffect(() => {
+    const next = openModelsRequest ?? 0;
+    if (next <= 0) {
+      handledModelsRequest.current = 0;
+      return;
+    }
+    if (next === handledModelsRequest.current) return;
+    handledModelsRequest.current = next;
+    lastCategory = 'models';
+    setCategory('models');
+    setDialog('models');
+  }, [openModelsRequest]);
 
   useEffect(() => {
     if (category === 'audio' && connected) onRefreshDevices();
@@ -104,7 +146,7 @@ export function SettingsView({
         </SettingCard>
         <h2>窗口</h2>
         <SettingCard glyph="&#xE7F4;" title="关闭窗口后保留在托盘"
-          description="录音继续运行；点击托盘图标恢复窗口，右键选择“退出”可保存并退出">
+          description="关闭窗口后继续录音。单击托盘图标恢复窗口，右键选择「退出」可保存并退出">
           <button className="ui-button ft-settings-switch" role="switch" aria-checked={configuration.close_to_tray}
             aria-label="关闭窗口后保留在托盘" disabled={locked}
             onClick={() => void run(() => backend_call('window.configure', { close_to_tray: !configuration.close_to_tray }))}>
@@ -117,7 +159,7 @@ export function SettingsView({
         <h2>音频设备</h2>
         {([
           ['microphone', '麦克风', '麦克风', '录制“麦克风”或“系统 + 麦克风”时使用', '\uE720', microphone],
-          ['system', '系统声音', '系统声音设备', '通过 WASAPI 回环采集电脑播放的声音', '\uE767', system],
+          ['system', '系统声音', '系统声音设备', '录制电脑播放的声音，包括远端参会人的语音', '\uE767', system],
         ] as const).map(([kind, title, label, description, glyph, selected]) =>
           <SettingCard key={kind} glyph={glyph} title={title} description={description}>
             <select className="ui-select ft-settings-device" aria-label={label} value={selected ?? ''} disabled={locked || active}
@@ -129,13 +171,28 @@ export function SettingsView({
           </SettingCard>)}
         <div className="ft-settings-actions">
           <button className="ui-button" disabled={locked || active} onClick={onRefreshDevices}><Glyph>{'\uE72C'}</Glyph>刷新设备列表</button>
-          <p>新录音开始时使用这里选择的设备；未选择时跟随系统默认设备。</p>
+          <p>设备选择从下次录制起生效。未选择时使用系统默认设备。</p>
         </div>
+      </>}
+      {category === 'speakers' && <>
+        <h2>发言人识别</h2>
+        <SettingCard glyph="&#xE716;" title="自动区分发言人" description="录制和导入时按声音分组，无需填写参会人名单。关闭声纹识别仍可区分发言人。">
+          <button className="ui-button ft-settings-switch" role="switch" aria-checked={!!identify}
+            aria-label="自动区分发言人" disabled={locked || active || !onIdentify || !onVoices}
+            onClick={() => onIdentify?.(!identify)}><span aria-hidden="true" />{identify ? '开启' : '关闭'}</button>
+        </SettingCard>
+        <SettingCard glyph="&#xE950;" title="声纹库与模型" description="下载发言人识别模型，管理本机声纹和姓名匹配。">
+          <button className="ui-button" disabled={locked || !onVoices} onClick={onVoices}>声纹库与模型…</button>
+        </SettingCard>
       </>}
       {category === 'models' && <>
         <h2>识别模型</h2>
         <SettingCard glyph="&#xE950;" title="本地识别模型" description="下载、切换识别模型，选择运行设备与下载源">
           <button className="ui-button" disabled={locked} onClick={() => setDialog('models')}>管理识别模型…</button>
+        </SettingCard>
+
+        <SettingCard glyph="&#xE82D;" title="自定义词库" description="添加常用词和专业术语，纠正常见识别错误">
+          <button className="ui-button" disabled={locked} onClick={() => setDialog('lexicon')}>管理词库…</button>
         </SettingCard>
       </>}
       {category === 'ai' && <>
@@ -146,7 +203,7 @@ export function SettingsView({
             onManageProfiles();
           }}>管理连接</button>
         </SettingCard>
-        <p>在这里选择总结使用的连接。问答的连接、模型和思考强度可在输入框旁单独选择。</p>
+        <p>此连接用于 AI 总结。会议问答的连接、模型和思考强度可在输入框旁单独设置。</p>
       </>}
       {category === 'templates' && <>
         <h2>提示词模板</h2>
@@ -159,12 +216,13 @@ export function SettingsView({
         <SettingCard glyph="&#xE946;" title={version ? '言川 ' + version : '言川'} description="本地识别 · 遇到问题时可打开诊断日志">
           <button className="ui-button" disabled={busy} onClick={() => void run(open_backend_log)}><Glyph>{'\uE9D9'}</Glyph>打开诊断日志</button>
         </SettingCard>
-        <SettingCard glyph="&#xE703;" title="本地后端" description={connected ? '已连接' : '已断开 · 点击“重新连接”重启本地后端'}>
-          <button className="ui-button" disabled={connected || busy} onClick={onReconnect}>重新连接</button>
+        <SettingCard glyph="&#xE703;" title="本地识别服务" description={connectionState.description}>
+          <button className="ui-button" disabled={!connectionState.canReconnect || busy} onClick={onReconnect}>重新连接</button>
         </SettingCard>
       </>}
     </div>
     {dialog === 'models' && <ModelManagement connected={connected} active={active} onClose={() => setDialog(null)} />}
+    {dialog === 'lexicon' && <LexiconEditor connected={connected} meetingId={meetingId} onClose={() => setDialog(null)} />}
     {dialog === 'templates' && <TemplateEditor configuration={configuration} connected={connected} onClose={() => setDialog(null)} />}
   </section>;
 }

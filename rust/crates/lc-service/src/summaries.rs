@@ -269,14 +269,22 @@ impl SummaryManager for DesktopSummaryManager {
         automatic: bool,
         on_update: Arc<SummaryObserver>,
     ) -> Result<()> {
-        if self.has_running_worker() {
+        if !automatic && self.has_running_worker() {
             return Ok(());
         }
-        let client = (self.factory)(settings)?;
         let minutes = settings
             .interval_minutes
             .filter(|minutes| (1..=120).contains(minutes))
             .ok_or_else(|| ServiceError::request_failed("自动总结间隔须为 1–120 分钟"))?;
+        if automatic
+            && let Some(entry) = self.current()
+            && entry
+                .worker
+                .resume_automatic(Duration::from_secs(minutes as u64 * 60))?
+        {
+            return Ok(());
+        }
+        let client = (self.factory)(settings)?;
         let updates = Arc::new(UpdateGate::new(on_update));
         let gate = updates.clone();
         let worker = SummaryWorker::new(

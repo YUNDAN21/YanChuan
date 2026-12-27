@@ -96,13 +96,23 @@ pub fn assert_disconnected(stream: TcpStream) {
     assert_disconnected_within(stream, CANCEL_LIMIT);
 }
 
-pub fn assert_disconnected_within(mut stream: TcpStream, limit: Duration) {
-    let deadline = Instant::now() + limit;
-    stream.set_read_timeout(Some(limit)).unwrap();
+pub fn assert_disconnected_within(stream: TcpStream, limit: Duration) {
+    observe_disconnect(stream, Instant::now() + limit)
+}
+
+fn check_close_time(observed: Instant, deadline: Instant) {
+    assert!(observed <= deadline, "loopback socket closed too late");
+}
+
+fn observe_disconnect(mut stream: TcpStream, deadline: Instant) {
     let mut bytes = [0; 4096];
     loop {
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .expect("socket still open at deadline");
+        stream.set_read_timeout(Some(remaining)).unwrap();
         match stream.read(&mut bytes) {
-            Ok(0) => return,
+            Ok(0) => return check_close_time(Instant::now(), deadline),
             Ok(_) => assert!(Instant::now() < deadline, "loopback socket remains open"),
             Err(error)
                 if matches!(
@@ -112,7 +122,7 @@ pub fn assert_disconnected_within(mut stream: TcpStream, limit: Duration) {
                         | io::ErrorKind::BrokenPipe
                 ) =>
             {
-                return;
+                return check_close_time(Instant::now(), deadline);
             }
             Err(error) => panic!("loopback socket did not close: {error}"),
         }
@@ -140,7 +150,7 @@ fn cancel_request(
     client: &HttpSummaryClient,
     receive: impl Fn(&TcpListener) -> io::Result<TcpStream>,
     disconnect: Disconnect,
-    lingering: &mut Vec<TcpStream>,
+    lingering: &mut Vec<thread::JoinHandle<()>>,
 ) -> Duration {
     let cancelled = AtomicBool::new(false);
     thread::scope(|scope| {
@@ -162,13 +172,18 @@ fn cancel_request(
         };
         let started = Instant::now();
         cancelled.store(true, Ordering::Release);
+        let limit = match disconnect {
+            Disconnect::Prompt => CANCEL_LIMIT,
+            Disconnect::Deferred => TLS_CLOSE_LIMIT,
+        };
+        let monitor = thread::spawn(move || observe_disconnect(stream, started + limit));
         let error = request.join().unwrap().unwrap_err();
         assert_eq!(error.code, "cancelled");
         let elapsed = started.elapsed();
         assert!(elapsed < CANCEL_LIMIT, "cancellation took {elapsed:?}");
         match disconnect {
-            Disconnect::Prompt => assert_disconnected(stream),
-            Disconnect::Deferred => lingering.push(stream),
+            Disconnect::Prompt => monitor.join().unwrap(),
+            Disconnect::Deferred => lingering.push(monitor),
         }
         elapsed
     })
@@ -355,9 +370,18 @@ pub fn assert_cancel_cycles(
     );
 }
 
-fn drain_disconnects(lingering: &mut Vec<TcpStream>) {
-    // All sockets close concurrently, so checking them in order stays bounded.
-    for stream in lingering.drain(..) {
-        assert_disconnected_within(stream, TLS_CLOSE_LIMIT);
+fn drain_disconnects(lingering: &mut Vec<thread::JoinHandle<()>>) {
+    for monitor in lingering.drain(..) {
+        monitor.join().unwrap();
     }
+}
+
+#[test]
+fn absolute_deadlines_are_independent_of_collection_order() {
+    let start = Instant::now();
+    let closed = start + Duration::from_millis(15100);
+    check_close_time(closed, start + Duration::from_millis(200) + TLS_CLOSE_LIMIT);
+    assert!(
+        std::panic::catch_unwind(|| check_close_time(closed, start + TLS_CLOSE_LIMIT)).is_err()
+    );
 }

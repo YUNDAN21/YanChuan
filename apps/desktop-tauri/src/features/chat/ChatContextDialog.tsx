@@ -53,7 +53,7 @@ export function ChatContextDialog({ capacity, context, meetingId, question, busy
     finally { setSaving(false); }
   }
 
-  return <Modal title="上下文设置" className="ft-chat-context-dialog" onClose={() => { if (!saving) onClose(); }}
+  return <Modal title="上下文设置" className="ft-chat-context-dialog" busy={saving} onClose={() => { if (!saving) onClose(); }}
     footer={<>
       <button type="button" className="ui-button accent" disabled={saving || !usage} onClick={() => void apply('save')}>保存</button>
       <button type="button" className="ui-button" disabled={saving || !meetingId || busy || !usage?.can_compress} onClick={() => void apply('compress')}>保存并压缩</button>
@@ -61,12 +61,12 @@ export function ChatContextDialog({ capacity, context, meetingId, question, busy
     </>}>
     <div className="ft-chat-context-body">
       {loading ? <span className="spinner" role="status" aria-label="正在获取上下文用量" /> : usage && <p className="ft-chat-usage-description">{usageDescription(usage)}</p>}
-      <label>模型上下文容量（token）
+      <label>上下文上限（token）
         <input data-modal-focus className="ui-input" type="number" min={minimumCapacity} max={2147483647} step={1}
           value={input} onChange={event => setInput(event.target.value)} disabled={saving} />
       </label>
-      <p className="muted">压缩只处理早期聊天，最近两轮完整保留。使用当前问答模型，可恢复完整聊天历史。</p>
-      <p className="muted">会议原文由助手按需搜索和读取；整场问题分批查阅。完整转写和导出保持不变。</p>
+      <p className="muted">当前问答模型将较早的对话压缩为摘要，最近两轮保留全文。完整记录可随时恢复。</p>
+      <p className="muted">回答时会查找相关发言。涉及整场会议的问题将分段查阅原文，不影响转写和导出文件。</p>
       {context.summary && <details><summary className="ui-summary">查看聊天历史摘要</summary><p className="ft-chat-history-summary">{context.summary}</p></details>}
       <button type="button" className="ui-button" disabled={saving || !usage || !meetingId || !context.summary || busy}
         onClick={() => void apply('reset')}>恢复完整聊天历史</button>

@@ -41,7 +41,7 @@ fn scratch_error(_: std::io::Error) -> ServiceError {
     ServiceError::request_failed("无法写入临时音频，请检查临时目录的权限和剩余空间。")
 }
 
-fn temporary() -> Result<File> {
+pub(crate) fn temporary() -> Result<File> {
     let path = std::env::temp_dir().join(format!("yanchuan-import-{}.pcm", uuid::Uuid::new_v4()));
     let mut opts = OpenOptions::new();
     opts.create_new(true).read(true).write(true);
@@ -100,7 +100,7 @@ fn finalize(mut file: File) -> Result<File> {
     Ok(file)
 }
 
-fn ffmpeg() -> Option<PathBuf> {
+pub(crate) fn ffmpeg() -> Option<PathBuf> {
     if let Some(exe) = std::env::var_os("YANCHUAN_FFMPEG") {
         let path = PathBuf::from(exe);
         return (path.is_absolute() && path.is_file()).then_some(path);

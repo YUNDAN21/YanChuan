@@ -281,12 +281,8 @@ fn agent_wire_matches_all_eight_python_golden_cases_byte_for_byte() {
             trace.frames,
             strings(&case["request_frames"])
                 .map(|frame| {
-                    // The Python fixture records the client version at capture time.
-                    if agent == "codex" && frame.contains("\"method\": \"initialize\"") {
-                        frame.replace(
-                            "\"version\": \"0.3.0\"",
-                            concat!("\"version\": \"", env!("CARGO_PKG_VERSION"), "\""),
-                        )
+                    if agent == "codex" {
+                        golden::current_client_frame(&frame)
                     } else {
                         frame
                     }

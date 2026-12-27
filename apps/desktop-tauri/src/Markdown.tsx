@@ -3,6 +3,7 @@ import katex from 'katex';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { useMemo, useRef } from 'react';
 import { isTauri } from './bridge';
+import { installTimestampRule } from './features/playback/timestamp';
 import 'katex/dist/katex.min.css';
 
 export const formulaCopy = (latex: string, display: boolean) => display ? '$$\n' + latex.trim() + '\n$$' : '$' + latex.trim() + '$';
@@ -105,15 +106,15 @@ md.core.ruler.after('inline', 'task-list', state => {
     if (first?.type === 'text' && /^\[[ xX]\] /.test(first.content)) first.content = (first.content[1] === ' ' ? '☐ ' : '☑ ') + first.content.slice(4);
   });
 });
-const textRenderer = md.renderer.rules.text!;
-md.renderer.rules.text = (tokens, index, ...rest) => textRenderer(tokens, index, ...rest).replace(/(?<![\d:])(?:\d{1,2}:)?\d{1,2}:\d{2}(?![\d:])/g, value => '<span class="timestamp">' + value + '</span>');
+installTimestampRule(md, 'task-list');
 md.renderer.rules.link_open = (tokens, index, options, _env, renderer) => {
   const token = tokens[index];
   if (!/^(https?:|mailto:)/i.test(String(token.attrGet('href') ?? ''))) token.attrSet('href', '');
   token.attrSet('rel', 'noreferrer noopener');
   return renderer.renderToken(tokens, index, options);
 };
-export const renderMarkdown = (source: string) => md.render(normalizeMath(source));
+export const renderMarkdown = (source: string, interactiveTimestamps = false) =>
+  md.render(normalizeMath(source), { interactiveTimestamps });
 
 export function selectedText(selection: Selection): string {
   const range = selection.getRangeAt(0).cloneRange();
@@ -140,14 +141,29 @@ export function selectedText(selection: Selection): string {
   }
   return serialize(fragment).replace(/\n+$/, '');
 }
-export function Markdown({ text, onError }: { text: string; onError?: (error: unknown) => void }) {
-  const html = useMemo(() => renderMarkdown(text), [text]);
+export function Markdown({ text, onError, onSeekTime }: {
+  text: string;
+  onError?: (error: unknown) => void;
+  onSeekTime?: (seconds: number) => void;
+}) {
+  const interactive = Boolean(onSeekTime);
+  const html = useMemo(() => renderMarkdown(text, interactive), [text, interactive]);
   const container = useRef<HTMLDivElement>(null);
   return <div ref={container} className="markdown" tabIndex={0} dangerouslySetInnerHTML={{ __html: html }} onKeyDown={event => {
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'a') {
       event.preventDefault(); const range = document.createRange(); range.selectNodeContents(container.current!); const selection = getSelection(); selection?.removeAllRanges(); selection?.addRange(range);
     }
   }} onClick={event => {
+    const timestamp = (event.target as Element).closest<HTMLButtonElement>('button.timestamp-button[data-timestamp-seconds]');
+    if (timestamp && onSeekTime) {
+      if (event.detail > 0 && window.getSelection()?.isCollapsed === false) return;
+      const seconds = Number(timestamp.dataset.timestampSeconds);
+      if (Number.isFinite(seconds)) {
+        event.preventDefault();
+        onSeekTime(seconds);
+      }
+      return;
+    }
     const target = (event.target as Element).closest('a');
     if (target) {
       event.preventDefault(); const href = target.getAttribute('href') ?? '';

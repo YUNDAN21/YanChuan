@@ -1,4 +1,34 @@
 import type { CaptionState, MeetingItem, TranslationResult } from '../protocol/types';
+export function captionTail(data: Pick<CaptionState, 'captions' | 'translation_units' | 'translations'>, history = false) {
+  if (history) return data;
+  const units = data.translation_units.slice(-2);
+  const needed = new Set(units.map(unit => unit.key));
+  const translations: TranslationResult[] = [];
+  for (let i = data.translations.length - 1; i >= 0 && needed.size; i--) {
+    const result = data.translations[i];
+    if (needed.delete(result.key)) translations.push(result);
+  }
+  return { captions: data.captions.slice(-2), translation_units: units, translations: translations.reverse() };
+}
+
+// Every frame is a snapshot of its view. A newer pending frame supersedes an unsent one.
+export function latestPublisher<T extends object>(send: (frame: T) => Promise<unknown>, fail: (error: unknown) => void) {
+  let pending: T | undefined;
+  let busy = false;
+  return async (frame: T) => {
+    pending = frame;
+    if (busy) return;
+    busy = true;
+    try {
+      while (pending) {
+        const next = pending;
+        pending = undefined;
+        try { await send(next); } catch (error) { fail(error); }
+      }
+    } finally { busy = false; }
+  };
+}
+
 export function captionWindowExpanded(expanded: boolean, translationSettingsOpen: boolean) {
   return expanded || translationSettingsOpen;
 }

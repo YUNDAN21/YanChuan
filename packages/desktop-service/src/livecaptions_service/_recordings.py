@@ -5,6 +5,7 @@ from dataclasses import replace
 from uuid import uuid4
 
 from livecaptions_meetings.recordings import (
+    MeetingRecording,
     apply_recording_retention,
     plan_recording_retention,
     recording_files,
@@ -14,7 +15,37 @@ from livecaptions_meetings.recordings import (
 )
 
 
+class SessionRecording(MeetingRecording):
+    """Leave the final WAV header to the capture thread while it drains."""
+
+    capture_thread = None
+    capture_done = None
+
+    def capture_active(self):
+        # WASAPI signals completion before the thread itself exits. A normal
+        # stop must still run retention during this short interval.
+        return (
+            self.capture_thread is not None
+            and self.capture_thread.is_alive()
+            and not self.capture_done.is_set()
+        )
+
+
 class RecordingMixin:
+    def _new_recording(self):
+        session_id = self.session_id
+
+        def report(message=None):
+            with self._lock:
+                if self.session_id != session_id or not self.active:
+                    return
+                if message is None:
+                    self._emit_recording()
+                else:
+                    self._emit("error", message)
+
+        return SessionRecording(self.store.directory, report, on_available=report)
+
     def _recording_active_directories(self):
         return [self._recording.path.parent] if self._recording is not None else []
 

@@ -108,7 +108,7 @@ impl ChatContextStore {
         error: &str,
     ) -> Result<()> {
         self.with_db(|db| {
-            if let Some(checkpoint) = checkpoint {
+            let written = if let Some(checkpoint) = checkpoint {
                 db.execute(
                     "UPDATE chat_context SET summary=?,through_message=?,model=?,updated_at=?,status=?,error='',revision=revision+1 WHERE request_id=? AND status='compressing'",
                     rusqlite::params![
@@ -119,13 +119,14 @@ impl ChatContextStore {
                         status,
                         request_id
                     ],
-                )?;
+                )?
             } else {
                 db.execute(
                     "UPDATE chat_context SET status=?,error=?,revision=revision+1 WHERE request_id=? AND status='compressing'",
                     rusqlite::params![status, error, request_id],
-                )?;
-            }
+                )?
+            };
+            if written!=1 {return Err(rusqlite::Error::QueryReturnedNoRows);}
             Ok(())
         })
     }

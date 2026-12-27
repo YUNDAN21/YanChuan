@@ -2,15 +2,7 @@
 
 独立研究项目，不被核心 API 或测试应用导入。依赖及 `.venv` 完全独立，无 Torch、CUDA、音频播放或设备采集。只测试 Silero VAD ONNX 和 Smart Turn v3.2 int8 CPU 的资源开销，尚未接入主识别链路。
 
-在仓库根目录执行：
-
-```powershell
-uv sync --project experiments/endpoint-resources --locked
-uv run --project experiments/endpoint-resources --no-sync python experiments/endpoint-resources/download.py
-uv run --project experiments/endpoint-resources --no-sync python experiments/endpoint-resources/benchmark.py
-```
-
-需要已有公开样本 `data/samples/asr_zh.wav`。下载脚本固定上游 revision、验证 SHA-256，模型放在忽略目录 `models/endpoint-benchmark/`。实验输出位于 `data/verification/endpoint-resources/`，重跑会更新 `silero.json` / `smart.json` / `combined.json`；第一次测量另保留 `*-first.json`。
+实验环境由本目录的 `pyproject.toml` 和 `uv.lock` 声明。旧的 `download.py` 和 `benchmark.py` 包含文件摘要步骤，仅作历史记录，不作为现行操作入口。原实验使用公开样本 `data/samples/asr_zh.wav` 和忽略目录 `models/endpoint-benchmark/` 下的固定版本模型。实验输出位于 `data/verification/endpoint-resources/`，重跑会更新 `silero.json` / `smart.json` / `combined.json`；第一次测量另保留 `*-first.json`。
 
 每个模式使用新进程；ONNX Runtime 强制 CPU，intra/inter 推理线程均设 1、关闭空闲自旋。Silero 采用上游的 512 样本加 64 样本上下文、循环状态约定。Smart Turn 按上游方式归一化并提取最近 8 秒 Whisper 特征，使用 NumPy 特征提取路径；不加载完整 Whisper ASR。
 

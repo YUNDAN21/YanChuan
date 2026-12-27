@@ -1,9 +1,9 @@
 """Desktop use cases without a UI, network server, or process protocol."""
 
 import logging
-import sqlite3
 import threading
-from dataclasses import asdict
+from contextlib import contextmanager
+from dataclasses import asdict, replace
 from pathlib import Path
 from time import monotonic
 from uuid import uuid4
@@ -21,12 +21,11 @@ from livecaptions_meetings import (
     local_agent_version,
     meeting_for_deletion,
 )
-from livecaptions_meetings.recordings import MeetingRecording
 
 from livecaptions_asr.results import StreamEvent
 
 from ._chat import ChatMixin
-from ._recordings import RecordingMixin
+from ._recordings import RecordingMixin, SessionRecording
 from ._settings import SettingsMixin
 from ._summaries import SummaryMixin
 from ._translation import CaptionTranslationMixin
@@ -117,14 +116,12 @@ class DesktopService(
         self.models = model_manager_factory(
             self.root, lambda payload: self._emit("models.download", payload)
         )
+        if hasattr(self.runtime, "device"):
+            self.models.settings = replace(self.models.settings, device=self.runtime.device)
         self._recover_recordings()
 
     def model_inventory(self):
-        inventory = self.models.inventory()
-        inventory["settings"]["device"] = getattr(
-            self.runtime, "device", self.models.settings.device
-        )
-        return inventory
+        return self.models.inventory()
 
     def api_models(self, base_url, api_key="", protocol="chat_completions"):
         """Discover from an editor draft without saving it or changing active clients."""
@@ -302,6 +299,7 @@ class DesktopService(
 
     def note_call(self, action, **params):
         methods = {
+            "tree": self.notes.tree,
             "groups": self.notes.groups,
             "group.create": self.notes.create_group,
             "group.rename": self.notes.rename_group,
@@ -317,7 +315,7 @@ class DesktopService(
             raise ValueError("不支持的笔记操作")
         with self._commands:
             result = methods[action](**params)
-            if action not in {"groups", "list"}:
+            if action not in {"groups", "list", "tree"}:
                 self._emit("notes.changed", {"action": action})
             return result
 
@@ -354,11 +352,7 @@ class DesktopService(
                 self.store = MeetingStore.create(self.root / "data/meetings", title)
                 self._emit("meeting.loaded", self._meeting())
             self._recording = (
-                MeetingRecording(
-                    self.store.directory,
-                    lambda message: self._emit("error", message),
-                    on_available=self._emit_recording,
-                )
+                self._new_recording()
                 if mode == "meeting" and self.settings.recording_retention != "none"
                 else None
             )
@@ -380,7 +374,16 @@ class DesktopService(
                 name="desktop-transcription",
                 daemon=True,
             )
-            self._thread.start()
+            try:
+                self._thread.start()
+            except Exception:
+                self._thread = None
+                try:
+                    if self.store:
+                        self.store.set_status("error", ended=True)
+                finally:
+                    self._release_session(True)
+                raise
             return {"session_id": self.session_id}
 
     def _ingest(self, batch):
@@ -425,8 +428,8 @@ class DesktopService(
                     if self.settings.automatic_summary:
                         try:
                             self._ensure_worker(automatic=True)
-                        except ValueError as exc:
-                            self._summary_update("error", str(exc))
+                        except Exception:  # noqa: BLE001 - summary failures must not stop transcription
+                            self._summary_update("error", "总结启动失败，请检查设置后重试。")
             self._state(state)
 
         try:
@@ -526,33 +529,51 @@ class DesktopService(
                             # The final summary drains on its own thread. The session is released
                             # now, so a slow model never holds up the next meeting or exit.
                             self._ensure_worker().close(drain=self.settings.automatic_summary)
-                        except ValueError as exc:
-                            self._summary_update("error", str(exc))
+                        except Exception:  # noqa: BLE001 - summary failures must not stop transcription
+                            self._summary_update("error", "总结启动失败，请检查设置后重试。")
             except Exception as exc:  # noqa: BLE001 - always release session ownership
                 error = self._error(exc)
                 self._emit("error", error)
             finally:
+                self._release_session(bool(error))
+
+    def _release_session(self, failed):
+        with self._commands:
+            try:
                 self.runtime.on_progress = None
-                with self._commands:
-                    if self._recording is not None:
-                        self._recording.finish()
-                        self._recording = None
-                        try:
-                            self._finish_recording_retention()
-                        except (OSError, ValueError, sqlite3.Error):
-                            self._emit(
-                                "error", "较早的原始录音清理失败，请检查文件占用和目录权限。"
-                            )
-                        self._emit_recording()
+                recording, self._recording = self._recording, None
+                if recording is not None and not (
+                    isinstance(recording, SessionRecording) and recording.capture_active()
+                ):
+                    recording.finish()
+                    self._finish_recording_retention()
+                    self._emit_recording()
+            except Exception:  # noqa: BLE001 - always release session ownership
+                self._emit("error", "录音收尾失败，请检查会议目录权限和磁盘空间。")
+            finally:
                 with self._lock:
                     self._runner = None
                     self.requested_source = None
                     self.active = False
-                    self._state("error" if error else "ended")
-                    self._arm_idle_unload()
+                    self._state("error" if failed else "ended")
+                    try:
+                        self._arm_idle_unload()
+                    except Exception:  # noqa: BLE001 - timer failures cannot suppress finished
+                        self._emit("error", "无法启动空闲卸载计时器。")
                     self._emit("finished", None)
 
-    def stop(self, *, cancel=False):
+    @contextmanager
+    def meeting_command(self, meeting_id):
+        with self._commands:
+            self._require_chat_meeting(meeting_id)
+            yield
+
+    def stop(self, *, cancel=False, session_id=None):
+        if session_id is not None:
+            with self._commands:
+                if session_id != self.session_id:
+                    raise ValueError("会话已切换，请重新操作")
+                return self.stop(cancel=cancel)
         if cancel:
             self._cancel.set()
         self._stop.set()
@@ -577,16 +598,28 @@ class DesktopService(
         if not (directory / "meeting.sqlite3").is_file():
             raise ValueError("会议记录不存在")
         with self._commands:
-            self._retire()
-            resumed = self._resume_background(str(directory))
+            if self.active:
+                raise RuntimeError("请先结束当前任务")
+            candidate = MeetingStore(directory)
+            try:
+                if not candidate.metadata.get("id"):
+                    raise ValueError("会议记录缺少标识")
+                candidate.retry_export()
+                self._retire()
+                resumed = self._resume_background(str(directory))
+            except Exception:
+                candidate.close()
+                raise
             # A resumed summary reports progress under this lock, so holding it until the
             # snapshot is published keeps a newer summary event from arriving before it.
             with self._lock:
                 if resumed:
+                    candidate.close()
                     self.worker, self.store = resumed
+                    if self.worker.pending:
+                        self.summary_state = "正在总结…"
                 else:
-                    self.store = MeetingStore(directory)
-                self.store.retry_export()
+                    self.store = candidate
                 # One read serves both the event and the response; both are only serialized.
                 meeting = self._meeting()
                 self._emit("meeting.loaded", meeting)
@@ -670,6 +703,8 @@ class DesktopService(
             worker.close(drain=False)
         for worker in draining:
             worker.wait(max(0.0, deadline - monotonic()))
+            if worker.running:
+                worker.abandon()
         if self.translation_worker:
             self.translation_worker.close()
         with self._commands:

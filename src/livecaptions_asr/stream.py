@@ -113,20 +113,27 @@ class PCMStream:
         self._busy = True
         try:
             yield
-        except BaseException:
-            self._discard()
+        except BaseException as original:
+            if not self._closed:
+                try:
+                    self._discard()
+                except BaseException as cleanup:  # noqa: BLE001 - keep the original stream failure
+                    original.add_note(f"清理未完成：{type(cleanup).__name__}")
             raise
         finally:
             self._busy = False
 
     def _discard(self):
+        if self._closed:
+            return
         self._closed = True
-        if close := getattr(self.segmenter, "close", None):
-            close()
         self._blocks.clear()
         self._pending = np.empty(0, dtype=np.float32)
-        # Drop any pending semantic text as well, without emitting or saving it.
-        self.grouper.flush()
+        try:
+            if close := getattr(self.segmenter, "close", None):
+                close()
+        finally:
+            self.grouper.flush()
 
     def cancel(self) -> None:
         """Discard the unfinished sentence without another model call."""
@@ -222,7 +229,7 @@ class PCMStream:
                 yield from self._recognize(window)
             for sentence in self.grouper.flush():
                 yield StreamEvent("sentence", sentence=sentence)
-            if close := getattr(self.segmenter, "close", None):
-                close()
             self._closed = True
             self._blocks.clear()
+            if close := getattr(self.segmenter, "close", None):
+                close()

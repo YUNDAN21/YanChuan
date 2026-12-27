@@ -38,7 +38,25 @@ fn test_defaults_legacy_and_settings_validation() {
     let config = service.configuration().unwrap();
     assert_eq!(config.recording_retention, "none");
     assert_eq!(config.recording_retention_count, 10);
-    assert_eq!(config.recording_bytes_per_hour, 115_200_044);
+    assert_eq!(config.recording_bytes_per_hour, 230_400_044);
+    assert_eq!(config.recording_kbps, 0);
+    assert!(
+        service
+            .configure_recording_quality("none", 10, None, Some(18))
+            .is_err()
+    );
+    for k in [16, 24, 32, 0] {
+        let saved = service
+            .configure_recording_quality("none", 10, None, Some(k))
+            .unwrap();
+        assert_eq!(saved.recording_kbps, k);
+        assert_eq!(
+            MeetingSettings::load(&root.path().join("data/meeting-settings.json"))
+                .unwrap()
+                .recording_kbps,
+            k
+        );
+    }
     for count in [1, 999] {
         service
             .configure_recording_retention("recent", count, None)

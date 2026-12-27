@@ -11,9 +11,12 @@ from oracle_common import (
     CASES,
     MODES,
     ORACLE,
+    PACKET,
+    RATE,
     ROOT,
     SYNTHETIC,
     SYNTHETIC_NAMES,
+    THREADS,
     TOOLS,
     input_name,
     run_name,
@@ -50,24 +53,68 @@ def scenarios(cases, modes, languages):
                         yield case, mode, language, source
 
 
-def run_result(path, expects_short):
+def run_result(path, expects_short, expected=None):
+    if path.with_suffix(".jsonl.tmp").exists():
+        return "incomplete_record", None
     if not path.is_file():
         return "missing_record", None
-    with path.open(encoding="utf-8") as stream:
-        for line in stream:
-            last = line
     try:
-        end = json.loads(last)
-    except (json.JSONDecodeError, UnboundLocalError):
+        with path.open(encoding="utf-8") as stream:
+            meta = json.loads(next(stream))
+            if not isinstance(meta, dict) or meta.get("kind") != "meta":
+                return "invalid_record", None
+            if expected and any(meta.get(key) != value for key, value in expected.items()):
+                return "wrong_scenario", None
+            kinds, end, probes, frames = set(), None, 0, 0
+            for line in stream:
+                row = json.loads(line)
+                if not isinstance(row, dict) or end is not None:
+                    return "invalid_record", None
+                kind = row.get("kind")
+                if kind in {"vad", "endpoint"} and (
+                    type(row["p"]) not in (int, float) or not 0 <= row["p"] <= 1
+                ):
+                    return "invalid_record", None
+                if kind == "vad":
+                    if type(row["frame"]) is not int or row["frame"] != frames:
+                        return "invalid_record", None
+                    frames += 1
+                    kinds.add(kind)
+                elif kind == "end":
+                    end = row
+                elif kind == "endpoint":
+                    if type(row["probe"]) is not int or row["probe"] != probes:
+                        return "invalid_record", None
+                    if probes < 3:
+                        base = path.parent / "features" / f"{path.stem}__probe{probes}.f32"
+                        info = json.loads(base.with_suffix(".json").read_text("utf-8"))
+                        if (info != {"dtype": "f32", "shape": [1, 80, 800]}
+                                or base.stat().st_size != 80 * 800 * 4):
+                            return "invalid_record", None
+                    probes += 1
+                elif kind in {"feed", "window", "asr", "event", "chunk", "state", "warning"}:
+                    kinds.add(kind)
+                else:
+                    return "invalid_record", None
+        if end is None:
+            return "missing_end", None
+        error = end.get("error_code")
+        if expects_short:
+            ok = end.get("ok") is False and error == "audio_too_short"
+            return ("expected_error" if ok else "failed"), error
+        if end.get("ok") is not True or error is not None:
+            return "failed", error
+        required = {"chunk", "asr", "event"} if meta["mode"] == "M5" else {"vad"}
+        if (not required <= kinds or meta.get("pcm_source") != "recorded"
+                or type(meta["input_samples"]) is not int
+                or type(meta["appended_silence_samples"]) is not int
+                or meta["input_samples"] <= 0 or meta["appended_silence_samples"] < 0
+                or path.with_suffix(".f32").stat().st_size !=
+                4 * (meta["input_samples"] + meta["appended_silence_samples"])):
+            return "incomplete_record", None
+        return "passed", None
+    except (OSError, ValueError, TypeError, KeyError, StopIteration):
         return "invalid_record", None
-    if not isinstance(end, dict):
-        return "invalid_record", None
-    if end.get("kind") != "end":
-        return "missing_end", None
-    error = end.get("error_code")
-    if expects_short:
-        return ("expected_error" if error == "audio_too_short" else "failed"), error
-    return ("passed" if end.get("ok") is True else "failed"), error
 
 
 def main():
@@ -112,11 +159,14 @@ def main():
             "record": path.name,
         }
         results.append(result)
+        expected = {key: result[key] for key in ("case", "mode", "language", "input")}
+        expected.update(device=args.device, threads=THREADS,
+                        packet_samples={"M1": PACKET, "M3": PACKET, "M4": RATE, "M5": None}[mode])
         if args.budget_seconds and perf_counter() - started >= args.budget_seconds and not required:
             result["status"] = "deferred_budget"
             continue
         if args.skip_existing:
-            status, error = run_result(path, is_short)
+            status, error = run_result(path, is_short, expected)
             if status in ("passed", "expected_error"):
                 result.update(status=status, error_code=error, reused=True)
                 continue
@@ -155,7 +205,7 @@ def main():
         if not path.is_file() or path.stat().st_mtime_ns == before:
             status, error = "missing_new_record", None
         else:
-            status, error = run_result(path, is_short)
+            status, error = run_result(path, is_short, expected)
         expected_exit = {"passed": 0, "expected_error": 1}.get(status)
         if expected_exit is not None and process.returncode != expected_exit:
             status = "failed_exit"

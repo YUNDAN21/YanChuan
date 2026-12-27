@@ -36,6 +36,43 @@ fn assert_window(capture: &Recording, start: f64, end: f64, value: f32) {
 }
 
 #[test]
+fn continuous_batches_do_not_overlap_or_insert_silence() {
+    let _serial = RECORDING_TEST.lock();
+    let host = FakeHost::default();
+    let capture = active_system(&host);
+    let pcm: Vec<_> = (1..=2048).map(|n| n as f32 / 4096.).collect();
+    host.time(100.128);
+    for part in pcm.chunks_exact(1024) {
+        host.latest(System).pcm(part, 0);
+    }
+    capture.stop().unwrap();
+    let audio = capture.window(0., 0.128).unwrap();
+    assert_eq!(audio.samples().len(), pcm.len());
+    assert_eq!(
+        audio.samples().iter().zip(&pcm).position(|(a, b)| a != b),
+        None
+    );
+}
+
+#[test]
+fn batches_at_48k_follow_samples_across_10ms_delivery_boundaries() {
+    let _serial = RECORDING_TEST.lock();
+    let host = FakeHost::new(vec![device(System, 48000, 1)]);
+    let capture = active_system(&host);
+    for block in 1..=15 {
+        let packets = (block * 1024 + 479) / 480;
+        host.time(100. + packets as f64 * 0.01);
+        host.latest(System).pcm(&[0.4; 1024], 0);
+    }
+    capture.stop().unwrap();
+    let audio = capture.window(0., 0.32).unwrap();
+    assert_eq!(audio.samples().len(), 5120);
+    for (i, &v) in audio.samples().iter().enumerate() {
+        assert!((0.2..0.55).contains(&v), "sample {i} = {v}");
+    }
+}
+
+#[test]
 fn test_switch_preserves_timeline_pcm_gain_and_single_owner() {
     let _serial = RECORDING_TEST.lock();
     let host = FakeHost::default();
@@ -118,6 +155,72 @@ fn test_stop_while_device_opens_settles_every_request() {
     assert_eq!(capture.status().source.as_deref(), Some("system"));
     assert_eq!(host.count("close", Microphone), 1);
     assert_eq!(host.count("close", System), 1);
+}
+
+#[test]
+fn stop_during_switch_keeps_queued_pcm_and_tail_without_extending_archive() {
+    let _serial = RECORDING_TEST.lock();
+    let host = FakeHost::default();
+    let dir = TempDir::new();
+    let writer = Arc::new(Writer::default());
+    let capture = host.recording(
+        "system",
+        RecordingOptions {
+            backlog: Some(Arc::new(RecordingBacklog::new(
+                Arc::new(PcmSpool::new(Some(dir.path().to_owned()))),
+                writer.clone(),
+            ))),
+            ..Default::default()
+        },
+    );
+    capture.start().unwrap();
+    let input = host.latest(System);
+    let (entered, release) = host.gate("start", Microphone);
+    let change = capture.set_source("both").unwrap();
+    entered.recv_timeout(WAIT).unwrap();
+    let end = (1024.0 + 127.0) / 16000.0;
+    host.time(100.0 + end);
+    capture.request_stop();
+    // The input clock was sampled before the owner acquired the stop lock.
+    let mut control = None;
+    host.emit_at(100.064, || control = Some(input.pcm(&[0.2; 1024], 0)));
+    host.time(101.0);
+    if control == Some(CallbackControl::Continue) {
+        input.pcm(&[0.7; 127], lc_capture::INPUT_TAIL);
+    }
+    release.send(()).unwrap();
+    capture.stop().unwrap();
+    assert!(change.wait_timeout(WAIT).unwrap().is_err());
+    assert_eq!(control, Some(CallbackControl::Continue));
+    assert_eq!(capture.status().duration_seconds, end);
+    assert_eq!(writer.bytes.lock().len(), (1024 + 127) * 2);
+    assert_window(&capture, 0.0, 0.064, 0.2);
+    assert_window(&capture, 0.064, end, 0.7);
+    assert!(capture.warnings().is_empty());
+    capture.close().unwrap();
+}
+
+#[test]
+fn retiring_input_keeps_only_the_pre_switch_prefix_of_a_full_packet() {
+    let _serial = RECORDING_TEST.lock();
+    let host = FakeHost::default();
+    let capture = active_system(&host);
+    let input = host.latest(System);
+    let (entered, release) = host.gate("stop", System);
+    host.time(100.040);
+    let change = capture.set_source("microphone").unwrap();
+    entered.recv_timeout(WAIT).unwrap();
+    host.time(100.064);
+    let control = input.pcm(&[0.8; 1024], 0);
+    host.latest(Microphone).pcm(&[0.4; 384], 0);
+    release.send(()).unwrap();
+    assert_eq!(change.wait_timeout(WAIT).unwrap().unwrap(), "microphone");
+    capture.stop().unwrap();
+    assert_eq!(control, CallbackControl::Stop);
+    assert_window(&capture, 0.0, 0.040, 0.8);
+    assert_window(&capture, 0.040, 0.064, 0.4);
+    assert!(capture.warnings().is_empty());
+    capture.close().unwrap();
 }
 
 #[test]
@@ -669,6 +772,9 @@ fn stop_preserves_partial_tail_at_sample_precision_and_reports_cache_failure() {
     host.time(100.2 + 127.0 / 16000.0);
     capture.request_stop();
     entered.recv_timeout(WAIT).unwrap();
+    // Simulate SessionRunner cleanup after a stop timeout, before final persist.
+    capture.close().unwrap();
+    assert_eq!(*writer.finishes.lock(), 0);
     host.time(101.0);
     input.pcm(&[0.7; 127], lc_capture::INPUT_TAIL);
     release.send(()).unwrap();
@@ -676,6 +782,7 @@ fn stop_preserves_partial_tail_at_sample_precision_and_reports_cache_failure() {
     assert_eq!(capture.status().duration_seconds, 3327.0 / 16000.0);
     let bytes = writer.bytes.lock();
     assert_eq!(bytes.len(), 3327 * 2);
+    assert!(*writer.finishes.lock() > 0);
     assert!(
         bytes[6400..]
             .chunks_exact(2)
@@ -684,6 +791,7 @@ fn stop_preserves_partial_tail_at_sample_precision_and_reports_cache_failure() {
     let warnings = capture.warnings();
     assert_eq!(warnings.len(), 2);
     assert!(warnings[0].contains("不连续"));
+    assert_eq!(capture.continuity()[1].unknown, 2);
     assert!(warnings[1].contains("缓存读写失败"));
     capture.close().unwrap();
 }
@@ -747,4 +855,107 @@ fn backlog_keeps_unread_audio_at_89_and_91_seconds_and_releases_after_consume() 
     assert_pcm(&spool.samples(90.0, 91.0).unwrap(), 0.5, 1e-4);
     capture.close().unwrap();
     assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+}
+
+#[test]
+fn discontinuities_count_per_input_across_switches_without_mutating_pcm() {
+    use lc_capture::ContinuityEvent::*;
+    let _serial = RECORDING_TEST.lock();
+    let host = FakeHost::new(vec![device(Microphone, 16000, 1), device(System, 48000, 2)]);
+    let capture = active_system(&host);
+    let system = host.latest(System);
+    system.continuity(StartDiscontinuity);
+    assert!(capture.warnings().is_empty());
+    let gap = Anomaly {
+        missing_frames: Some(48),
+        timestamp_error: false,
+    };
+    system.continuity(gap);
+    system.continuity(gap);
+    assert_eq!(capture.continuity()[1].missing_frames, 96);
+    assert_eq!(capture.continuity()[1].missing_seconds, 0.002);
+    assert_eq!(capture.warnings().len(), 1);
+    assert!(capture.warnings()[0].contains("2 次"));
+    host.time(100.1);
+    system.emit(0.3, 0.1);
+    assert_eq!(switch(&capture, "both"), "both");
+    let microphone = host.latest(Microphone);
+    microphone.continuity(StartDiscontinuity);
+    microphone.continuity(Anomaly {
+        missing_frames: None,
+        timestamp_error: true,
+    });
+    microphone.continuity(Anomaly {
+        missing_frames: None,
+        timestamp_error: false,
+    });
+    system.continuity(gap);
+    host.time(100.2);
+    system.emit(0.3, 0.1);
+    microphone.emit(0.2, 0.1);
+    assert_eq!(switch(&capture, "microphone"), "microphone");
+    system.continuity(gap); // retired route
+    assert_eq!(switch(&capture, "both"), "both");
+    host.latest(System).continuity(StartDiscontinuity);
+    capture.stop().unwrap();
+    let [mic, sys] = capture.continuity();
+    assert_eq!(
+        (mic.starts, mic.anomalies, mic.timestamp_errors, mic.unknown),
+        (1, 2, 1, 2)
+    );
+    assert_eq!((sys.starts, sys.anomalies, sys.missing_frames), (2, 3, 144));
+    assert!(capture.warnings()[1].contains("3.00 毫秒"));
+    assert_eq!(capture.warnings().len(), 2);
+    let audio = capture.window(0., 0.2).unwrap();
+    assert_eq!(audio.samples().len(), 3200);
+    assert!((audio.samples()[800] - 0.3).abs() < 0.002);
+    assert!((audio.samples()[2400] - 0.25).abs() < 0.002);
+    capture.close().unwrap();
+}
+
+#[test]
+fn switch_reports_early_packets_only_for_the_input_that_actually_started() {
+    use lc_capture::ContinuityEvent::*;
+    let _serial = RECORDING_TEST.lock();
+    let host = FakeHost::default();
+    let capture = active_system(&host);
+    let gap = Anomaly {
+        missing_frames: Some(16),
+        timestamp_error: false,
+    };
+    let mut attempts = Vec::new();
+    for deny in [true, false] {
+        host.fail_start(deny.then_some(Microphone));
+        let (entered, release) = host.gate("start", Microphone);
+        let switched = capture.set_source("both").unwrap();
+        entered.recv_timeout(WAIT).unwrap();
+        let stream = host.latest(Microphone);
+        stream.continuity(StartDiscontinuity);
+        stream.continuity(gap);
+        stream.pcm(&[0.2; 128], 2);
+        attempts.push((stream, capture.continuity()[0]));
+        release.send(()).unwrap();
+        assert_eq!(switched.wait_timeout(WAIT).unwrap().is_err(), deny);
+    }
+    let accepted = capture.continuity()[0];
+    assert_eq!(switch(&capture, "system"), "system");
+    for (input, _) in &attempts {
+        input.pcm(&[0.2; 128], 2);
+        input.continuity(gap);
+    }
+    capture.stop().unwrap();
+    assert_eq!(attempts[0].1, Default::default());
+    assert_eq!(attempts[1].1, Default::default());
+    assert_eq!(
+        (
+            accepted.starts,
+            accepted.anomalies,
+            accepted.unknown,
+            accepted.missing_frames
+        ),
+        (1, 2, 1, 16)
+    );
+    assert_eq!(capture.continuity()[0], accepted);
+    assert_eq!(capture.continuity()[1], Default::default());
+    capture.close().unwrap();
 }

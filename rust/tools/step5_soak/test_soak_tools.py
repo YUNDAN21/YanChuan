@@ -389,11 +389,21 @@ def test_analyzer_summary_and_incomplete_plan(tmp_path):
     assert len(report["sentence_alignments"]) == 3
     assert report["variant_medians"]["python"]["runs"] == 2
     assert "PASS" in markdown(report)
+    path = tmp_path / "rust-01/meeting-01/run.json"
+    row = json.loads(path.read_text("utf-8"))
+    write_json(path, {**row, "errors": ["fixture error"]})
+    assert analyze(tmp_path, manifest)["status"] == "failed"
+    write_json(path, row)
+    for mismatch in ({"loops":10}, {"speed":2}, {"device":"cpu"}):
+        write_json(tmp_path / "plan.json", {"groups":groups, **mismatch})
+        with pytest.raises(ValueError, match="does not match plan"):
+            analyze(tmp_path, manifest)
+    write_json(tmp_path / "plan.json", {"groups": groups, "loops": 2, "speed": 12})
     write_json(tmp_path / "manifest.json", manifest)
     subprocess.run(
         [
             sys.executable,
-            str(HERE / "analyze_soak.py"),
+            "-B", "-X", "utf8", str(HERE / "analyze_soak.py"),
             "--run-dir",
             str(tmp_path),
             "--manifest",

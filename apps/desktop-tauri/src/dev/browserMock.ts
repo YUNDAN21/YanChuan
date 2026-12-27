@@ -217,6 +217,7 @@ export function createBrowserMock(query: URLSearchParams, channel: Pick<Broadcas
       case 'open_directory':
       case 'reveal_file':
       case 'open_backend_log': break;
+      case 'lexicon_export': result = false; break;
       case 'pick_folder': result = 'TAURI_UI_PREVIEW_FIXTURE/models'; break;
       case 'pick_model_file': result = 'TAURI_UI_PREVIEW_FIXTURE/models/preview.gguf'; break;
       case 'captions_resize': window.resizeTo(780, args.expanded ? 600 : 290); break;

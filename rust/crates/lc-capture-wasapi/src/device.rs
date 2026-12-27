@@ -1,7 +1,9 @@
 use std::io;
 use std::ptr::NonNull;
 
-use lc_capture::{AudioHost, AudioInput, Device, DeviceKind, InputCallback};
+use lc_capture::{
+    AudioHost, AudioInput, Clock, Device, DeviceKind, InputCallback, TimedInputCallback,
+};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Foundation::{E_ACCESSDENIED, ERROR_NOT_FOUND, RPC_E_CHANGED_MODE};
 use windows::Win32::Media::Audio::{
@@ -72,21 +74,55 @@ impl AudioHost for WasapiHost {
         frames_per_buffer: usize,
         callback: InputCallback,
     ) -> io::Result<Box<dyn AudioInput>> {
-        if frames_per_buffer != CALLBACK_FRAMES
-            || channels == 0
-            || channels != device.channels.min(2)
-            || sample_rate == 0
-            || sample_rate != device.sample_rate
-            || device.id.is_empty()
-            || device.id.contains('\0')
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "WASAPI 音频输入参数无效。",
-            ));
-        }
-        Ok(Box::new(Input::open(device.clone(), channels, callback)?))
+        validate_input(device, channels, sample_rate, frames_per_buffer)?;
+        Ok(Box::new(Input::open(
+            device.clone(),
+            channels,
+            callback,
+            None,
+        )?))
     }
+
+    fn open_timed_input(
+        &self,
+        device: &Device,
+        channels: u16,
+        clock: &dyn Clock,
+        callback: TimedInputCallback,
+    ) -> io::Result<Box<dyn AudioInput>> {
+        validate_input(device, channels, device.sample_rate, CALLBACK_FRAMES)?;
+        let qpc = crate::PerformanceCounterClock::new()?;
+        let offset = clock.now() - qpc.now();
+        let events = callback.clone();
+        Ok(Box::new(Input::open(
+            device.clone(),
+            channels,
+            std::sync::Arc::new(move |event| events(event, None)),
+            Some((callback, offset)),
+        )?))
+    }
+}
+
+fn validate_input(
+    device: &Device,
+    channels: u16,
+    sample_rate: u32,
+    frames_per_buffer: usize,
+) -> io::Result<()> {
+    if frames_per_buffer != CALLBACK_FRAMES
+        || channels == 0
+        || channels != device.channels.min(2)
+        || sample_rate == 0
+        || sample_rate != device.sample_rate
+        || device.id.is_empty()
+        || device.id.contains('\0')
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "WASAPI 音频输入参数无效。",
+        ));
+    }
+    Ok(())
 }
 
 fn collect_devices(

@@ -223,6 +223,39 @@ fn test_null_result_reports_inference_error_without_freeing_null() {
 }
 
 #[test]
+fn failed_parameter_restore_discards_the_session_once() {
+    let _fake = setup();
+    let dir = TestDir::new();
+    for null_result in [false, true] {
+        let engine = engine(&dir);
+        engine.load().unwrap();
+        {
+            let mut state = STATE.lock();
+            state.calls.clear();
+            state.fail_tokens = Some(512);
+            state.null_result = null_result;
+        }
+        assert_eq!(engine.warmup().unwrap_err().code, "native_parameter_failed");
+        assert_eq!(engine.status().state, EngineState::Error);
+        engine.close().unwrap();
+        assert_eq!(
+            STATE
+                .lock()
+                .calls
+                .iter()
+                .filter(|c| matches!(c, Call::Close(_)))
+                .count(),
+            1
+        );
+        STATE.lock().fail_tokens = None;
+        STATE.lock().null_result = false;
+        engine.load().unwrap();
+        assert_eq!(engine.status().load_count, 2);
+        engine.close().unwrap();
+    }
+}
+
+#[test]
 fn test_bounded_warmup_restores_generation_limit_even_after_failure() {
     let _fake = setup();
     let mut options = cpu_options();

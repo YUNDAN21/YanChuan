@@ -19,7 +19,7 @@ async function main() {
 void main().catch(error => {
   document.documentElement.dataset.theme = 'light';
   const panel = document.createElement('div'); panel.className = 'startup-error';
-  const title = document.createElement('h1'); title.className = 'shell-heading'; title.textContent = '无法连接本地后端';
+  const title = document.createElement('h1'); title.className = 'shell-heading'; title.textContent = '无法连接本地服务';
   const detail = document.createElement('p'); detail.textContent = String(error);
   const retry = document.createElement('button'); retry.className = 'ui-button'; retry.textContent = '重新连接'; retry.onclick = () => location.reload();
   panel.append(title, detail, retry); document.getElementById('root')!.replaceChildren(panel);

@@ -113,15 +113,16 @@ $rsRouter = Read-Source 'rust/crates/lc-backend/src/router.rs'
 $rsSettings = Read-Source 'rust/crates/lc-service/src/settings.rs'
 $rsNotes = ($rsSettings -split 'match action \{', 2)[1] -split '_ =>', 2
 $pyNotes = ($pyService -split 'def note_call\(', 2)[1] -split 'if action not in methods', 2
-$docMethods = @(Find-Names $doc '(?m)^\| `(?<name>[a-z0-9_.]+)` \|')
+$docMethods = @(foreach ($row in [regex]::Matches($doc, '(?m)^\|\s*(?<methods>[^|\r\n]+)\|')) {
+    Find-Names $row.Groups['methods'].Value '`(?<name>[a-zA-Z0-9_.]+)`'
+})
 $docMethods += @(Find-Names $doc '(?m)^`(?<name>models\.[a-z]+)`')
 $docMethods += @(Find-Names $doc '`(?<name>models\.cancel)`')
-$pyMethods = @(Find-Names $pyRouter 'method\s*==\s*"(?<name>[a-z0-9_.]+)"')
+$pyMethods = @(Find-Names $pyRouter 'method\s*==\s*"(?<name>[a-zA-Z0-9_.]+)"')
 $pyMethods += @(Find-Names $pyNotes[0] '(?m)^\s*"(?<name>[a-z0-9_.]+)": self\.notes\.' | ForEach-Object { "notes.$_" })
-# Only dispatch's match arms, including both names in the grouped recordings arm.
+# Include every string in a grouped method pattern, even across lines.
 $rsDispatch = ($rsRouter -split 'match method \{', 2)[1] -split '(?m)^fn success', 2
-$rsMethods = @(Find-Names $rsDispatch[0] '(?m)^\s*"(?<name>[a-z0-9_.]+)"\s*(?=\||=>)')
-$rsMethods += @(Find-Names $rsDispatch[0] '\|\s*"(?<name>[a-z0-9_.]+)"\s*=>')
+$rsMethods = @(Find-Names $rsDispatch[0] '(?m)(?:^\s*|\|\s*)"(?<name>[a-zA-Z0-9_.]+)"\s*(?=\||=>)')
 $rsMethods += @(Find-Names $rsNotes[0] '(?m)^\s*"(?<name>[a-z0-9_.]+)"\s*=>' | ForEach-Object { "notes.$_" })
 
 $pyEvents = @(foreach ($file in Get-SourceFiles 'packages/desktop-service/src' '.py') {

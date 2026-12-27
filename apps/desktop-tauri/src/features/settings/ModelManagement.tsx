@@ -5,16 +5,19 @@ import { subscribeEvent } from '../../state/events';
 import { IconButton } from '../../ui/IconButton';
 import { InfoBar } from '../../ui/InfoBar';
 import { Modal } from '../../ui/Modal';
-import { downloadProgress, errorMessage } from './settingsOperations';
+import { DownloadProgress } from '../../ui/TaskProgress';
+import { errorMessage } from './settingsOperations';
 
 function sourcesFor(inventory: ModelInventory) {
   return inventory.sources?.length ? inventory.sources : ['huggingface'];
 }
 
+// Remember only a requested download while the active configuration is unchanged.
+let downloadingDraft: { base: string; selection: ModelPreferences } | undefined;
 function modelDraft(inventory: ModelInventory): ModelPreferences {
   const sources = sourcesFor(inventory);
   return {
-    ...inventory.settings, directory: inventory.directory,
+    ...inventory.settings,
     source: sources.includes(inventory.settings.source) ? inventory.settings.source : sources[0],
   };
 }
@@ -33,7 +36,7 @@ export function ModelManagement({ connected, active, onClose }: { connected: boo
   const downloading = download?.state === 'downloading';
   const editable = connected && !active && !downloading && !operation && !loading && !!draft?.selected_model;
   const native = inventory ? (inventory.runtime ?? 'crispasr').startsWith('crispasr') : false;
-  const status = download?.message || '选择模型和目录后，可下载或直接使用已有模型';
+  const status = download?.state === 'completed' && download.target !== 'speakers' ? '下载完成。选择「保存并使用」以启用当前配置。' : download?.message || '选择模型和目录后，可下载或直接使用已有模型';
 
   async function refresh() {
     const request = ++inventoryRequest.current;
@@ -42,7 +45,8 @@ export function ModelManagement({ connected, active, onClose }: { connected: boo
       const data = await backend_call('models.list');
       if (request !== inventoryRequest.current) return;
       setInventory(data);
-      setDraft(current => current ?? modelDraft(data));
+      if (downloadingDraft?.base !== JSON.stringify(data.settings)) downloadingDraft = undefined;
+      setDraft(current => current ?? downloadingDraft?.selection ?? modelDraft(data));
       if (downloadRevision.current === before) setDownload(data.download);
     } catch (failure) {
       if (request === inventoryRequest.current) setError(errorMessage(failure));
@@ -87,24 +91,32 @@ export function ModelManagement({ connected, active, onClose }: { connected: boo
     setError('');
     try {
       if (action === 'cancel') {
-        await backend_call('models.cancel');
+        if (download?.target !== 'recognition' || download.generation === undefined) {
+          throw new Error('无法确认当前下载任务，请重新打开模型管理。');
+        }
+        if (!await backend_call('models.cancel', { target: download.target, generation: download.generation })) {
+          await refresh();
+        }
       } else if (action === 'pick' && picker) {
         const path = await (picker === 'directory' ? pick_folder() : pick_model_file());
         if (before === connection.current && path !== null) edit({ [picker]: path });
       } else if (draft) {
         inventoryRequest.current++;
-        const saved = await backend_call('models.configure', {
+        const selection = {
           selected_model: draft.selected_model, device: draft.device, source: draft.source,
-          directory: draft.directory?.trim() ?? '', model_file: native ? draft.model_file?.trim() || null : null,
-        });
-        if (before !== connection.current) return;
-        setInventory(saved);
-        setDraft(modelDraft(saved));
+          directory: draft.directory?.trim() || null, model_file: native ? draft.model_file?.trim() || null : null,
+        };
         if (action === 'save') {
+          const saved = await backend_call('models.configure', { ...selection, require_ready: true });
+          downloadingDraft = undefined;
+          if (before !== connection.current) return;
+          setInventory(saved);
+          setDraft(modelDraft(saved));
           onClose();
         } else {
           const started = downloadRevision.current;
-          const result = await backend_call('models.download');
+          const result = await backend_call('models.download', selection);
+          if (inventory) downloadingDraft = { base: JSON.stringify(inventory.settings), selection };
           if (before === connection.current && started === downloadRevision.current) setDownload(result);
         }
       }
@@ -115,14 +127,16 @@ export function ModelManagement({ connected, active, onClose }: { connected: boo
     }
   }
 
+  const closingDisabled = operation === 'save' || operation === 'download' || operation === 'pick';
   function close() {
-    if (operation !== 'save' && operation !== 'download' && operation !== 'pick') onClose();
+    if (!closingDisabled) onClose();
   }
 
-  return <Modal title="模型管理" className="ft-settings-model-modal" onClose={close}
+  return <Modal title="模型管理" className="ft-settings-model-modal" busy={closingDisabled} backdropClose={false} onClose={close}
     footer={<>
-      <button className="ui-button accent" disabled={!editable} onClick={() => void perform('save')}>保存并使用</button>
-      <button className="ui-button" disabled={operation === 'save' || operation === 'download' || operation === 'pick'} onClick={close}>关闭</button>
+      {downloading && download && <DownloadProgress download={download} />}
+      <button type="button" className="ui-button accent" disabled={!editable} onClick={() => void perform('save')}>保存并使用</button>
+      <button type="button" className="ui-button" data-modal-close disabled={closingDisabled} onClick={close}>关闭</button>
     </>}>
     <div className="ft-settings-modal-body">
       {loading && <p className="ft-settings-help" role="status"><span className="spinner" />正在读取模型…</p>}
@@ -142,7 +156,7 @@ export function ModelManagement({ connected, active, onClose }: { connected: boo
                 <option value={inventory.settings.device}>GPU · {inventory.settings.device}</option>}
             </select>
           </label>
-          <p className="ft-settings-help">CPU 与 GPU 共用已下载的 GGUF。保存后释放已加载模型，下次转写使用所选设备；GPU 不可用时会显示错误。</p>
+          <p className="ft-settings-help">CPU 和 GPU 使用同一份模型文件。保存后会释放当前模型，下次转写使用所选设备。GPU 不可用时会提示错误。</p>
           <label className="ft-settings-field">下载源
             <select className="ui-select" value={draft.source} onChange={event => edit({ source: event.currentTarget.value })}>
               {sourcesFor(inventory).map(source => <option key={source} value={source}>{source === 'modelscope' ? 'ModelScope' : 'Hugging Face'}</option>)}
@@ -150,7 +164,7 @@ export function ModelManagement({ connected, active, onClose }: { connected: boo
           </label>
           <div className="ft-settings-field-row">
             <label className="ft-settings-field">模型存放目录
-              <input className="ui-input" value={draft.directory ?? ''} onChange={event => edit({ directory: event.currentTarget.value })} />
+              <input className="ui-input" placeholder={inventory.settings.directory ? "留空恢复默认目录" : inventory.directory} value={draft.directory ?? ''} onChange={event => edit({ directory: event.currentTarget.value })} />
             </label>
             <IconButton label="选择模型文件夹" glyph="&#xED25;" onClick={() => void perform('pick', 'directory')} />
           </div>
@@ -162,16 +176,23 @@ export function ModelManagement({ connected, active, onClose }: { connected: boo
           </div>}
         </fieldset>
         <p className="ft-settings-help">{native
-          ? '使用 CrispASR 兼容 Q8 GGUF。旧 safetensors 会保留，需要另行下载 GGUF；分段模型继续复用。'
-          : '已有 models 文件夹可直接复用。Qwen 下载源可切换；分段模型使用固定上游版本。'}</p>
+          ? '请使用兼容 CrispASR 的 Q8 GGUF 模型。原有 safetensors 文件会保留，已有的分段模型可继续使用。'
+          : '可直接选择已有的 models 文件夹。下载源仅适用于 Qwen，分段模型使用固定版本。'}</p>
+        {(draft.directory || '') !== (inventory.settings.directory || '') || (draft.model_file || '') !== (inventory.settings.model_file || '')
+          ? <p className="ft-settings-help">下方显示当前配置的文件。保存并使用时会检查新位置。</p> : null}
         <ul className="ft-settings-assets">{inventory.assets.map(asset =>
           <li key={asset.id}>{asset.ready ? '✓ ' : '○ '}{asset.name} · {asset.ready ? '已下载' : '未下载'}</li>)}</ul>
         <div className="ft-settings-inline">
-          <IconButton label="下载所选模型和分段模型" glyph="&#xE896;" disabled={!editable} onClick={() => void perform('download')} />
-          <IconButton label="取消下载" glyph="&#xE711;" disabled={!connected || !downloading || operation !== null} onClick={() => void perform('cancel')} />
+          <button type="button" className="ui-button" title="仅下载所选模型和分段模型，不更改当前配置" disabled={!editable} onClick={() => void perform('download')}>
+            <i className="ui-glyph" aria-hidden="true">&#xE896;</i>下载模型
+          </button>
+          <button type="button" className="ui-button" title="取消下载"
+            disabled={!connected || !downloading || download?.target !== 'recognition' || download.generation === undefined || operation !== null}
+            onClick={() => void perform('cancel')}>
+            <i className="ui-glyph" aria-hidden="true">&#xE711;</i>取消下载
+          </button>
         </div>
-        {download && <progress className="ft-settings-progress" aria-label="下载进度" max={100} value={downloadProgress(download)} />}
-        <p className="ft-settings-help" role="status">{status}</p>
+        {!downloading && <p className="ft-settings-help" role="status">{status}</p>}
       </>}
       {error && <InfoBar onDismiss={() => setError('')}>{error}</InfoBar>}
     </div>

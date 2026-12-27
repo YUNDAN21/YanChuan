@@ -8,28 +8,35 @@ import time
 from dataclasses import asdict
 from pathlib import Path
 
-import numpy as np
-import psutil
-import soundfile as sf
 
-from livecaptions_asr import (
-    AudioDecoder,
-    ModelSegmenter,
-    Recognizer,
-    SileroVADModel,
-    SmartTurnEndpoint,
-)
-from livecaptions_asr.engines.native_options import NativeQwenOptions
-from livecaptions_asr.engines.native_qwen import NativeQwenEngine
-
-
-def main():
+def parse_args(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[2])
     parser.add_argument("--size", choices=("0.6", "1.7"), required=True)
     parser.add_argument("--minutes", type=int, default=60)
     parser.add_argument("--output", type=Path, required=True)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    if args.minutes <= 0:
+        parser.error("--minutes must be a positive integer")
+    return args
+
+
+def main():
+    args = parse_args()
+    import numpy as np
+    import psutil
+    import soundfile as sf
+
+    from livecaptions_asr import (
+        AudioDecoder,
+        ModelSegmenter,
+        Recognizer,
+        SileroVADModel,
+        SmartTurnEndpoint,
+    )
+    from livecaptions_asr.engines.native_options import NativeQwenOptions
+    from livecaptions_asr.engines.native_qwen import NativeQwenEngine
+
     args.output.mkdir(parents=True, exist_ok=False)
     root = args.root.resolve()
     frames = args.minutes * 60 * 16000

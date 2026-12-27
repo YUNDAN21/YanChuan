@@ -20,8 +20,8 @@ NON_RELEASE_TEXT = re.compile(
 ORT_COMMIT_LINE = re.compile(rb"^Commit:[ \t]+[0-9a-fA-F]{40}[ \t]*\r?\n", re.MULTILINE)
 
 
-def _cargo_metadata(root: Path, cargo_home: Path | None) -> dict:
-    rust = (root / "rust").resolve()
+def _cargo_metadata(root: Path, cargo_home: Path | None, workspace="rust") -> dict:
+    rust = (root / workspace).resolve()
     env = os.environ.copy()
     if cargo_home is not None:
         env["CARGO_HOME"] = str(cargo_home.resolve())
@@ -54,12 +54,12 @@ def _cargo_metadata(root: Path, cargo_home: Path | None) -> dict:
     return json.loads(result.stdout)
 
 
-def _backend_dependency_packages(metadata: dict) -> list[dict]:
+def _backend_dependency_packages(metadata: dict, member="lc-backend") -> list[dict]:
     packages = {package["id"]: package for package in metadata["packages"]}
     members = set(metadata["workspace_members"])
-    backend = next((key for key in members if packages[key]["name"] == "lc-backend"), None)
+    backend = next((key for key in members if packages[key]["name"] == member), None)
     if backend is None or metadata["resolve"] is None:
-        raise ValueError("Cargo metadata must resolve the lc-backend workspace member")
+        raise ValueError(f"Cargo metadata must resolve the {member} workspace member")
     nodes = {node["id"]: node for node in metadata["resolve"]["nodes"]}
     visited = set()
     pending = [backend]
@@ -104,11 +104,27 @@ def _check_release_text(text: str, label: str) -> None:
         raise ValueError(f"Absolute path or digest in release text for {label}")
 
 
-def write_rust_licenses(root: Path, output: Path, *, cargo_home: Path | None = None) -> list[dict]:
+def write_rust_licenses(
+    root: Path,
+    output: Path,
+    *,
+    cargo_home: Path | None = None,
+    tauri=False,
+    backend_metadata=None,
+    shell_metadata=None,
+) -> list[dict]:
     """Write the dependency inventory and full license notices to the payload root."""
     records = []
     notices = []
-    for package in _backend_dependency_packages(_cargo_metadata(root, cargo_home)):
+    backend = backend_metadata or _cargo_metadata(root, cargo_home)
+    packages = _backend_dependency_packages(backend)
+    if tauri:
+        shell = shell_metadata or _cargo_metadata(root, cargo_home, "apps/desktop-tauri/src-tauri")
+        packages.extend(_backend_dependency_packages(shell, "desktop-tauri"))
+        packages.extend(_backend_dependency_packages(backend, "lc-voice"))
+    unique = {(p["name"], p["version"], p.get("source") or p["manifest_path"]): p for p in packages}
+    for key in sorted(unique):
+        package = unique[key]
         label = f"{package['name']} {package['version']}"
         license_id = (package.get("license") or "").strip()
         if not license_id:

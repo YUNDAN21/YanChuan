@@ -1,6 +1,6 @@
 [package]
 name = "desktop-tauri"
-version = "0.5.1"
+version = "0.6.0"
 description = "YanChuan desktop frontend"
 authors = ["YanChuan"]
 edition = "2024"

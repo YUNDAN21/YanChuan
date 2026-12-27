@@ -10,6 +10,16 @@ mod worker;
 pub use worker::TranslationWorker;
 
 pub trait Translator: Send + Sync {
+    fn translate_cancellable(
+        &self,
+        text: &str,
+        source: &str,
+        target: &str,
+        _cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<String, String> {
+        self.translate(text, source, target)
+    }
+
     fn translate(
         &self,
         text: &str,

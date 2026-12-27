@@ -1,18 +1,21 @@
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { Main } from '../App';
+import { fieldOffset, storedOffset } from '../features/corrections/selection';
 import Caption from '../Caption';
 import { HistoryMeetingActions } from '../features/notes-export';
-import { applyEvent, initial, loadChat, loadHello, loadMeeting, mergeSnapshot } from '../model';
+import { applyEvent, initial, loadChat, loadHello, loadMeeting, mergeSnapshot, time } from '../model';
 import type { BackendMethod, BackendParams, BackendResult } from '../protocol/client';
 import type { BackendEventEnvelope, BackendEventName, BackendPayloads, BackendSubscription } from '../protocol/events';
 import type { AudioSourceState, CaptionState, ChatConversation, ChatMessage, Configuration, DeviceInfo, Hello, MeetingData, MeetingItem, Snapshot, StartupInfo, SummaryEntry } from '../protocol/types';
+import { stopForExit } from '../state/exit';
 import { subscribeEvent } from '../state/events';
 import { createViewState, describeView, type MainView } from '../state/view';
 import { IconButton } from '../ui/IconButton';
 import { Flyout } from '../ui/Flyout';
 import { Modal } from '../ui/Modal';
-import { captionWindowExpanded, compact, meetingGroups } from '../state/projections';
+import { cleanEdit, effectiveGroup, roster, speakerLabel } from '../features/speakers/speakers';
+import { captionWindowExpanded, captionTail, latestPublisher, compact, meetingGroups } from '../state/projections';
 import styles from '../App.css?raw';
 import { DesktopState, type DesktopClient } from '../state/desktop';
 import { formatClipboard, normalizeMath, renderMarkdown } from '../Markdown';
@@ -43,6 +46,19 @@ const featureChecks = import.meta.glob<{ runChecks: () => string[] | Promise<str
 
 export async function runChecks() {
   const results: string[] = [];
+  let activity = { active: true, connected: true, session_id: 'original', state: 'recording' };
+  let stops = 0;
+  const confirmStop = (id: string) => stopForExit(id, () => activity, () => () => {}, async () => {
+    stops++;
+    activity = { ...activity, active: false, state: 'ended' };
+  }, 100);
+  const stale = await confirmStop('other').then(() => false, () => true);
+  check(stale && !stops, '过期的退出确认停止了其他会议');
+  await confirmStop('original');
+  check(stops === 1, '确认退出后没有等待本次录制停止');
+  activity = { ...activity, connected: false };
+  check(await confirmStop('original').then(() => false, () => true), '服务断开后误判为已保存');
+  results.push('退出确认与会议归属');
   let model = loadHello(initial, hello());
   const sentence = { id: 1, source_key: 'sentence-1', text: '一句完整的语义确认文本。', start_seconds: 0, end_seconds: 1 };
   model = applyEvent(model, event(1, 'transcript', sentence));
@@ -105,6 +121,29 @@ export async function runChecks() {
   check(switched.chat_preview === null && switched.chat_context.revision === 0 && switched.chat.length === 0 && switched.chat_activity === '', '切换会议未清除旧问答状态');
   results.push('问答上下文修订、预览恢复、会议和请求过滤、四种终态及断开清理');
   const captionModel: Parameters<typeof compact>[0] = { configuration: { appearance: 'dark', captions: { enabled: true, display_mode: 'bilingual', target_language: 'en' } }, translation_units: [{ key: 'u1', text: '修订原文', source_language: 'zh', pending: false, start_seconds: 0 }], translations: [{ key: 'u1', source_text: '旧原文', target_language: 'en', state: 'ready', text: 'stale', pending: false, start_seconds: 0, generation: 1, error: '' }] };
+  const sizes: number[] = [];
+  for (const count of [100, 1000, 10000]) {
+    const units = Array.from({ length: count }, (_, i) => ({ ...captionModel.translation_units[0], key: String(i) }));
+    const data = { captions: units, translation_units: units,
+      translations: units.map(({ key }) => ({ ...captionModel.translations[0], key })) };
+    const tail = captionTail(data);
+    sizes.push(new TextEncoder().encode(JSON.stringify(tail)).length);
+    check(tail.captions.length === 2 && tail.translations.length === 2 &&
+      tail.translations[1].key === String(count - 1) && captionTail(data, true).captions.length === count,
+      '收起字幕传输了历史数据或展开时缺少原文');
+  }
+  const gate = deferred<void>(), delivered: number[] = [];
+  const submit = latestPublisher(async (item: { revision: number }) => {
+    delivered.push(item.revision);
+    await gate.promise;
+  }, error => { throw error; });
+  const firstFrame = submit({ revision: 1 });
+  for (let revision = 2; revision <= 100; revision++) void submit({ revision });
+  check(delivered.join() === '1', '字幕发送并发超过一个请求');
+  gate.resolve();
+  await firstFrame;
+  check(delivered.join() === '1,100' && sizes[2] - sizes[0] < 64, '字幕积压或传输量随历史增长');
+  results.push('收起字幕 100、1000、10000 句末帧字节数 ' + sizes.join('、') + '，最多一个请求在途');
   check(compact(captionModel)?.join('|') === '修订原文|未提交翻译', '字幕显示了修订前的译文');
   captionModel.configuration.captions.display_mode = 'translated';
   check(compact(captionModel)?.join('|') === '未提交翻译', '仅译文模式回退了原文');
@@ -152,6 +191,111 @@ export async function runChecks() {
   check(!captions.translations.length && !captions.translation_units.length, '新会话载入时短暂沿用旧译文');
   results.push('字幕代次、暂定键复用、确认和会话交接');
 
+  const rosterNames = roster('小宁，林老师\n嘉宾 A');
+  check(rosterNames.join('|') === '小宁|林老师|嘉宾 A', '换行和分隔符未正确解析名单');
+  for (const input of ['王老师、王老师', 'A,a', '非法<名字>', '  ... ']) {
+    let rejected = false;
+    try { roster(input); } catch { rejected = true; }
+    check(rejected, '无效或重复参会人没有被拦截');
+  }
+  const speakerHello = hello();
+  const settings = { revision: 0, participants: rosterNames, bindings: {}, overrides: {} };
+  speakerHello.snapshot.meeting!.speakers = { settings, turns: {} };
+  let withNames = loadHello(initial, speakerHello);
+  for (const id of [1, 2, 3]) withNames = applyEvent(withNames, event(id, 'transcript', { ...sentence, id, speaker_id: id === 2 ? 2 : 1 }));
+  const labels = () => withNames.meeting!.entries.map(item => speakerLabel(withNames.meeting!.speakers, item.id)).join('/');
+  check(labels() === '发言人 1/发言人 2/发言人 1', '未绑定时应保留匿名编号');
+  const updateNames = (seq: number, meeting_id: string, revision: number, bindings: Record<number, string>, overrides: Record<number, number> = {}) => {
+    const speakers = { settings: { ...settings, revision, bindings, overrides }, turns: withNames.meeting!.speakers!.turns };
+    withNames = applyEvent(withNames, event(seq, 'meeting.speakers', { meeting_id, speakers }));
+  };
+  updateNames(4, 'm1', 1, { 1: '小宁', 2: '林老师' });
+  check(labels() === '小宁/林老师/小宁', '同一发言人的所有发言应一起更新');
+  updateNames(5, 'old', 2, {});
+  updateNames(6, 'm1', 0, {});
+  check(labels() === '小宁/林老师/小宁', '过期或其他会议的名单覆盖了绑定');
+  updateNames(7, 'm1', 2, { 1: '林老师' }, { 3: 2 });
+  check(labels() === '林老师/发言人 2/发言人 2', '改绑、解绑或单条纠错失败');
+  const assigned = withNames.meeting!.speakers!;
+  let removed = false;
+  try { cleanEdit(assigned.turns, assigned.settings, '小宁'); } catch { removed = true; }
+  check(removed && withNames.meeting!.entries.every(row => row.text === sentence.text), '绑定应保护已用姓名及原始转写');
+  results.push('本场发言人名单、匿名、改绑、单条纠错和过期更新');
+  const voiceEvent = (seq:number,meeting_id:string,revision:number,name:string,suggestion='') => {
+    withNames=applyEvent(withNames,event(seq,'meeting.voice',{meeting_id,revision,entry_id:2,label:{group:2,name,suggestion,manual:false}}));
+  };
+  voiceEvent(8,'m1',2,'','小宁');
+  check(labels().includes('可能是小宁'),'弱匹配应显示建议');
+  voiceEvent(9,'m1',2,'小宁');
+  voiceEvent(10,'old',2,'旧会议');
+  voiceEvent(11,'m1',1,'过期姓名');
+  check(labels()==='林老师/小宁 · 自动/发言人 2','实时姓名不应被过期事件覆盖');
+  results.push('实时匹配、弱提示和过期标注');
+  const statusEvent = (seq: number, generation: number, meeting_id = 'm1') =>
+    event(seq, 'meeting.voice.status', { meeting_id, generation, busy: true, status: '正在识别发言人…' });
+  const reviewing = applyEvent(withNames, statusEvent(12, 8));
+  check(reviewing.voiceProgress?.generation === 8, '未接到发言人识别进度');
+  check(applyEvent(reviewing, statusEvent(13, 7)).voiceProgress?.generation === 8, '较早的进度覆盖了当前任务');
+  check(!loadMeeting(reviewing, meeting('other')).voiceProgress, '切会遗留发言人识别进度');
+  check(!mergeSnapshot(reviewing, { ...hello().snapshot, sequence: 15, meeting: meeting('other') }).voiceProgress,
+    '快照切会遗留发言人识别进度');
+  const offline = applyEvent(reviewing, { seq: 13, type: 'disconnected', message: '断开' });
+  check(!offline.voiceProgress && !applyEvent(offline, statusEvent(14, 9)).voiceProgress, '断连后仍显示发言人识别进度');
+  const restarted = loadHello(reviewing, hello());
+  check(!restarted.voiceProgress && applyEvent(restarted, statusEvent(15, 1)).voiceProgress?.generation === 1,
+    '重连后未接受从头编号的任务');
+  results.push('发言人识别进度在切会和断连时清空，重连可接收新任务');
+  const reviewed = { ...assigned, labels: {
+    1:{group:2,reviewed:true,manual:false,name:'',suggestion:''},
+    2:{group:2,reviewed:true,manual:false,name:'',suggestion:''},
+    3:{group:1,reviewed:true,manual:false,name:'',suggestion:''},
+  }};
+  check(!effectiveGroup(reviewed,1).reviewed && effectiveGroup(reviewed,2).reviewed &&
+    !effectiveGroup(reviewed,3).reviewed && effectiveGroup(reviewed,3).group===2,
+    '原分组、手动改组与会后分组混用');
+  const cleared = cleanEdit(reviewed.turns,{...reviewed.settings,bindings:{},overrides:{}},'小宁');
+  check(effectiveGroup(reviewed,1,cleared).reviewed && effectiveGroup(reviewed,3,cleared).group===1,
+    '解除原绑定后未恢复会后分组');
+  results.push('会后分组和原绑定独立，解除后恢复识别结果');
+
+  const editable = hello();
+  editable.snapshot.meeting!.edits = {};
+  editable.snapshot.meeting!.entries = [sentence];
+  const editCaption = { text: sentence.text, key: '1:0', start_seconds: 0, pending: false };
+  editable.snapshot.captions = [editCaption];
+  const units = ['before', '1:0:0', 'after'].map(key => ({ ...editCaption, key, source_language: 'zh' }));
+  editable.snapshot.translation_units = units;
+  const oldResult = { ...editCaption, key: units[1].key, source_text: editCaption.text, text: 'before edit', generation: 1,
+    state: 'ready', error: '', target_language: 'en' };
+  editable.snapshot.translations = [oldResult];
+  let corrected = loadHello(initial, editable);
+  const patch = {
+    meeting_id: 'm1', edit: { entry: { ...sentence, text: '修正后的正文' }, state: { revision: 2, can_undo: true, changed: true } },
+    caption: { ...editCaption, text: '修正后的正文' },
+    translation: { removed: ['1:0:0'], units: [{ ...units[1], key: '1:0:0@8', text: '修正后的正文' }] },
+  };
+  corrected = applyEvent(corrected, event(1, 'meeting.edited', { ...patch, meeting_id: 'm2' }));
+  corrected = applyEvent(corrected, event(2, 'meeting.edited', patch, 's0'));
+  check(corrected.meeting?.entries[0].text === sentence.text, '过期会话或其他会议更改了正文');
+  corrected = applyEvent(corrected, event(3, 'meeting.edited', patch));
+  corrected = applyEvent(corrected, event(4, 'transcript', sentence));
+  corrected = applyEvent(corrected, event(5, 'translation', oldResult));
+  corrected = applyEvent(corrected, event(6, 'meeting.edited', { ...patch, edit: {
+    entry: sentence, state: { ...patch.edit.state, revision: 1 },
+  } }));
+  check(corrected.meeting?.entries[0].text === patch.caption.text && corrected.captions[0].text === patch.caption.text &&
+    !corrected.translations.length && corrected.translation_units.map(u => u.key).join() === 'before,1:0:0@8,after',
+    '正文更正后顺序错乱或旧译文回流');
+  results.push('逐处更正、保留字幕顺序、拒绝旧版本与失效译文');
+  const multiline = '🎙开场\r\n言川\r\n言川。';
+  const second = multiline.lastIndexOf('言川');
+  const fieldStart = fieldOffset(multiline, second);
+  check(fieldStart === 8 && storedOffset(multiline, fieldStart) === second &&
+    multiline.slice(storedOffset(multiline, fieldStart), storedOffset(multiline, fieldStart + 2)) === '言川',
+    '换行后的第二处选词未按 UTF-16 对齐');
+  results.push('跨行选词保留 UTF-16 位置和原始换行');
+
+  check(time(86399) === '23:59:59' && time(86401) === '24:00:01' && time(133200) === '37:00:00', '长会议时间超过 24 小时后回绕');
   let file = loadHello(initial, hello());
   const metadata = { ...file.meeting!.metadata, status: 'stopped', file_progress: { processed_ms: 20125, total_ms: 65000 } };
   file = applyEvent(file, event(1, 'meeting.status', metadata, 'retired'));
@@ -159,12 +303,26 @@ export async function runChecks() {
   file = applyEvent(file, event(2, 'meeting.status', metadata));
   const detail = meetingGroups([{ ...metadata, directory: 'm1' }], '', 'm1', false)[0].rows[0].detail;
   check(file.meeting!.metadata.status === 'stopped' && detail === '已停止 · 00:00:20.125', '文件历史未显示停止位置');
+  const stopped = new DesktopState('light');
+  stopped.patch({ connected: true, active: false, mode: 'file', meeting: {
+    ...file.meeting!, metadata: { ...metadata, file_progress: { ...metadata.file_progress, committed_chunks: 1 } },
+  } });
+  const renderStopped = (supports: boolean) => renderToStaticMarkup(createElement(Main, {
+    desktop: stopped, startup: { theme: 'light', version: 'test', supports_file_resume: supports } as StartupInfo,
+  }));
+  const unsupported = renderStopped(false);
+  check(renderStopped(true).includes('继续转写') && !unsupported.includes('继续转写') && unsupported.includes('当前版本不支持从上次进度恢复'),
+    '未按后台能力显示断点续写入口');
   file = applyEvent(file, event(3, 'capture.warning', '音频不连续'));
   file = applyEvent(file, event(4, 'capture.warning', '音频不连续'));
   file = applyEvent(file, event(5, 'capture.warning', '缓存不可写'));
   file = applyEvent(file, event(6, 'capture.warning', '其他会话', 'retired'));
   check(file.captureWarnings?.join('|') === '音频不连续|缓存不可写', '采集警告重复、遗漏或串会');
-  check(!applyEvent(file, event(7, 'captions.reset', null, 's2')).captureWarnings?.length, '新会话保留了旧警告');
+  file = applyEvent(file, event(7, 'capture.warning', '麦克风音频不连续或时间戳异常共 1 次'));
+  file = applyEvent(file, event(8, 'capture.warning', '系统声音音频不连续或时间戳异常共 1 次'));
+  file = applyEvent(file, event(9, 'capture.warning', '麦克风音频不连续或时间戳异常共 3 次'));
+  check(file.captureWarnings?.join('|') === '音频不连续|缓存不可写|系统声音音频不连续或时间戳异常共 1 次|麦克风音频不连续或时间戳异常共 3 次', '累计次数应按采集通道各保留最新一条');
+  check(!applyEvent(file, event(10, 'captions.reset', null, 's2')).captureWarnings?.length, '新会话保留了旧警告');
   check(!loadMeeting(file, meeting('other')).captureWarnings?.length, '打开历史会议保留了上一场采集警告');
   results.push('文件停止位置、采集警告去重和会话隔离');
 
@@ -303,6 +461,25 @@ export async function runChecks() {
   state.dispose(); check(order.includes('unlisten'), '监听未释放');
   results.push('异步聊天与总结快照的会议切换保护');
 
+  const hot = new DesktopState('light', {
+    ...client,
+    async backend_subscribe() { return { hello: hello(), connected: true, events: [] }; },
+    async backend_connect() {
+      const refreshed = hello();
+      refreshed.snapshot.sequence = 50;
+      receive({ type: 'connected', seq: 80, hello: refreshed });
+      receive({ ...event(51, 'transcript', sentence), seq: 81 });
+      receive({ ...event(52, 'finished', null), seq: 82 });
+      return refreshed;
+    },
+  });
+  await hot.start();
+  await hot.connect(true);
+  check(hot.value.backendSequence === 52 && hot.value.sequence === 82 && hot.value.finishedSession === 's1'
+    && hot.value.meeting?.entries.length === 1, '热重连应答覆盖了较新的转写或结束事件');
+  hot.dispose();
+  results.push('热重连保留快照之后的转写与结束事件');
+
   let failList = true, listReads = 0;
   const listItem = { ...meeting('m1').metadata, directory: 'm1', title: '改名后' };
   const historyState = new DesktopState('light', {
@@ -384,23 +561,30 @@ export async function runChecks() {
 
   const startup: StartupInfo = { theme: 'light', verify_startup: false, verify_exit: false, verify_pcm: null, version: '0.1.0' };
   const desktop = new DesktopState('light');
-  desktop.patch({ connected: true, meeting: { ...meeting('m2'), recording_path: 'm2/recording.wav', export_error: '写入失败' } });
+  desktop.patch({ connected: true, speakersAvailable: true, playbackAvailable: true, meeting: { ...meeting('m2'), recording_path: 'm2/recording.wav', export_error: '写入失败' } });
   const renderMain = (initialView: MainView) => renderToStaticMarkup(createElement(Main, { initialView, startup, desktop }));
   const workspace = renderMain('meeting');
-  for (const label of ['自动总结 · 每 5 分钟', '复制会议全部内容', '打开记录目录', '在文件夹中显示录音', '复制全部转写', '立即总结', '复制全部总结', '重试导出', '新建笔记', '整理笔记分组', '导入录音']) {
+  check(workspace.includes('录音播放进度') && workspace.includes('播放录音'), '已保存录音的会议缺少播放条');
+  desktop.patch({ active: true });
+  check(!renderMain('meeting').includes('录音播放进度'), '转写期间不应读取录音');
+  desktop.patch({ active: false, playbackAvailable: false });
+  check(!renderMain('meeting').includes('录音播放进度'), '服务不支持播放时不应提供播放条');
+  desktop.patch({ playbackAvailable: true });
+  check(workspace.includes('参会人') && workspace.includes('aria-label="发言人"') && workspace.includes('导出会议内容'), '会议页应分别显示参会人设置和发言人识别入口');
+  for (const label of ['自动总结 · 每 5 分钟', '复制会议全部内容', '打开记录目录', '在文件夹中显示录音', '复制全部转写', '搜索和筛选转写', '后退 5 秒', '快进 5 秒', '播放倍速', '立即总结', '复制全部总结', '重试导出', '新建笔记', '整理笔记分组', '导入录音']) {
     check(workspace.includes(label), '会议页缺少插槽：' + label);
   }
   const chatView = renderMain('chat');
   check(chatView.includes('aria-label="会议问答"') && chatView.includes('返回会议记录') && !chatView.includes('transcript-card'), '问答未替换主工作区');
   const settingsView = renderMain('settings');
   check(settingsView.includes('外观与窗口') && settingsView.includes('AI 连接') && renderMain('profiles').includes('返回 AI 连接'), '设置或配置子视图未挂载');
-  desktop.setSummaryState('暂无未总结的新内容');
-  check(renderMain('meeting').includes('<span>暂无未总结的新内容</span>'), '无新内容的总结状态未显示在底栏');
-  check(workspace.includes('录制或导入后，每 5 分钟自动总结新增内容；也可以点「立即总结」。'), '自动总结开启时空状态提示错误');
+  desktop.setSummaryState('暂无新增发言');
+  check(renderMain('meeting').includes('<span>暂无新增发言</span>'), '无新内容的总结状态未显示在底栏');
+  check(workspace.includes('每 5 分钟自动总结新发言。也可选择「立即总结」。'), '自动总结开启时空状态提示错误');
   desktop.patch({ configuration: { ...desktop.value.configuration, interval_minutes: 10 } });
-  check(renderMain('meeting').includes('每 10 分钟自动总结新增内容'), '总结间隔变更后空状态提示未更新');
+  check(renderMain('meeting').includes('每 10 分钟自动总结新发言'), '总结间隔变更后空状态提示未更新');
   desktop.patch({ configuration: { ...desktop.value.configuration, automatic_summary: false } });
-  check(renderMain('meeting').includes('自动总结已关闭，有转写内容后可点「立即总结」。'), '自动总结关闭时空状态提示错误');
+  check(renderMain('meeting').includes('自动总结已关闭。转写开始后可选择「立即总结」。'), '自动总结关闭时空状态提示错误');
   results.push('立即总结无新内容的底栏状态和自动总结空状态');
   const caption = renderToStaticMarkup(createElement(Caption, { startup }));
   check(caption.includes('aria-label="翻译设置"') && caption.indexOf('翻译设置') < caption.indexOf('展开历史'), '字幕底栏翻译插槽位置不一致');

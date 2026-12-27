@@ -46,6 +46,27 @@ fn make_speech(frame: usize, probability: f64) -> Speech {
 }
 
 #[test]
+fn long_final_frame_uses_real_end_without_endpoint() {
+    for p in [0., 1.] {
+        let speech = make_speech(16000, p);
+        let calls = speech.calls.clone();
+        let mut s = ModelSegmenter::new(
+            Box::new(speech),
+            Arc::new(Endpoint(3200)),
+            EndpointOptions::default(),
+        )
+        .unwrap();
+        assert!(s.feed(&vec![0.1; 12800], 0.).unwrap().is_empty());
+        assert_eq!(
+            s.try_flush(0.8).unwrap().map(|w| w.end),
+            (p == 1.).then_some(0.8)
+        );
+        assert!(s.flush(0.8).is_none());
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+}
+
+#[test]
 fn offset_tolerance_and_underfilled_tail_match_python() {
     let speech = make_speech(512, 1.0);
     let calls = speech.calls.clone();
@@ -208,6 +229,17 @@ fn model_policy_runs_independently_through_partial_and_all_final_boundaries() {
     assert_eq!(windows[0].boundary, "silence_timeout");
     assert_eq!(segmenter.endpoint_calls(), 1);
 
+    // A short utterance cannot trigger the long-turn gap rule. In speaker
+    // mode the pause timeout already decides this boundary without inference.
+    let mut segmenter =
+        ModelSegmenter::new(Box::new(Voice), Arc::new(Endpoint(16000)), options).unwrap();
+    segmenter.prefer_pauses();
+    assert!(segmenter.feed(&[0.1; 4096], 0.).unwrap().is_empty());
+    let windows = segmenter.feed(&[0.; 9600], 0.256).unwrap();
+    assert_eq!(windows.len(), 1);
+    assert_eq!(windows[0].boundary, "silence_timeout");
+    assert_eq!(segmenter.endpoint_calls(), 0);
+
     let options = EndpointOptions {
         max_segment_seconds: 1.0,
         ..options
@@ -219,4 +251,67 @@ fn model_policy_runs_independently_through_partial_and_all_final_boundaries() {
     assert_eq!(windows[0].boundary, "max_duration");
     assert_eq!(segmenter.endpoint_calls(), 0);
     assert_eq!(segmenter.flush(17000.0 / 16000.0).unwrap().boundary, "end");
+}
+
+#[test]
+fn clean_turn_gaps_are_opt_in_and_do_not_change_normal_vad() {
+    for (enabled, pause, expected) in [(true, 0., 1), (false, 0., 0), (true, 0.01, 0)] {
+        let mut segmenter = ModelSegmenter::new(
+            Box::new(make_speech(512, 1.)),
+            Arc::new(Endpoint(8000)),
+            EndpointOptions::default(),
+        )
+        .unwrap();
+        if enabled {
+            segmenter.prefer_pauses();
+        }
+        let mut data = vec![0.2; 512 * 30];
+        data.extend(vec![pause; 512 * 5]);
+        data.extend([0.13; 512 * 23]);
+        let actual = segmenter.feed(&data, 0.).unwrap();
+        assert_eq!(actual.len(), expected);
+        let tail = segmenter.flush(data.len() as f64 / 16000.).unwrap();
+        assert_eq!(tail.segment_id, expected as u64);
+        if enabled && expected == 1 {
+            assert_eq!(actual[0].boundary, "speaker_pause");
+            assert!(actual[0].end <= tail.start && tail.start < 1.12);
+        }
+    }
+}
+
+#[test]
+fn rapid_turns_in_stationary_noise_tolerate_unaligned_pcm_packets() {
+    let mut seed = 987u32;
+    let mut noise = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        (seed as f32 / u32::MAX as f32 * 2. - 1.) * 0.009
+    };
+    let data: Vec<_> = (0..42000)
+        .map(|i| {
+            if (4000..20000).contains(&i) || i >= 23200 {
+                (i as f32 * 0.11).sin() * 0.12 + noise()
+            } else {
+                noise()
+            }
+        })
+        .collect();
+    for block in [131, 512, 2048, 42000] {
+        let mut segmenter = ModelSegmenter::new(
+            Box::new(make_speech(512, 1.)),
+            Arc::new(Endpoint(8000)),
+            EndpointOptions::default(),
+        )
+        .unwrap();
+        segmenter.prefer_pauses();
+        let mut finals = vec![];
+        for (i, part) in data.chunks(block).enumerate() {
+            finals.extend(segmenter.feed(part, (i * block) as f64 / 16000.).unwrap());
+        }
+        assert_eq!(finals.len(), 1);
+        assert_eq!(finals[0].boundary, "speaker_pause");
+        assert!((1.25..1.45).contains(&finals[0].end));
+        let tail = segmenter.flush(data.len() as f64 / 16000.).unwrap();
+        assert_eq!(tail.segment_id, 1);
+        assert!(tail.start >= finals[0].end);
+    }
 }

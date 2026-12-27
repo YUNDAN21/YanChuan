@@ -76,6 +76,8 @@ impl Mock {
                 summary_cursor: 0,
                 file_progress: None,
             },
+            speakers: None,
+            edits: None,
             entries: vec![TranscriptEntry {
                 id: 1,
                 source_key: "fixture".into(),
@@ -818,6 +820,8 @@ fn empty_inventory() -> ModelInventory {
         directory: "fixtures/models".into(),
         assets: Vec::new(),
         download: ModelDownload {
+            target: String::new(),
+            generation: 0,
             state: "idle".into(),
             message: String::new(),
             progress: None,
@@ -897,6 +901,7 @@ impl ServiceFacade for QueryMock {
 
     fn close(&self) -> Result<()> {
         assert!(*self.cancelled.lock());
+        let _ = self.api_enter.send("closed");
         Ok(())
     }
 
@@ -1201,5 +1206,48 @@ fn nonfinite_dto_fields_are_rejected_before_conversion_to_null() {
         "Out of range float values are not JSON compliant"
     );
     h.call(2, "shutdown", json!({}));
+    h.finish();
+}
+
+#[test]
+fn eof_closes_while_inventory_and_devices_are_blocked() {
+    for method in ["models.list", "devices.list"] {
+        let (mut h, api, inventory, devices) = query_gates();
+        let gate = if method == "models.list" {
+            inventory
+        } else {
+            devices
+        };
+        h.send(7, method, json!({}));
+        gate.entered.recv_timeout(TIMEOUT).unwrap();
+        drop(h.input.take());
+        assert_eq!(
+            api.entered.recv_timeout(Duration::from_secs(1)).unwrap(),
+            "closed"
+        );
+        h.finish();
+        gate.release.send(()).unwrap();
+    }
+}
+
+#[test]
+fn targeted_chat_reads_validate_the_meeting() {
+    struct Check;
+    impl ServiceFacade for Check {
+        fn check_meeting_id(&self, _: &str) -> Result<()> {
+            Err(ServiceError::request_failed("stale"))
+        }
+        fn redact(&self, message: &str) -> String {
+            message.into()
+        }
+    }
+    let mut h = Harness::start(move |_| Arc::new(Check));
+    for method in ["chat.list", "chat.usage"] {
+        assert_eq!(
+            h.call(1, method, json!({"meeting_id":"old"}))["error"]["message"],
+            "stale"
+        );
+    }
+    drop(h.input.take());
     h.finish();
 }

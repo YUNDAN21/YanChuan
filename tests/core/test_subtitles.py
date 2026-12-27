@@ -89,3 +89,9 @@ assert len(SubtitleSplitter().split("First sentence. Second sentence.")) == 2
 """
     result = subprocess.run([sys.executable, "-c", code], capture_output=True, check=False)
     assert result.returncode == 0, result.stderr.decode(errors="replace")
+
+
+def test_multidot_abbreviations_keep_internal_periods():
+    for text in ("Use e.g. fruit, i.e. apples.", "Try E.G. apples.", "Example i.e."):
+        assert [cue.text for cue in SubtitleSplitter().split(text)] == [text]
+        assert "".join(cue.text for cue in SubtitleSplitter(max_units=8).split(text)) == text

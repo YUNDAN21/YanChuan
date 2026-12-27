@@ -47,7 +47,7 @@ struct Source {
 }
 
 #[cfg(windows)]
-fn identity(file: &File) -> Option<(String, i64)> {
+pub(crate) fn identity(file: &File) -> Option<(String, i64)> {
     use std::os::windows::{fs::MetadataExt, io::AsRawHandle};
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_BASIC_INFO, FILE_ID_INFO, FileBasicInfo, FileIdInfo, GetFileInformationByHandleEx,
@@ -99,11 +99,75 @@ fn identity(file: &File) -> Option<(String, i64)> {
 }
 
 #[cfg(not(windows))]
-fn identity(_: &File) -> Option<(String, i64)> {
+pub(crate) fn identity(_: &File) -> Option<(String, i64)> {
     None
 }
 
 impl FileInput {
+    pub(crate) fn voice_source_id(saved: &str) -> Result<String> {
+        let source: Source = serde_json::from_str(saved)
+            .map_err(|_| ServiceError::request_failed("无法读取原文件信息。"))?;
+        Ok(source.identity)
+    }
+    pub(crate) fn for_voices(
+        saved: &str,
+        stop: &dyn lc_asr_core::Cancellation,
+    ) -> Result<(File, (String, i64))> {
+        let mismatch = || ServiceError::request_failed("原文件或解码方式已改变，不能重新分析。");
+        let s: Source = serde_json::from_str(saved).map_err(|_| mismatch())?;
+        let f = Self::open(&s.path)?;
+        // A demuxed temporary file gets a fresh identity each time.
+        let original = identity(&f).ok_or_else(mismatch)?;
+        if original != (s.identity, s.change_time) {
+            return Err(mismatch());
+        }
+        let mut audio = if s.demuxer.is_some() {
+            let decoded = media::decode(&s.path, &f, s.decoder.as_deref(), stop)?;
+            if s.decoder.as_deref() != Some(decoded.decoder) {
+                return Err(mismatch());
+            }
+            decoded.file
+        } else {
+            f
+        };
+        let duration = lc_asr_audio_file::AudioDecoder::default()
+            .duration_seconds(lc_asr_core::AudioSource::Reader(&mut audio))?;
+        if Some(duration.to_bits()) != s.duration_bits {
+            return Err(mismatch());
+        }
+        std::io::Seek::rewind(&mut audio).map_err(|_| mismatch())?;
+        Ok((audio, original))
+    }
+
+    /// Reopen only the unchanged original identified at import. The path stays
+    /// inside the service, and playback never needs to decode the whole file.
+    pub(crate) fn for_playback(saved: &str) -> Result<(File, &'static str)> {
+        let invalid = || ServiceError::request_failed("导入的原文件已更改或无法播放。");
+        let s: Source = serde_json::from_str(saved).map_err(|_| invalid())?;
+        let mime = match s
+            .path
+            .extension()
+            .and_then(|v| v.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "wav" => "audio/wav",
+            "flac" => "audio/flac",
+            "mp3" => "audio/mpeg",
+            "m4a" | "m4b" | "mp4" | "mov" => "audio/mp4",
+            "aac" => "audio/aac",
+            "oga" | "ogg" | "opus" => "audio/ogg",
+            "webm" => "audio/webm",
+            _ => return Err(invalid()),
+        };
+        let file = Self::open(&s.path)?;
+        if identity(&file) != Some((s.identity, s.change_time)) {
+            return Err(invalid());
+        }
+        Ok((file, mime))
+    }
+
     pub fn open(path: &Path) -> Result<File> {
         let mut opts = OpenOptions::new();
         opts.read(true);
@@ -249,4 +313,27 @@ impl FileInput {
         }
         Ok(decoded.file)
     }
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn playback_refuses_a_replaced_import() {
+    let root = crate::models::test_support::Scratch::new();
+    let path = root.path().join("源录音.WAV");
+    std::fs::write(&path, [0u8; 32]).unwrap();
+    let (identity, change_time) = identity(&FileInput::open(&path).unwrap()).unwrap();
+    let source = Source {
+        identity,
+        change_time,
+        path: path.clone(),
+        duration_bits: None,
+        demuxer: None,
+        decoder: None,
+        language: "auto".into(),
+    };
+    let descriptor = serde_json::to_string(&source).unwrap();
+    assert_eq!(FileInput::for_playback(&descriptor).unwrap().1, "audio/wav");
+    std::fs::rename(&path, root.path().join("original.wav")).unwrap();
+    std::fs::write(&path, [1u8; 32]).unwrap();
+    assert!(FileInput::for_playback(&descriptor).is_err());
 }

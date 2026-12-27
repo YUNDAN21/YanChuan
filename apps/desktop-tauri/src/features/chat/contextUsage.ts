@@ -24,9 +24,10 @@ export function createUsageRefresh(
   async function refresh() {
     if (disposed || running) return;
     const requested = revision;
+    const draftQuestion = question;
     running = true;
     try {
-      const usage = await read(question);
+      const usage = await read(draftQuestion);
       if (!disposed && requested === revision && (usage.meeting_id ?? null) === meetingId) receive(usage);
     } catch {
       if (!disposed && requested === revision) fail();
@@ -54,11 +55,14 @@ export function useContextUsage(meeting: MeetingData | null, connected: boolean,
   const [failed, setFailed] = useState(false);
   const refresh = useRef<ReturnType<typeof createUsageRefresh>>(undefined);
   const draft = useRef(question);
+  draft.current = question;
 
   useEffect(() => {
-    if (!connected) { setUsage(undefined); setFailed(false); return; }
-    const updater = createUsageRefresh(meetingId, question => backend_call('chat.usage', { question }),
-      usage => { setUsage(usage); setFailed(false); }, () => setFailed(true));
+    setUsage(undefined);
+    setFailed(false);
+    if (!connected) return;
+    const updater = createUsageRefresh(meetingId, currentQuestion => backend_call('chat.usage', { question: currentQuestion }),
+      next => { setUsage(next); setFailed(false); }, () => setFailed(true));
     refresh.current = updater;
     const schedule = () => updater.schedule(draft.current);
     const stop = [
@@ -77,5 +81,6 @@ export function useContextUsage(meeting: MeetingData | null, connected: boolean,
     refresh.current?.schedule(question);
   }, [question, connected, configuration, meeting, messages]);
 
-  return { usage: connected ? usage : undefined, failed: connected && failed };
+  const currentUsage = connected && usage && (usage.meeting_id ?? null) === meetingId ? usage : undefined;
+  return { usage: currentUsage, failed: connected && failed && !currentUsage };
 }

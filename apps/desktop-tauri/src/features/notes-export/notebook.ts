@@ -1,15 +1,13 @@
-import { backend_call } from '../../protocol/client';
+import { backend_call, clipboard_write, export_text } from '../../protocol/client';
 import type { NoteEntry, NoteGroup } from '../../protocol/types';
+import { notify } from '../../state/actions';
+import { noteMarkdownDocument } from './noteDialogState';
 
 export type NoteDraft = Pick<NoteEntry, 'title' | 'content'>;
 export interface NotebookTarget { meetingId: string | null; groupId?: string; noteId?: string; createNote?: boolean }
 
 export async function loadNotesTree(call = backend_call) {
-  const groups = await call('notes.groups');
-  return Promise.all(groups.map(async group => ({
-    group,
-    notes: await call('notes.list', { group_id: group.id }),
-  })));
+  return call('notes.tree');
 }
 
 export class Notebook {
@@ -18,6 +16,7 @@ export class Notebook {
   group: NoteGroup | null = null;
   note: NoteEntry | null = null;
   private unconfirmedNote?: string;
+  private unconfirmedGroup?: string;
 
   constructor(private readonly call = backend_call) {}
 
@@ -70,7 +69,10 @@ export class Notebook {
 
   async renameGroup(title: string) {
     if (!this.group) return;
+    if (title === this.group.title && this.unconfirmedGroup !== this.group.id) return;
+    this.unconfirmedGroup = this.group.id;
     const group = await this.call('notes.group.rename', { group_id: this.group.id, title });
+    this.unconfirmedGroup = undefined;
     this.groups = [group, ...this.groups.filter(item => item.id !== group.id)];
     this.group = group;
   }
@@ -103,3 +105,28 @@ export class Notebook {
 }
 
 export const notesError = (error: unknown) => error instanceof Error ? error.message : String(error);
+
+export async function copyNoteContent(
+  content: string,
+  io = { write: clipboard_write, notify },
+) {
+  if (!content.trim()) return false;
+  await io.write({ text: content });
+  io.notify('已复制笔记正文');
+  return true;
+}
+
+export async function exportNoteMarkdown(
+  draft: NoteDraft,
+  io = { save: export_text, notify },
+) {
+  const text = noteMarkdownDocument(draft);
+  if (!text.trim()) return false;
+  const saved = await io.save({
+    title: draft.title.trim() || '笔记',
+    text,
+    format: 'md',
+  });
+  if (saved) io.notify('已导出 Markdown');
+  return saved;
+}

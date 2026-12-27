@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -64,6 +64,7 @@ pub trait ChatClient: Send + Sync {
 pub struct ChatHistory {
     db: Arc<parking_lot::Mutex<Option<rusqlite::Connection>>>,
     context: crate::chat_context::ChatContextStore,
+    owner: Mutex<Option<std::fs::File>>,
 }
 
 impl ChatHistory {
@@ -81,7 +82,11 @@ impl ChatHistory {
         .map_err(crate::store::db_error)?;
         let db = Arc::new(parking_lot::Mutex::new(Some(db)));
         let context = crate::chat_context::ChatContextStore::new(db.clone())?;
-        Ok(Self { db, context })
+        Ok(Self {
+            db,
+            context,
+            owner: Mutex::new(None),
+        })
     }
 
     fn with_db<T>(
@@ -148,10 +153,11 @@ impl ChatHistory {
 
     pub fn finish(&self, request_id: &str, status: &str, text: &str, error: &str) -> Result<()> {
         self.with_db(|db| {
-            db.execute(
+            let written=db.execute(
                 "UPDATE chat_message SET status=?,text=?,error=? WHERE request_id=? AND role='assistant' AND status='pending'",
                 rusqlite::params![status, text, error, request_id],
             )?;
+            if written!=1 {return Err(rusqlite::Error::QueryReturnedNoRows);}
             Ok(())
         })
     }
@@ -161,6 +167,7 @@ impl ChatHistory {
     }
 
     pub fn close(&self) -> Result<()> {
+        self.owner.lock().take();
         let mut db = self.db.lock();
         if let Some(conn) = db.take()
             && let Err((conn, error)) = conn.close()
@@ -362,7 +369,6 @@ struct Coordinator {
 struct CoordinatorState {
     active: HashMap<String, Active>,
     workers: HashMap<String, Arc<Job>>,
-    recovered: HashSet<PathBuf>,
     closed: bool,
     events: VecDeque<ChatEvent>,
     dispatching: bool,
@@ -384,7 +390,6 @@ enum JobKind {
 struct Job {
     meeting_id: String,
     request_id: String,
-    key: PathBuf,
     history: ChatHistory,
     kind: JobKind,
     cancel: AtomicBool,
@@ -394,11 +399,10 @@ struct Job {
 }
 
 impl Job {
-    fn new(meeting_id: &str, key: PathBuf, history: ChatHistory, kind: JobKind) -> Arc<Self> {
+    fn new(meeting_id: &str, history: ChatHistory, kind: JobKind) -> Arc<Self> {
         Arc::new(Self {
             meeting_id: meeting_id.into(),
             request_id: uuid::Uuid::new_v4().simple().to_string(),
-            key,
             history,
             kind,
             cancel: AtomicBool::new(false),
@@ -441,16 +445,38 @@ impl Job {
 }
 
 impl CoordinatorState {
-    fn history(&mut self, directory: &Path) -> Result<(PathBuf, ChatHistory)> {
-        let key = directory
-            .canonicalize()
-            .map_err(|e| MeetingError::request_failed(e.to_string()))?;
-        let history = ChatHistory::open(directory)?;
-        if !self.recovered.contains(&key) {
-            history.recover()?;
-            self.recovered.insert(key.clone());
+    fn history(
+        &self,
+        directory: &Path,
+        id: Option<&str>,
+        through: Option<i64>,
+        writing: bool,
+    ) -> Result<ChatHistory> {
+        if let Some(id) = id {
+            let reader = crate::store::read_database(directory)?;
+            let (actual, last): (String, i64) = reader
+                .query_row(
+                    "SELECT id,(SELECT COALESCE(MAX(id),0) FROM transcript) FROM meeting",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .map_err(crate::store::db_error)?;
+            if actual != id || through.is_some_and(|n| n < 0 || n > last) {
+                return Err(MeetingError::request_failed("会议与问答快照不一致"));
+            }
         }
-        Ok((key, history))
+        let owner = crate::ownership::try_acquire(&directory.join(".lc-chat.lock"))?;
+        if writing && owner.is_none() {
+            return Err(MeetingError::request_failed(
+                "其他实例正在处理该会议的问答或压缩",
+            ));
+        }
+        let history = ChatHistory::open(directory)?;
+        if owner.is_some() {
+            history.recover()?;
+        }
+        *history.owner.lock() = owner;
+        Ok(history)
     }
 
     fn current(&self, job: &Job) -> bool {
@@ -499,9 +525,7 @@ impl CoordinatorState {
             return;
         }
         let saved = job.finish(status, text, error).is_ok();
-        if !saved {
-            self.recovered.remove(&job.key);
-        }
+        job.history.owner.lock().take();
         job.signal_finished();
         self.active.remove(&job.meeting_id);
         self.publish(&job.meeting_id, &job.history, (!saved).then_some(job));
@@ -720,20 +744,20 @@ impl ChatCoordinator {
     }
 
     pub fn list(&self, directory: &Path) -> Result<Vec<ChatMessage>> {
-        let mut state = self.inner.state.lock();
-        let (_, history) = state.history(directory)?;
+        let state = self.inner.state.lock();
+        let history = state.history(directory, None, None, false)?;
         history.messages()
     }
 
     pub fn context(&self, directory: &Path) -> Result<ChatContext> {
-        let mut state = self.inner.state.lock();
-        let (_, history) = state.history(directory)?;
+        let state = self.inner.state.lock();
+        let history = state.history(directory, None, None, false)?;
         history.context().snapshot()
     }
 
     pub fn snapshot(&self, directory: &Path, meeting_id: &str) -> Result<ChatSnapshot> {
-        let mut state = self.inner.state.lock();
-        let (_, history) = state.history(directory)?;
+        let state = self.inner.state.lock();
+        let history = state.history(directory, Some(meeting_id), None, false)?;
         Ok(ChatSnapshot {
             meeting_id: meeting_id.into(),
             messages: history.messages()?,
@@ -748,7 +772,7 @@ impl ChatCoordinator {
             if state.active.contains_key(meeting_id) {
                 return Err(MeetingError::request_failed("请先等待当前问答或压缩完成"));
             }
-            let (_, history) = state.history(directory)?;
+            let history = state.history(directory, Some(meeting_id), None, true)?;
             history.context().reset()?;
             state.publish(meeting_id, &history, None);
             history.context().snapshot()?
@@ -775,7 +799,17 @@ impl ChatCoordinator {
             if state.active.contains_key(meeting_id) {
                 return Err(MeetingError::request_failed("当前会议已有问题正在回答"));
             }
-            let (key, history) = state.history(request.directory)?;
+            if request.reference.as_ref().is_some_and(|r| {
+                &r.meeting_id != meeting_id || r.through_entry != request.snapshot.through_entry
+            }) {
+                return Err(MeetingError::request_failed("会议原文与问答快照不一致"));
+            }
+            let history = state.history(
+                request.directory,
+                Some(meeting_id),
+                Some(request.snapshot.through_entry),
+                true,
+            )?;
             let memory = history.context().snapshot()?;
             let records = history.messages()?;
             let messages =
@@ -795,7 +829,7 @@ impl ChatCoordinator {
                     "聊天上下文超过预算，请压缩聊天历史或调整容量",
                 ));
             }
-            let job = Job::new(meeting_id, key, history, JobKind::Answer);
+            let job = Job::new(meeting_id, history, JobKind::Answer);
             job.history.begin(
                 &job.request_id,
                 question,
@@ -855,7 +889,7 @@ impl ChatCoordinator {
             if state.active.contains_key(meeting_id) {
                 return Err(MeetingError::request_failed("当前会议已有问答或压缩任务"));
             }
-            let (key, history) = state.history(directory)?;
+            let history = state.history(directory, Some(meeting_id), None, true)?;
             let memory = history.context().snapshot()?;
             let candidates: Vec<_> =
                 compression_candidates(&history.messages()?, memory.through_message)
@@ -870,7 +904,6 @@ impl ChatCoordinator {
                 .id;
             let job = Job::new(
                 meeting_id,
-                key,
                 history,
                 JobKind::Compression {
                     through_message,
@@ -915,7 +948,7 @@ impl ChatCoordinator {
         Ok(true)
     }
 
-    pub fn forget(&self, meeting_id: &str, directory: &Path) -> Result<()> {
+    pub fn forget(&self, meeting_id: &str, _directory: &Path) -> Result<()> {
         let mut state = self.inner.state.lock();
         state.active.remove(meeting_id);
         let jobs: Vec<_> = state
@@ -930,9 +963,7 @@ impl ChatCoordinator {
             job.history.close()?;
             state.workers.remove(&job.request_id);
         }
-        if let Ok(key) = directory.canonicalize() {
-            state.recovered.remove(&key);
-        }
+
         Ok(())
     }
 

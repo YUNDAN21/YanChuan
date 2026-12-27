@@ -52,6 +52,11 @@ static class CaptionHistoryChecks
         history.Invalidate(); source.Clear();
         delayed.SetResult(["等待。"]);
         Check(!await updating, "An old split survived a reset or resize");
+        var gate = new TaskCompletionSource<List<string>>();
+        var compact = history.CompactAsync([new("old", "旧场", 0)], null, _ => gate.Task);
+        history.Invalidate();
+        gate.SetResult(["旧场"]);
+        Check(await compact is null, "An old compact split survived a reset or resize");
         await history.UpdateAsync(source, null, Split);
         Check(history.Rows.Count == 0, "Reset left rows behind");
         source.Add(new("one", "一。", 1));

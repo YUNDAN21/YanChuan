@@ -1,16 +1,31 @@
-import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type CSSProperties } from 'react';
 import { afterPaint, dragWindow, resizeWindow, listen } from './bridge';
+import {
+  CAPTION_FONT_MAX,
+  CAPTION_FONT_MIN,
+  CAPTION_FONT_STEP,
+  DEFAULT_CAPTION_PREFS,
+  captionFontShortcut,
+  captionSizes,
+  captionSplitWidth,
+  loadCaptionPrefs,
+  saveCaptionPrefs,
+  stepCaptionFontSize,
+  type CaptionPrefs,
+} from './captionPrefs';
 import { initial, time } from './model';
 import { backend_call as call, captions_ready, captions_resize, captions_set_watch, captions_state, reportCaption } from './protocol/client';
 import type { AudioSource, CaptionState, Language, StartupInfo } from './protocol/types';
-import { actionState, run } from './state/actions';
+import { actionState, run, showActionError } from './state/actions';
 import { requestCaptionClose } from './state/captionClose';
 import { CaptionTranslationSettings } from './features/settings';
 import { captionWindowExpanded, compact, matching, translationIndex, translationLabel } from './state/projections';
+import './Caption.css';
 
 interface SplitEntry {
   session: string | null;
   width: number;
+  fontSize: number;
   text: string;
   lines: Promise<string[]> | string[];
 }
@@ -22,11 +37,34 @@ export default function Caption({ startup }: { startup: StartupInfo }) {
   const [translationSettingsOpen, setTranslationSettingsOpen] = useState(false);
   const [renderError, setError] = useState(''), [width, setWidth] = useState(() => globalThis.innerWidth ?? 780);
   const { busy, notice, error } = useSyncExternalStore(actionState.subscribe, actionState.snapshot, actionState.snapshot);
-  const [source, setSource] = useState<AudioSource>('system'), [language, setLanguage] = useState<Language>('auto');
+  const [prefs, setPrefs] = useState<CaptionPrefs>(() => loadCaptionPrefs());
   const revision = useRef(0), leaveTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
   const cache = useRef(new Map<string, SplitEntry>()), history = useRef<HTMLDivElement>(null), following = useRef(true);
   const chrome = !watching && (hovered || expanded || translationSettingsOpen);
   const fail = (value: unknown) => setError(value instanceof Error ? value.message : String(value));
+  const updatePrefs = (patch: Partial<CaptionPrefs>) => {
+    setPrefs(current => saveCaptionPrefs({ ...current, ...patch }));
+  };
+  useEffect(() => {
+    const stop = listen<string>('caption-close-error', showActionError);
+    return () => { void stop.then(unlisten => unlisten(), fail); };
+  }, []);
+  useEffect(() => {
+    if (watching || translationSettingsOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      const action = captionFontShortcut(event);
+      if (!action) return;
+      event.preventDefault();
+      setPrefs(current => saveCaptionPrefs({
+        ...current,
+        fontSize: action === 'reset'
+          ? DEFAULT_CAPTION_PREFS.fontSize
+          : stepCaptionFontSize(current.fontSize, action === 'increase' ? CAPTION_FONT_STEP : -CAPTION_FONT_STEP),
+      }));
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [watching, translationSettingsOpen]);
   useEffect(() => {
     document.documentElement.classList.add('caption-page');
     let alive = true, latest: CaptionState | undefined, stop: (() => void) | undefined;
@@ -61,6 +99,8 @@ export default function Caption({ startup }: { startup: StartupInfo }) {
   useEffect(() => { document.documentElement.dataset.theme = model.configuration?.appearance ?? startup.theme; }, [model.configuration?.appearance, startup.theme]);
   useEffect(() => {
     const current = ++revision.current;
+    const sizes = captionSizes(prefs.fontSize);
+    const splitFontSize = expanded ? sizes.history : sizes.compact;
     async function render(): Promise<Row[]> {
       const settings = model.configuration.captions;
       if (settings.enabled && settings.display_mode !== 'original' &&
@@ -76,8 +116,8 @@ export default function Caption({ startup }: { startup: StartupInfo }) {
       }
       const entries = [...(expanded ? model.captions ?? [] : (model.captions ?? []).slice(-2)), ...(model.pending ? [model.pending] : [])];
       const context = document.createElement('canvas').getContext('2d')!;
-      context.font = '600 26px "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", sans-serif';
-      const available = Math.max(40, width - 40 - (expanded ? 108 : 0));
+      context.font = `${expanded ? 400 : 600} ${splitFontSize}px "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", sans-serif`;
+      const available = captionSplitWidth(width, expanded, prefs.backdrop);
       // Retain one layout per live entry, including at most one pending revision.
       // A newer render can share an in-flight split, but never publish stale rows.
       const live = new Set(entries.map(entry => entry.key));
@@ -85,11 +125,11 @@ export default function Caption({ startup }: { startup: StartupInfo }) {
       const output: Row[] = [];
       for (const entry of entries) {
         let split = cache.current.get(entry.key);
-        if (!split || split.session !== model.session_id || split.width !== available || split.text !== entry.text) {
+        if (!split || split.session !== model.session_id || split.width !== available || split.fontSize !== splitFontSize || split.text !== entry.text) {
           const glyph_widths: Record<string, number> = {};
           for (const glyph of Array.from(entry.text)) glyph_widths[glyph] = context.measureText(glyph).width;
           const lines = call('subtitle.split', { text: entry.text, width: available, glyph_widths });
-          split = { session: model.session_id, width: available, text: entry.text, lines };
+          split = { session: model.session_id, width: available, fontSize: splitFontSize, text: entry.text, lines };
           cache.current.set(entry.key, split);
         }
         if (!Array.isArray(split.lines)) {
@@ -110,18 +150,50 @@ export default function Caption({ startup }: { startup: StartupInfo }) {
       if (!startup.verify_pcm && !startup.scene) return;
       await afterPaint();
       if (current !== revision.current) return;
-      await reportCaption({ ready: true, session_id: model.session_id, active: model.active, connected: model.connected, caption_count: model.captions?.length ?? 0, rows: value.map(row => row.text), expanded, width: innerWidth, height: innerHeight });
+      await reportCaption({ ready: true, session_id: model.session_id, active: model.active, connected: model.connected, caption_count: model.captionCount ?? model.captions?.length ?? 0, rows: value.map(row => row.text), expanded, width: innerWidth, height: innerHeight });
     }).catch(value => { if (current === revision.current) fail(value); });
-  }, [model, width, expanded, startup.verify_pcm, startup.scene]);
-  useEffect(() => { void captions_resize({ expanded: captionWindowExpanded(expanded, translationSettingsOpen) }).catch(fail); }, [expanded, translationSettingsOpen]);
+  }, [model, width, expanded, prefs.fontSize, prefs.backdrop, startup.verify_pcm, startup.scene]);
+  useEffect(() => { void captions_resize({ expanded: captionWindowExpanded(expanded, translationSettingsOpen), history: expanded, epoch: model.captionEpoch }).catch(fail); }, [expanded, translationSettingsOpen, model.captionEpoch]);
   useEffect(() => { if (following.current && history.current) history.current.scrollTop = history.current.scrollHeight; }, [rows]);
   const startLabel = model.active && model.mode === 'captions' ? '停止字幕' : '开始字幕';
-  return <div className={'caption-surface ' + (!chrome ? 'watching ' : '') + (expanded ? 'expanded' : '')} onPointerEnter={() => { clearTimeout(leaveTimer.current); setHovered(true); }} onPointerLeave={() => { leaveTimer.current = setTimeout(() => setHovered(false), 180); }}>
-    <header className="caption-chrome" onPointerDown={event => { if (!(event.target as Element).closest('button')) void dragWindow().catch(fail); }}><strong>言川</strong><button className="ui-button" title="关闭字幕" aria-label="关闭字幕" onClick={() => void run(async () => { if (model.active && model.mode === 'captions') await call('session.stop', { session_id: model.session_id }); requestCaptionClose(); })}><i className="ui-glyph" aria-hidden="true"></i></button></header>
-    <div className="caption-controls caption-chrome"><select className="ui-select" aria-label="音源" value={source} disabled={model.active} onChange={event => setSource(event.target.value as AudioSource)}><option value="system">系统声音</option><option value="microphone">麦克风</option><option value="both">系统 + 麦克风</option></select><select className="ui-select" aria-label="语言" value={language} disabled={model.active} onChange={event => setLanguage(event.target.value as Language)}><option value="auto">自动语言</option><option value="zh">中文</option><option value="ja">日本語</option><option value="en">English</option></select><button className="ui-button accent" title={startLabel} aria-label={startLabel} disabled={!model.connected || (!model.active && busy) || model.active && model.mode !== 'captions'} onClick={() => void run(() => model.active ? call('session.stop', { session_id: model.session_id }) : call('session.start', { mode: 'captions', title: '', file: null, selection: { ...model.selection, source, language } }))}><i className="ui-glyph" aria-hidden="true">{model.active ? '' : ''}</i></button></div>
-    {expanded ? <div ref={history} className="caption-history" onScroll={event => { const node = event.currentTarget; following.current = node.scrollHeight - node.scrollTop - node.clientHeight < 36; }}>{rows.map(row => <article key={row.key}><time>{row.time}</time><div><p>{row.text}</p>{row.translation && <p className="translation">{row.translation}</p>}</div></article>)}</div> : <section className="outlined" aria-live="polite">{(rows.length ? rows : [{ key: 'empty', text: '字幕将在这里显示' }]).map(row => <div key={row.key}>{row.text}</div>)}</section>}
+  const sizes = captionSizes(prefs.fontSize);
+  const surfaceStyle = {
+    '--caption-font-size': `${sizes.compact}px`,
+    '--caption-history-size': `${sizes.history}px`,
+    '--caption-translation-size': `${sizes.translation}px`,
+  } as CSSProperties;
+  return <div className={'caption-surface ' + (!chrome ? 'watching ' : '') + (expanded ? 'expanded' : '')}
+    data-backdrop={prefs.backdrop} style={surfaceStyle}
+    onPointerEnter={() => { clearTimeout(leaveTimer.current); setHovered(true); }}
+    onPointerLeave={() => { leaveTimer.current = setTimeout(() => setHovered(false), 180); }}>
+    <header className="caption-chrome" onPointerDown={event => { if (!(event.target as Element).closest('button')) void dragWindow().catch(fail); }}><strong>言川</strong><button type="button" className="ui-button" title="关闭字幕" aria-label="关闭字幕" onClick={requestCaptionClose}><i className="ui-glyph" aria-hidden="true">&#xE711;</i></button></header>
+    <div className="caption-controls caption-chrome">
+      <select className="ui-select" aria-label="音源" value={prefs.source} disabled={model.active} onChange={event => updatePrefs({ source: event.target.value as AudioSource })}><option value="system">系统声音</option><option value="microphone">麦克风</option><option value="both">系统 + 麦克风</option></select>
+      <select className="ui-select" aria-label="语言" value={prefs.language} disabled={model.active} onChange={event => updatePrefs({ language: event.target.value as Language })}><option value="auto">自动检测</option><option value="zh">中文</option><option value="ja">日本語</option><option value="en">English</option></select>
+      <button type="button" className="ui-button accent" title={startLabel} aria-label={startLabel} disabled={!model.connected || (!model.active && busy) || model.active && model.mode !== 'captions'} onClick={() => void run(() => model.active ? call('session.stop', { session_id: model.session_id }) : call('session.start', { mode: 'captions', title: '', file: null, selection: { ...model.selection, source: prefs.source, language: prefs.language } }))}><i className="ui-glyph" aria-hidden="true">{model.active ? '' : ''}</i></button>
+    </div>
+    {expanded ? <div ref={history} className="caption-history" onScroll={event => { const node = event.currentTarget; following.current = node.scrollHeight - node.scrollTop - node.clientHeight < 36; }}>{rows.map(row => <article key={row.key}><time>{row.time}</time><div><p>{row.text}</p>{row.translation && <p className="translation">{row.translation}</p>}</div></article>)}</div> : <section className="outlined" aria-live="polite"><div className="caption-lines">{(rows.length ? rows : [{ key: 'empty', text: '字幕将在这里显示' }]).map(row => <div key={row.key}>{row.text}</div>)}</div></section>}
     {notice && <div className="notice caption-notice" role="status">{notice}</div>}
-    <button className="ui-button caption-resize" title="调整字幕窗口大小" aria-label="调整字幕窗口大小" onPointerDown={event => { if (event.button === 0) void resizeWindow('SouthEast').catch(fail); }}><i className="ui-glyph" aria-hidden="true"></i></button>
-    <footer className="caption-chrome"><span title={error || renderError || model.error || model.translation_state || model.status}>{error || renderError || model.error || model.translation_state || model.status}</span><CaptionTranslationSettings settings={model.configuration.captions} profiles={model.translationProfiles ?? []} connected={model.connected} busy={busy} onOpenChange={setTranslationSettingsOpen} /><button className="ui-button" title="透明观看，从主窗口再次打开字幕可恢复操作" aria-label="透明观看" onClick={() => void run(async () => { await captions_set_watch({ enabled: true }); setWatching(true); await afterPaint(); })}><i className="ui-glyph" aria-hidden="true"></i></button><button className="ui-button" title={expanded ? '收起历史' : '展开历史'} aria-label={expanded ? '收起历史' : '展开历史'} onClick={() => { following.current = true; setExpanded(!expanded); }}><i className="ui-glyph" aria-hidden="true">{expanded ? '' : ''}</i></button></footer>
+    <button type="button" className="ui-button caption-resize" title="调整字幕窗口大小" aria-label="调整字幕窗口大小" onPointerDown={event => { if (event.button === 0) void resizeWindow('SouthEast').catch(fail); }}><i className="ui-glyph" aria-hidden="true"></i></button>
+    <footer className="caption-chrome">
+      <span title={error || renderError || model.error || model.translation_state || model.status}>{error || renderError || model.error || model.translation_state || model.status}</span>
+      <div className="caption-style-controls" role="group" aria-label="字幕样式">
+        <button type="button" className="ui-button caption-style-btn" title="减小字号（Ctrl+-）" aria-label="减小字号"
+          disabled={prefs.fontSize <= CAPTION_FONT_MIN}
+          onClick={() => updatePrefs({ fontSize: stepCaptionFontSize(prefs.fontSize, -CAPTION_FONT_STEP) })}>A-</button>
+        <span className="caption-size-value" title="双击或按 Ctrl+0 重置默认字号"
+          onDoubleClick={() => updatePrefs({ fontSize: DEFAULT_CAPTION_PREFS.fontSize })}>{prefs.fontSize}</span>
+        <button type="button" className="ui-button caption-style-btn" title="增大字号（Ctrl++）" aria-label="增大字号"
+          disabled={prefs.fontSize >= CAPTION_FONT_MAX}
+          onClick={() => updatePrefs({ fontSize: stepCaptionFontSize(prefs.fontSize, CAPTION_FONT_STEP) })}>A+</button>
+        <button type="button" className="ui-button caption-style-btn caption-backdrop-btn" aria-pressed={prefs.backdrop === 'dark'}
+          title={prefs.backdrop === 'dark' ? '关闭半透明黑底' : '开启半透明黑底（透明置顶穿透模式同样生效）'}
+          aria-label="半透明黑底"
+          onClick={() => updatePrefs({ backdrop: prefs.backdrop === 'dark' ? 'none' : 'dark' })}>黑底</button>
+      </div>
+      <CaptionTranslationSettings settings={model.configuration.captions} profiles={model.translationProfiles ?? []} connected={model.connected} busy={busy} onOpenChange={setTranslationSettingsOpen} />
+      <button type="button" className="ui-button" title="透明置顶后，鼠标将穿透字幕窗口。再次点击主窗口的「实时字幕」可恢复操作。" aria-label="透明置顶" onClick={() => void run(async () => { await captions_set_watch({ enabled: true }); setWatching(true); await afterPaint(); })}><i className="ui-glyph" aria-hidden="true"></i></button>
+      <button type="button" className="ui-button" title={expanded ? '收起历史' : '展开历史'} aria-label={expanded ? '收起历史' : '展开历史'} onClick={() => { following.current = true; setExpanded(!expanded); }}><i className="ui-glyph" aria-hidden="true">{expanded ? '' : ''}</i></button>
+    </footer>
   </div>;
 }

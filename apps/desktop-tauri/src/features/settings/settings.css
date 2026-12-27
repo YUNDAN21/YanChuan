@@ -103,6 +103,11 @@
 .ft-settings-preset-group .ui-button { min-height: 36px; justify-content: start; white-space: normal; text-align: left; }
 .ft-settings-field { display: grid; gap: 5px; min-width: 0; }
 .ft-settings-field-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; align-items: end; }
+.ft-settings-field-row > .ui-icon-button[aria-pressed="true"] {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 40%, transparent);
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+}
 .ft-settings-model-input { min-width: 0; }
 .ft-settings-model-input:has(.ft-settings-suggestions) + button { align-self: start; margin-top: 26px; }
 .ft-settings-secret::-ms-reveal { display: none; }
@@ -141,12 +146,61 @@
 .ft-settings-field :is(.ui-input, .ui-textarea):disabled { opacity: .55; }
 .ft-settings-modal-body .spinner { display: inline-block; vertical-align: -2px; margin-right: 8px; }
 .ft-settings-assets { list-style: none; padding: 0; margin: 0; color: var(--muted); line-height: 1.65; }
-.ft-settings-progress { accent-color: var(--accent); width: 100%; height: 8px; }
+.ft-settings-model-modal .ui-modal-footer .task-progress { flex: 1 0 100%; margin-bottom: 6px; }
 .ft-settings-template-layout { display: grid; grid-template-columns: minmax(125px, 180px) minmax(0, 1fr); gap: 20px; }
 .ft-settings-template-layout .ui-textarea { min-height: min(320px, 36dvh); resize: vertical; }
 .ft-settings-caption-modal .ft-settings-fields { gap: 16px; }
 .ft-settings-check { display: flex; align-items: center; gap: 8px; }
 .ft-settings-check input { accent-color: var(--accent); }
+
+.ui-modal.ft-lexicon { width: min(660px, calc(100vw - 32px)); }
+.ft-lexicon .ui-modal-footer { justify-content: end; }
+.ft-lexicon .ui-modal-footer button { min-width: 90px; }
+.ft-lexicon .ft-settings-modal-body { grid-template-columns: minmax(0, 1fr); }
+.ft-lexicon .ft-settings-inline label { display: flex; align-items: center; gap: 4px; }
+.ft-lexicon input { accent-color: var(--accent); }
+.ft-lexicon .ui-textarea { width: 100%; resize: vertical; line-height: 1.65; }
+.ft-lexicon-audit { margin-inline-start: auto; }
+.ft-lexicon-cues { min-width: 0; }
+.ft-lexicon-cues summary { cursor: pointer; font-size: 13px; color: var(--accent); }
+.ft-lexicon-cues .ft-settings-field, .ft-lexicon-cues .ft-settings-help { margin-top: 8px; }
+.ft-lexicon-cues .ui-input { width: 100%; min-width: 0; }
+.ft-lexicon-scopes {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+  gap: 10px;
+  align-items: end;
+}
+.ft-lexicon-scopes .ui-select { min-width: 0; text-overflow: ellipsis; }
+.ft-lexicon .ft-settings-help, .ft-lexicon strong { overflow-wrap: anywhere; }
+@media (max-width: 620px) {
+  .ft-lexicon-scopes { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .ft-lexicon-scopes > div { grid-column: 1 / -1; }
+}
+.ft-lexicon small, .ft-lexicon-row:first-child { color: var(--muted); font-size: 13px; }
+.ft-lexicon-grid { display: grid; gap: 6px; }
+.ft-lexicon-row {
+  display: grid;
+  grid-template-columns: 32px minmax(0, 1fr) 14px minmax(0, 1fr) 32px;
+  gap: 8px;
+  align-items: center;
+}
+.ft-lexicon-search-row { display: flex; align-items: center; gap: 8px; }
+.ft-lexicon-search { flex: 1; min-width: 0; }
+.ft-lexicon-empty {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+  border: 1px dashed var(--line); border-radius: 6px; padding: 22px 16px; color: var(--muted);
+}
+.ft-lexicon-review { user-select: text; overflow-wrap: anywhere; }
+.ft-lexicon-review article { border-top: 1px solid var(--line); margin-top: 12px; padding-top: 10px; }
+.ft-lexicon-review p { margin: 4px 0; }
+.ft-lexicon-review strong, .ft-lexicon-review article p:first-of-type { color: var(--muted); }
+@media (max-width: 480px) {
+  .ft-lexicon .ft-settings-modal-body { padding-inline: 12px; }
+  .ft-lexicon-row { grid-template-columns: 22px minmax(0, 1fr) 12px minmax(0, 1fr) 32px; gap: 4px; }
+  .ft-lexicon-row .ui-input { padding-inline: 4px; }
+  .ft-lexicon-audit { margin-left: 0; }
+}
 
 @container (max-width: 700px) {
   .ft-settings-layout { grid-template-columns: minmax(125px, 150px) minmax(0, 1fr); gap: 12px; }

@@ -4,6 +4,9 @@ from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 from urllib.request import urlopen
+from uuid import uuid4
+
+from ._files import destination_lock, require_empty
 
 
 @dataclass(frozen=True)
@@ -73,10 +76,19 @@ def download_endpoint_asset(asset, storage, source, progress):
         return existing
     destination = Path(storage) / "endpoint" / asset.filename
     destination.parent.mkdir(parents=True, exist_ok=True)
-    temporary = destination.with_suffix(".download")
+    with destination_lock(destination):
+        if validate_endpoint(asset, destination):
+            return destination
+        require_empty(destination)
+        return _stage_endpoint(asset, destination, progress)
+
+
+def _stage_endpoint(asset, destination, progress):
+    temporary = destination.with_suffix(f".{uuid4().hex}.download")
+    output = temporary.open("xb")
     current = 0
     try:
-        with urlopen(asset.url, timeout=30) as response, temporary.open("wb") as output:
+        with output, urlopen(asset.url, timeout=30) as response:
             total = asset.size
             while chunk := response.read(256 * 1024):
                 if current + len(chunk) > total:
@@ -86,7 +98,7 @@ def download_endpoint_asset(asset, storage, source, progress):
                 progress({"message": asset.filename, "current": current, "total": total})
         if not validate_endpoint(asset, temporary):
             raise ValueError("下载校验失败，请重试")
-        temporary.replace(destination)
+        destination.hardlink_to(temporary)
         return destination
     finally:
         temporary.unlink(missing_ok=True)

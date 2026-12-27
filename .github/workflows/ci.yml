@@ -16,6 +16,11 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Check speaker scoring without models or audio devices
+        run: node --test experiments/speaker-lab/score.test.cjs
+      - name: Check Tauri captions and speaker groups with Node type stripping
+        run: node --experimental-strip-types --test apps/desktop-tauri/tests/caption-feed.test.mjs apps/desktop-tauri/tests/participants.test.mjs apps/desktop-tauri/tests/speaker-groups.test.mjs
+      # Full React UI, Tauri host and Rust workspace checks require prepared offline dependencies.
       - uses: astral-sh/setup-uv@v6
         with:
           version: '0.12.16'

@@ -211,9 +211,7 @@ fn agent_version_and_catalog_use_fake_executable_and_expected_query_wire() {
         let fixture_cwd = path(r"C:\fixture\agent-session");
         let actual_cwd = path(path_to_string(&cwd).unwrap().as_ref());
         for (actual, expected) in frames.iter().zip(&expected[..3]) {
-            let expected = expected
-                .as_str()
-                .unwrap()
+            let expected = golden::current_client_frame(expected.as_str().unwrap())
                 .replace(&fixture_cwd, &actual_cwd);
             assert_eq!(actual, expected.as_bytes());
         }
@@ -399,4 +397,16 @@ fn assert_tree_ended(tree: Vec<OwnedHandle>) {
             WAIT_OBJECT_0
         );
     }
+}
+
+#[test]
+fn initialization_fixture_tracks_client_version_only() {
+    let fixture = golden::load("lc-meetings", "local_agent.json");
+    let frames = &golden::case(&fixture, "codex-default")["request_frames"];
+    let init = frames[0].as_str().unwrap();
+    let expected = golden::current_client_frame(init);
+    assert!(expected.contains(concat!("\"version\": \"", env!("CARGO_PKG_VERSION"), "\"")));
+    assert_eq!(golden::current_client_frame(&expected), expected);
+    let path = r#"{"cwd": "C:\\中文 目录", "version": "0.3.0"}"#;
+    assert_eq!(golden::current_client_frame(path), path);
 }

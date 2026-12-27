@@ -35,6 +35,8 @@ impl<'a> Router<'a> {
             "meetings.content"
                 | "meetings.rename"
                 | "chat.send"
+                | "chat.list"
+                | "chat.usage"
                 | "summary.request"
                 | "meetings.export"
         ) && let Some(id) = p.get("meeting_id")
@@ -46,11 +48,14 @@ impl<'a> Router<'a> {
                 let configuration = service.configuration()?;
                 let snapshot = service.snapshot()?;
                 check_snapshot(&snapshot)?;
-                encode(Hello {
+                let mut hello = encode(Hello {
                     protocol: 1,
                     configuration,
                     snapshot,
-                })
+                })?;
+                hello["speakers"] = Value::Bool(true);
+                hello["playback"] = Value::Bool(true);
+                Ok(hello)
             }
             "snapshot" => {
                 let snapshot = service.snapshot()?;
@@ -85,6 +90,50 @@ impl<'a> Router<'a> {
                     encode(meeting)
                 }
             }
+            "transcript.review" => {
+                let id = text(required("meeting_id")?, "会议编号无效")?;
+                let entry = required("entry_id")?
+                    .as_i64()
+                    .filter(|id| *id > 0)
+                    .ok_or_else(|| ServiceError::request_failed("转写编号无效。"))?;
+                encode(service.review_text(id, entry)?)
+            }
+            "transcript.segments" => {
+                let id = text(required("meeting_id")?, "会议编号无效")?;
+                let invalid = || ServiceError::request_failed("分段参数无效。");
+                let edit = p
+                    .get("edit")
+                    .map(|v| serde_json::from_value(v.clone()).map_err(|_| invalid()))
+                    .transpose()?;
+                let entry = p
+                    .get("entry_id")
+                    .map(|v| v.as_i64().filter(|n| *n > 0).ok_or_else(invalid))
+                    .transpose()?;
+                service.transcript_segments(id, entry, edit)
+            }
+            "transcript.edit" => {
+                let id = text(required("meeting_id")?, "会议编号无效")?;
+                let edit = serde_json::from_value(required("edit")?.clone())
+                    .map_err(|_| ServiceError::request_failed("转写更正格式无效。"))?;
+                encode(service.edit_text(id, edit)?)
+            }
+            "speakers.analyze"
+            | "speakers.cancel"
+            | "speakers.correct"
+            | "voiceprints.list"
+            | "voiceprints.configure"
+            | "voiceprints.download"
+            | "voiceprints.enroll"
+            | "voiceprints.forget"
+            | "voiceprints.rename"
+            | "voiceprints.undo"
+            | "voiceprints.clip" => service.voice_action(method, p),
+            "speakers.update" => {
+                let id = text(required("meeting_id")?, "会议编号无效")?;
+                let edit = serde_json::from_value(required("settings")?.clone())
+                    .map_err(|_| ServiceError::request_failed("发言人设置无效。"))?;
+                encode(service.update_speakers(id, edit)?)
+            }
             "meetings.rename" => {
                 let title = strip_field(required("title")?)?;
                 encode(service.rename_meeting(title)?)
@@ -110,6 +159,18 @@ impl<'a> Router<'a> {
                 success(service.configure_schedule(minutes, truthy(automatic)))
             }
             "configuration.get" => encode(service.configuration()?),
+            "recordings.read" => {
+                let invalid = || ServiceError::request_failed("录音范围无效。");
+                service.recording_track(
+                    text(required("meeting_id")?, "请先打开会议。")?,
+                    required("offset")?.as_u64().ok_or_else(invalid)?,
+                    required("length")?.as_u64().ok_or_else(invalid)?,
+                    p.get("track")
+                        .map(|v| choice(v, &["mix", "microphone", "system"], "音源无效"))
+                        .transpose()?
+                        .unwrap_or("mix"),
+                )
+            }
             "recordings.preview" | "recordings.configure" => {
                 let mode = choice(
                     required("mode")?,
@@ -128,13 +189,43 @@ impl<'a> Router<'a> {
                         // confirmation, the service decides whether deletion needs approval.
                         value.as_str()
                     });
-                    encode(service.configure_recording_retention(mode, count, confirmation)?)
+                    let quality = p
+                        .get("kbps")
+                        .map(|v| {
+                            v.as_u64()
+                                .filter(|v| matches!(v, 0 | 16 | 24 | 32))
+                                .ok_or_else(|| ServiceError::request_failed("请选择录音音质。"))
+                                .map(|v| v as u32)
+                        })
+                        .transpose()?;
+                    encode(service.configure_recording_quality(
+                        mode,
+                        count,
+                        confirmation,
+                        quality,
+                    )?)
                 }
             }
             "models.list" => encode(service.model_inventory()?),
+            "models.configure" if p.get("require_ready").and_then(Value::as_bool) == Some(true) => {
+                encode(service.configure_ready_models(model_request(p)?)?)
+            }
             "models.configure" => encode(service.configure_models(model_request(p)?)?),
+            "models.download" if p.contains_key("selected_model") => {
+                encode(service.download_selection(model_request(p)?)?)
+            }
             "models.download" => encode(service.download_models()?),
-            "models.cancel" => success(service.cancel_models()),
+            "models.cancel" => {
+                let target = choice(
+                    required("target")?,
+                    &["recognition", "speakers"],
+                    "下载目标无效",
+                )?;
+                let generation = required("generation")?
+                    .as_u64()
+                    .ok_or_else(|| ServiceError::request_failed("下载任务已变化"))?;
+                success(service.cancel_download(target, generation))
+            }
             "profiles.save" => {
                 let values = required("profiles")?;
                 let selected_id = required("selected_id")?;
@@ -205,6 +296,25 @@ impl<'a> Router<'a> {
                 &["light", "dark"],
                 "外观模式须为 light 或 dark",
             )?)),
+            "lexicon.book" => encode(service.lexicon_book()?),
+            "lexicon.saveBook" => {
+                let book = serde_json::from_value(required("book")?.clone())
+                    .map_err(|_| ServiceError::request_failed("词库备份格式无效。"))?;
+                encode(service.save_lexicon_book(book)?)
+            }
+            "lexicon.get" => encode(service.lexicon()?),
+            "lexicon.save" => {
+                let settings = serde_json::from_value(required("lexicon")?.clone())
+                    .map_err(|_| ServiceError::request_failed("词库格式无效。"))?;
+                success(service.save_lexicon(settings))
+            }
+            "lexicon.review" => encode(
+                service.corrections(
+                    p.get("meeting_id")
+                        .map(|v| text(v, "会议编号无效"))
+                        .transpose()?,
+                )?,
+            ),
             "window.configure" => success(service.configure_window(read_param(
                 required("close_to_tray")?,
                 Value::as_bool,
@@ -229,6 +339,11 @@ impl<'a> Router<'a> {
             "chat.compress" => service.chat_compress(required("meeting_id")?),
             "chat.context.reset" => service.chat_context_reset(required("meeting_id")?),
             "chat.cancel" => {
+                if p.get("request_id")
+                    .is_some_and(|id| id.as_str().is_none_or(|s| s.trim().is_empty()))
+                {
+                    return Err(ServiceError::request_failed("问答请求编号无效"));
+                }
                 if let Some(id) = p.get("meeting_id") {
                     encode(service.chat_cancel_request(
                         text(id, "会议已切换")?,
@@ -555,7 +670,15 @@ fn start_request(p: &Map<String, Value>) -> Result<StartSession> {
                 .map_err(|_| ServiceError::request_failed("继续转写需要会议和已提交断点"))
         })
         .transpose()?;
+    let participants = p
+        .get("participants")
+        .map(|value| {
+            serde_json::from_value(value.clone())
+                .map_err(|_| ServiceError::request_failed("参会人名单须为姓名列表。"))
+        })
+        .transpose()?;
     Ok(StartSession {
+        participants,
         resume,
         mode: mode.into(),
         title: title.into(),

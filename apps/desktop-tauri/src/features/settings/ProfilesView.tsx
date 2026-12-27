@@ -27,6 +27,7 @@ function ProfileFields({ profile, connected, address, update }: {
   const [defaultModel, setDefaultModel] = useState('');
   const [models, setModels] = useState<ModelOption[]>([]);
   const [filter, setFilter] = useState<string | null>(null);
+  const [showSecret, setShowSecret] = useState(false);
   const agent = usesLocalAgent(profile);
   const suggestions = filter === null ? [] : models.filter(option =>
     optionLabel(option).toLowerCase().includes(filter.toLowerCase()));
@@ -44,7 +45,7 @@ function ProfileFields({ profile, connected, address, update }: {
   async function loadCatalog(includeModels: boolean) {
     const request = ++revision.current;
     setLoading(true);
-    setNotice(includeModels ? '正在获取模型列表…' : '正在读取 CLI 配置…');
+    setNotice(includeModels ? '正在获取模型列表…' : '正在读取命令行配置…');
     try {
       const catalog = await fetchProfileCatalog(profile, includeModels);
       if (request !== revision.current) return;
@@ -66,6 +67,10 @@ function ProfileFields({ profile, connected, address, update }: {
   }
 
   useEffect(() => {
+    setShowSecret(false);
+  }, [profile.id, agent]);
+
+  useEffect(() => {
     resetCatalog();
     if (connected && agent) void loadCatalog(false);
     return () => { revision.current++; };
@@ -85,11 +90,20 @@ function ProfileFields({ profile, connected, address, update }: {
           resetCatalog(); update({ base_url: event.currentTarget.value });
         }} />
       </label>
-      <label className="ft-settings-field">API 密钥
-        <input className="ui-input ft-settings-secret" type="password" autoComplete="off" value={profile.api_key} onChange={event => {
-          resetCatalog(); update({ api_key: event.currentTarget.value });
-        }} />
-      </label>
+      <div className="ft-settings-field-row">
+        <label className="ft-settings-field">API 密钥
+          <input className="ui-input ft-settings-secret" type={showSecret ? 'text' : 'password'}
+            autoComplete="off" spellCheck={false} value={profile.api_key} onChange={event => {
+              resetCatalog(); update({ api_key: event.currentTarget.value });
+            }} />
+        </label>
+        <IconButton
+          label={showSecret ? '隐藏 API 密钥' : '显示 API 密钥'}
+          glyph={showSecret ? '\uED1A' : '\uE7B3'}
+          aria-pressed={showSecret}
+          onClick={() => setShowSecret(current => !current)}
+        />
+      </div>
     </>}
     <div className="ft-settings-field-row">
       <div className="ft-settings-model-input" onBlur={event => {
@@ -103,7 +117,7 @@ function ProfileFields({ profile, connected, address, update }: {
       }}>
         <label className="ft-settings-field">模型
           <input ref={input} className="ui-input" value={profile.model}
-            placeholder={agent ? defaultModel ? '默认 · ' + defaultModel : '留空使用 CLI 默认模型' : '获取列表后选择，或手动输入模型 ID'}
+            placeholder={agent ? defaultModel ? '默认 · ' + defaultModel : '留空使用命令行工具的默认模型' : '获取列表后选择，或手动输入模型 ID'}
             onFocus={() => setFilter('')} onChange={event => {
               const model = event.currentTarget.value;
               update({ model });
@@ -144,6 +158,7 @@ export function ProfilesView({ configuration, connected, onBack }: ProfilesViewP
   const [selectedId, setSelectedId] = useState(() =>
     profiles.find(profile => profile.id === configuration.selected_api_profile)?.id ?? profiles[0]?.id);
   const [choosing, setChoosing] = useState(!selectedId);
+  const [removed, setRemoved] = useState<{ profile: ApiProfile; index: number } | null>(null);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
   const focus = useRef<'name' | 'address' | 'new' | 'back' | null>(null);
@@ -173,6 +188,20 @@ export function ProfilesView({ configuration, connected, onBack }: ProfilesViewP
 
   function add(profile: ApiProfile) {
     setProfiles(current => [...current, profile]);
+    setRemoved(null);
+    select(profile.id);
+  }
+
+  function undoRemove() {
+    if (!removed) return;
+    const { profile, index } = removed;
+    setProfiles(current => {
+      if (current.some(item => item.id === profile.id)) return current;
+      const next = [...current];
+      next.splice(Math.min(index, next.length), 0, profile);
+      return next;
+    });
+    setRemoved(null);
     select(profile.id);
   }
 
@@ -240,6 +269,7 @@ export function ProfilesView({ configuration, connected, onBack }: ProfilesViewP
               const index = profiles.indexOf(draft);
               const remaining = profiles.filter(profile => profile.id !== draft.id);
               if (!remaining.length) return;
+              setRemoved({ profile: draft, index });
               setProfiles(remaining);
               select(remaining[Math.min(index, remaining.length - 1)].id);
             }} />
@@ -251,6 +281,9 @@ export function ProfilesView({ configuration, connected, onBack }: ProfilesViewP
         </>}
       </div>
     </fieldset>
+    {removed && <InfoBar severity="warning" onDismiss={() => setRemoved(null)} action={
+      <button type="button" className="ui-button" disabled={saving} onClick={undoRemove}>撤销</button>
+    }>已从待保存列表移除「{removed.profile.name.trim() || '未命名连接'}」，点「保存并使用」才会生效，点「取消」可放弃全部修改。</InfoBar>}
     {error && <InfoBar onDismiss={() => setError('')}>{error}</InfoBar>}
     <div className="ft-settings-editor-footer">
       <button className="ui-button" disabled={saving} onClick={onBack}>取消</button>

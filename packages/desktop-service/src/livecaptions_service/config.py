@@ -12,6 +12,8 @@ from livecaptions_meetings import (
 )
 from livecaptions_meetings.recordings import validate_retention
 
+from ._files import write_settings
+
 
 @dataclass
 class MeetingSettings:
@@ -100,11 +102,7 @@ class MeetingSettings:
         if not 1 <= self.interval_minutes <= 120:
             raise ValueError("自动总结间隔须为 1–120 分钟")
         path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = path.with_suffix(".tmp")
-        temporary.write_text(
-            json.dumps(asdict(self), ensure_ascii=False, indent=2), encoding="utf-8"
-        )
-        temporary.replace(path)
+        write_settings(path, json.dumps(asdict(self), ensure_ascii=False, indent=2))
 
     def summary_settings(self):
         return self.profile_library().selected.summary_settings(self.summary_prompt)

@@ -104,6 +104,70 @@ def test_only_live_meetings_record_and_startup_repairs_partial_file(tmp_path):
         service.close()
 
 
+def test_stop_timeout_preserves_late_pcm_and_defers_cleanup(tmp_path, monkeypatch):
+    import livecaptions_audio
+    from livecaptions_service.runtime import DesktopRuntime, InputSelection
+
+    older = add_recording(tmp_path)
+    release = threading.Event()
+
+    class DelayedDevice:
+        def __init__(self, *args, backlog, **kwargs):
+            self.done_event = threading.Event()
+            self.thread = threading.Thread(target=self.drain, args=(backlog,))
+
+        def drain(self, backlog):
+            try:
+                if release.wait(5):
+                    backlog.recording.append_pcm(b"\x05\x00" * 80)
+            finally:
+                backlog.close()
+                self.done_event.set()
+
+    monkeypatch.setattr(livecaptions_audio, "WasapiRecording", DelayedDevice)
+
+    class DelayedCapture(RecordingRuntime):
+        def run(self, *args, **kwargs):
+            super().run(*args, **kwargs)
+            runtime = DesktopRuntime(tmp_path)
+            monkeypatch.setattr(runtime, "recognizer", lambda: None)
+            runner = runtime.runner(InputSelection(), recording=self.recording)
+            self.device = runner.capture_factory()
+            self.device.thread.start()
+            raise TimeoutError("stop timed out")
+
+    runtime = DelayedCapture()
+    service = DesktopService(tmp_path, runtime=runtime)
+    service.configure_schedule(5, False)
+    try:
+        service.configure_recording_retention("recent", 1)
+        service.start("meeting")
+        assert service.wait(3)
+        assert (older / "recording.wav").exists()
+        release.set()
+        runtime.device.thread.join(3)
+        assert runtime.device.done_event.is_set()
+        assert not runtime.recording.capture_active()
+        with wave.open(str(runtime.recording.path)) as wav:
+            assert wav.getnframes() == 240
+            wav.setpos(160)
+            assert wav.readframes(80) == b"\x05\x00" * 80
+    finally:
+        release.set()
+        service.close()
+
+
+def test_completed_capture_is_idle_before_its_thread_returns(tmp_path):
+    from livecaptions_service._recordings import SessionRecording
+
+    recording = SessionRecording(tmp_path, pytest.fail)
+    recording.capture_thread = threading.current_thread()
+    recording.capture_done = threading.Event()
+    assert recording.capture_active()
+    recording.capture_done.set()
+    assert not recording.capture_active()
+
+
 def test_active_recording_protected_during_setting_change_and_not_silently_deleted(tmp_path):
     entered, release = threading.Event(), threading.Event()
 

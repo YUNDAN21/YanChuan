@@ -383,7 +383,8 @@ def analyze(root, manifest):
     entries_by_run = {}
     plan_path = root / "plan.json"
     if plan_path.is_file():
-        groups = load(plan_path)["groups"]
+        plan = load(plan_path)
+        groups = plan["groups"]
     else:
         groups = [
             {"name": path.parent.name, **load(path)} for path in sorted(root.glob("*/group.json"))
@@ -402,6 +403,21 @@ def analyze(root, manifest):
             incomplete_groups.append(planned["name"])
             continue
         group = load(required[0])
+        if plan_path.is_file():
+            command = group.get("command", [])
+            for key, flag in (("loops", "--verify-loops"), ("speed", "--verify-speed"), ("device", "--device")):
+                if key not in plan:
+                    continue  # Older reports may predate a planned device.
+                actual = group.get(key)
+                if flag in command:
+                    raw = command[command.index(flag) + 1]
+                    argument = raw if key == "device" else float(raw)
+                    if argument != plan[key]:
+                        raise ValueError(f"Command {key} does not match plan: {planned['name']}")
+                    if actual is None and key == "device":
+                        actual = raw
+                if actual != plan[key]:
+                    raise ValueError(f"Group {key} does not match plan: {planned['name']}")
         if group["variant"] != planned["variant"] or group["repeat"] != planned["repeat"]:
             raise ValueError(f"Run group does not match plan: {planned['name']}")
         samples = lines(required[1])
@@ -446,6 +462,7 @@ def analyze(root, manifest):
                     0,
                     absolute=True,
                 ),
+                "backend_errors": check(len(metadata["errors"]), 0),
                 "backlog_files": check(len(cleanup["backlog_files"]), 0),
                 "empty_loops": check(transcript["empty_loops"], 0),
                 "empty_entries": check(transcript["empty_entries"], 0),

@@ -13,6 +13,10 @@ class NotesService:
     def _store(self):
         return closing(NoteStore(self.root / "data/notes.sqlite3"))
 
+    def tree(self):
+        with self._store() as notes:
+            return notes.tree()
+
     def groups(self):
         with self._store() as notes:
             return notes.groups()

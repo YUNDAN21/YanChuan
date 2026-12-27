@@ -23,6 +23,7 @@ const TIMEOUT: Duration = Duration::from_secs(3);
 type Trace = Arc<Mutex<Vec<&'static str>>>;
 
 struct CaptureDouble {
+    split: bool,
     duration: f64,
     buffer: Option<f64>,
     read_spool: bool,
@@ -45,6 +46,7 @@ impl CaptureDouble {
     fn new(duration: f64, finished: bool) -> Self {
         Self {
             duration,
+            split: false,
             buffer: None,
             read_spool: false,
             cached_prefix: 0.0,
@@ -73,6 +75,13 @@ impl CaptureDouble {
 }
 
 impl Capture for CaptureDouble {
+    fn has_tracks(&self) -> bool {
+        self.split
+    }
+    fn track_window(&self, a: f64, b: f64) -> Result<[Vec<f32>; 2]> {
+        let n = round_half_even_i64((b - a) * 16000.) as usize;
+        Ok([vec![0.5; n], vec![0.; n]])
+    }
     fn start(&self) -> Result<()> {
         self.trace.lock().push("device.start");
         if let Some(stop) = &self.start_stop {
@@ -103,9 +112,22 @@ impl Capture for CaptureDouble {
         self.cached_prefix
     }
 
+    fn continuity(&self) -> [lc_capture::ContinuityStats; 2] {
+        let mut stats = [lc_capture::ContinuityStats::default(); 2];
+        if self.interrupted {
+            stats[0].starts = 2;
+            stats[1].starts = 1;
+        }
+        stats
+    }
+
     fn warnings(&self) -> Vec<String> {
         if self.interrupted {
-            vec!["音频不连续".into(), "录音已自动停止".into()]
+            vec![
+                "音频不连续".into(),
+                "音频不连续".into(),
+                "录音已自动停止".into(),
+            ]
         } else {
             vec![]
         }
@@ -856,7 +878,9 @@ fn test_startup_observer_is_forwarded_to_both_factories_for_each_run() {
 }
 
 #[test]
-fn repeated_warnings_are_delivered_once_and_automatic_stop_drains_before_error() {
+fn identical_occurrences_survive_poll_dedup_and_automatic_stop_drains_before_error() {
+    let mut logs = Vec::new();
+    let mut log = |level, message: &str| logs.push((level, message.to_owned()));
     let mut capture = CaptureDouble::new(121.25, true);
     capture.interrupted = true;
     let capture = Arc::new(capture);
@@ -867,6 +891,7 @@ fn repeated_warnings_are_delivered_once_and_automatic_stop_drains_before_error()
     let mut state = |_| {};
     let mut callbacks = SessionCallbacks::new(&mut events, &mut state);
     callbacks.on_warning = Some(&mut warn);
+    callbacks.on_log = Some(&mut log);
     let error = runner(&capture, &recognizer)
         .run(
             "auto",
@@ -876,7 +901,14 @@ fn repeated_warnings_are_delivered_once_and_automatic_stop_drains_before_error()
         )
         .unwrap_err();
     assert_eq!(error.code, "capture_failed");
-    assert_eq!(warnings, ["音频不连续", "录音已自动停止"]);
+    assert_eq!(warnings, ["音频不连续", "音频不连续", "录音已自动停止"]);
+    let starts = logs
+        .iter()
+        .filter(|(level, msg)| {
+            *level == lc_capture::SessionLogLevel::Info && msg.contains("start discontinuity")
+        })
+        .count();
+    assert_eq!(starts, 3);
     assert_eq!(recognizer.counts.lock().0, 1940000);
     assert!(capture.trace.lock().contains(&"stream.finish"));
 }
@@ -905,4 +937,38 @@ fn cancelling_a_large_gap_stops_silence_after_one_window() {
             .unwrap();
     });
     assert_eq!(*recognizer.counts.lock(), (16000, 16000));
+}
+
+#[test]
+fn dual_live_session_consumes_two_complete_tracks_on_one_clock() {
+    let mut capture = CaptureDouble::new(1.25, true);
+    capture.split = true;
+    let capture = Arc::new(capture);
+    let recognizer = Arc::new(RecognizerDouble::new(&capture));
+    let run = runner(&capture, &recognizer);
+    let sources = Arc::new(lc_capture::SourceTimeline::default());
+    let mut events = vec![];
+    let mut receive = |batch: Vec<StreamEvent>| events.extend(batch);
+    let mut state = |_| {};
+    let mut callbacks = SessionCallbacks::new(&mut receive, &mut state);
+    callbacks.sources = Some(sources.clone());
+    run.run(
+        "zh",
+        &StopSignal::default(),
+        &StopSignal::default(),
+        callbacks,
+    )
+    .unwrap();
+    assert_eq!(recognizer.creates.load(Ordering::Relaxed), 2);
+    assert_eq!(*recognizer.counts.lock(), (40000, 20000));
+    assert!(capture.windows.lock().is_empty());
+    assert_eq!(sources.route(4), Some(lc_capture::AudioSource::Microphone));
+    assert_eq!(sources.route(5), Some(lc_capture::AudioSource::System));
+    assert_eq!(
+        events
+            .iter()
+            .filter_map(|e| e.sentence.as_ref().map(|s| s.id))
+            .collect::<Vec<_>>(),
+        [0, 1]
+    );
 }

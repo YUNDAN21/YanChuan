@@ -5,14 +5,25 @@ import type {
   ChatContextState, ChatContextUsage, ChatConversation, Configuration, DeletedMeeting, DeviceInfo,
   ExportStatus, Hello, InputSelection, MeetingContent, MeetingData, MeetingItem, MeetingMetadata,
   ModelDownload, ModelInventory, ModelPreferences, NoteEntry, NoteGroup, ProfileModelCatalog,
-  PromptTemplate, RecordingRetentionPreview, Snapshot, StartupInfo, Theme,
+  PromptTemplate, RecordingRetentionPreview, Snapshot, SpeakerEdit, Speakers, StartupInfo, Theme, TextEdit, TextReview, EditedText,
 } from './types';
 
 type Method<Params, Result> = { params: Params; result: Result };
 type NoParams = Record<string, never>;
 type Retention = { mode: Configuration['recording_retention']; count?: number };
 
+export interface Term { alias: string; standard: string }
+export interface Lexicon { enabled: boolean; hints: boolean; guarded?: boolean; entries: Term[] }
+export interface LexiconGroup { name: string; entries: Term[] }
+export interface LexiconBook { revision: number; universal: Lexicon; groups: LexiconGroup[]; active_group: string | null; cues?: string[] }
+export interface TextCorrection { start_seconds: number; unprompted?: string; suggestion?: string; original: string; text: string }
+
 export interface BackendMethods {
+  'lexicon.book': Method<NoParams, LexiconBook>;
+  'lexicon.saveBook': Method<{ book: LexiconBook }, LexiconBook>;
+  'lexicon.get': Method<NoParams, Lexicon>;
+  'lexicon.save': Method<{ lexicon: Lexicon }, boolean>;
+  'lexicon.review': Method<{ meeting_id?: string }, TextCorrection[]>;
   'appearance.set': Method<{ mode: Theme }, boolean>;
   'captions.configure': Method<CaptionSettings, boolean>;
   'captions.watch': Method<{ enabled: boolean }, boolean>;
@@ -34,9 +45,9 @@ export interface BackendMethods {
   'meetings.list': Method<NoParams, MeetingItem[]>;
   'meetings.open': Method<{ directory: string; event_only?: boolean }, MeetingData | Pick<MeetingData, 'directory' | 'metadata'>>;
   'meetings.rename': Method<{ meeting_id: string; title: string }, MeetingMetadata>;
-  'models.cancel': Method<NoParams, boolean>;
-  'models.configure': Method<Omit<ModelPreferences, 'device' | 'source'> & { device?: string; source?: string }, ModelInventory>;
-  'models.download': Method<NoParams, ModelDownload>;
+  'models.cancel': Method<{target: 'recognition' | 'speakers'; generation: number}, boolean>;
+  'models.configure': Method<Omit<ModelPreferences, 'device' | 'source'> & { device?: string; source?: string; require_ready?: boolean }, ModelInventory>;
+  'models.download': Method<NoParams | ModelPreferences, ModelDownload>;
   'models.list': Method<NoParams, ModelInventory>;
   'notes.create': Method<{ group_id: string; title?: string; content?: string }, NoteEntry>;
   'notes.delete': Method<{ note_id: string }, boolean>;
@@ -44,6 +55,7 @@ export interface BackendMethods {
   'notes.group.create': Method<{ title: string }, NoteGroup>;
   'notes.group.delete': Method<{ group_id: string }, boolean>;
   'notes.group.rename': Method<{ group_id: string; title: string }, NoteGroup>;
+  'notes.tree': Method<NoParams, {group: Pick<NoteGroup, 'id'|'title'>; notes: Pick<NoteEntry, 'id'|'title'>[]}[]>;
   'notes.groups': Method<NoParams, NoteGroup[]>;
   'notes.list': Method<{ group_id: string }, NoteEntry[]>;
   'notes.meeting_group': Method<{ meeting_id: string }, NoteGroup>;
@@ -51,11 +63,26 @@ export interface BackendMethods {
   'profiles.agent_catalog': Method<{ connection: string; executable?: string; include_models?: boolean }, ProfileModelCatalog>;
   'profiles.models': Method<{ base_url: string; api_key?: string; protocol?: string }, string[]>;
   'profiles.save': Method<{ profiles: ApiProfile[]; selected_id: string }, boolean>;
-  'recordings.configure': Method<Retention & { confirmation?: string | null }, Configuration>;
+  'recordings.configure': Method<Retention & { confirmation?: string | null; kbps?: number }, Configuration>;
   'recordings.preview': Method<Retention, RecordingRetentionPreview>;
   'schedule.set': Method<{ minutes: number; automatic: boolean }, boolean>;
   'session.source': Method<{ source: AudioSource; session_id: string | null }, AudioSourceState>;
-  'session.start': Method<{ mode?: 'meeting' | 'file' | 'captions'; title?: string; resume?: { meeting_id: string; committed_chunks: number }; file?: string | null; selection?: InputSelection }, { session_id: string }>;
+  'transcript.segments': Method<{ meeting_id: string; entry_id?: number; edit?: import('./types').SegmentEdit }, import('./types').SegmentInfo>;
+  'transcript.review': Method<{ meeting_id: string; entry_id: number }, TextReview>;
+  'transcript.edit': Method<{ meeting_id: string; edit: TextEdit }, EditedText>;
+  'voiceprints.download': Method<{revision:number},boolean>;
+  'voiceprints.list': Method<NoParams, import('./types').VoiceLibrary>;
+  'voiceprints.configure': Method<{revision:number;enabled:boolean;models:string},boolean>;
+  'voiceprints.rename': Method<{revision:number;person:string;name:string},boolean>;
+  'voiceprints.forget': Method<{revision:number;person:string},boolean>;
+  'voiceprints.undo': Method<{revision:number},boolean>;
+  'voiceprints.clip': Method<{meeting_id:string;generation:number;id:number},number[]>;
+  'voiceprints.enroll': Method<{meeting_id:string;generation:number;revision:number;group:number;ids:number[];name:string},boolean>;
+  'speakers.correct': Method<{meeting_id:string;revision:number;entry_id:number;scope:'entry'|'reset'|'group'|'undo_group'|'rename'|'move'|'merge';name:string;identity?:string;target_group?:number;anchor?:number},Speakers>;
+  'speakers.analyze': Method<{meeting_id:string;restore?:boolean},boolean>;
+  'speakers.cancel': Method<{meeting_id:string;generation:number},boolean>;
+  'speakers.update': Method<{ meeting_id: string; settings: SpeakerEdit }, Speakers>;
+  'session.start': Method<{ participants?: string[]; mode?: 'meeting' | 'file' | 'captions'; title?: string; resume?: { meeting_id: string; committed_chunks: number }; file?: string | null; selection?: InputSelection }, { session_id: string }>;
   'session.stop': Method<{ session_id: string | null; cancel?: boolean }, boolean>;
   snapshot: Method<NoParams, Snapshot>;
   'subtitle.split': Method<{ text: string; width: number; glyph_widths?: Record<string, number> }, string[]>;
@@ -89,12 +116,17 @@ export const captions_status = (args: { status: string }) => invoke<null>('capti
 export const captions_ready = (args: { epoch: number }) => invoke<null>('captions_ready', args);
 export const captions_state = () => invoke<CaptionState | null>('captions_state');
 export const publishCaption = (value: CaptionState & { captionEpoch: number; captionRevision: number }) => invoke<null>('captions_state', { value });
-export const captions_resize = (args: { expanded: boolean }) => invoke<null>('captions_resize', args);
+export const captions_resize = (args: { expanded: boolean; history?: boolean; epoch?: number }) => invoke<null>('captions_resize', args);
 export const captions_presentation = () => invoke<CaptionPresentation | { ready?: false }>('captions_presentation');
 export const reportCaption = (value: CaptionPresentation) => invoke<null>('captions_presentation', { value });
+export const export_text = (options: { title: string; text: string; format: 'md' | 'txt' }) =>
+  invoke<boolean>('export_text', options);
+export const lexicon_export = (text: string, format: 'txt' | 'tsv' | 'json' = 'txt') =>
+  invoke<boolean>('lexicon_export', { text, format });
 export const recording_open = () => invoke<string | null>('recording_open');
 export const verification_report = (args: { value: Record<string, unknown> }) => invoke<null>('verification_report', args);
 export const verification_clipboard = (args: { text: string }) => invoke<string | null>('verification_clipboard', args);
+export const hide_to_tray = () => invoke<null>('hide_to_tray');
 export const app_exit = () => invoke<null>('app_exit');
 
 export const clipboard_write = (args: { text: string }) => invoke<null>('clipboard_write', args);

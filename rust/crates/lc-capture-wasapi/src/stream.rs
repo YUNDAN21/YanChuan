@@ -6,7 +6,10 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use lc_capture::{AudioInput, CallbackControl, Device, DeviceKind, InputCallback, InputEvent};
+use lc_capture::{
+    AudioInput, CallbackControl, ContinuityEvent, Device, DeviceKind, InputCallback, InputEvent,
+    TimedInputCallback,
+};
 use windows::Win32::Foundation::E_INVALIDARG;
 use windows::Win32::Media::Audio::{
     AUDCLNT_E_UNSUPPORTED_FORMAT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
@@ -18,7 +21,7 @@ use windows::Win32::Media::Multimedia::WAVE_FORMAT_IEEE_FLOAT;
 use windows::core::{HRESULT, PCWSTR};
 
 use crate::device::{Apartment, activate, device_error, enumerator, input_error, mix_format};
-use crate::packet::{CallbackBuffer, PacketFlags, PacketFormat};
+use crate::packet::{CallbackBuffer, PacketFlags, PacketFormat, PacketInfo, PacketTracker};
 
 const BUFFER_DURATION_100NS: i64 = 1_000_000;
 
@@ -36,9 +39,17 @@ pub(crate) struct Input {
 }
 
 impl Input {
-    pub(crate) fn open(device: Device, channels: u16, callback: InputCallback) -> io::Result<Self> {
+    pub(crate) fn open(
+        device: Device,
+        channels: u16,
+        callback: InputCallback,
+        timing: Option<(TimedInputCallback, f64)>,
+    ) -> io::Result<Self> {
         Self::spawn(callback, move || {
-            Capture::open(&device, channels).map_err(|error| input_error(&device, error))
+            let mut capture =
+                Capture::open(&device, channels).map_err(|error| input_error(&device, error))?;
+            capture.timing = timing;
+            Ok(capture)
         })
     }
 
@@ -175,7 +186,7 @@ trait CaptureDriver {
     fn start(&mut self) -> io::Result<()>;
     fn stop(&mut self) -> io::Result<()>;
     fn reset(&mut self) -> io::Result<()>;
-    fn read_packet(&mut self, pcm: &mut Vec<f32>) -> io::Result<Option<PacketFlags>>;
+    fn read_packet(&mut self, pcm: &mut Vec<f32>) -> io::Result<Option<PacketInfo>>;
 }
 
 struct Capture<D: CaptureDriver> {
@@ -183,6 +194,9 @@ struct Capture<D: CaptureDriver> {
     interval: Duration,
     pcm: Vec<f32>,
     blocks: CallbackBuffer,
+    timing: Option<(TimedInputCallback, f64)>,
+    tracker: PacketTracker,
+    rate: u32,
     running: bool,
 }
 
@@ -300,6 +314,9 @@ impl Capture<WasapiStream> {
             interval: Duration::from_micros((period / 20).max(1_000) as u64),
             pcm: Vec::new(),
             blocks: CallbackBuffer::new(channels),
+            timing: None,
+            tracker: PacketTracker::default(),
+            rate: device.sample_rate,
             running: false,
         })
     }
@@ -307,6 +324,7 @@ impl Capture<WasapiStream> {
 
 impl<D: CaptureDriver> Capture<D> {
     fn run(&mut self, commands: &Receiver<Command>, callback: &InputCallback) -> io::Result<()> {
+        let mut next = None;
         loop {
             let command = if !self.running {
                 match commands.recv() {
@@ -318,15 +336,9 @@ impl<D: CaptureDriver> Capture<D> {
                     Ok(command) => command,
                     Err(TryRecvError::Disconnected) => return Ok(()),
                     Err(TryRecvError::Empty) => {
-                        if let Some(flags) = self.driver.read_packet(&mut self.pcm)? {
-                            if self
-                                .blocks
-                                .push(&self.pcm, flags.callback_flags(), |event| {
-                                    dispatch(callback, event)
-                                })?
-                                == CallbackControl::Stop
-                            {
-                                self.stop(callback)?;
+                        if let Some(info) = self.driver.read_packet(&mut self.pcm)? {
+                            if self.deliver_packet(callback, info, &mut next)? == CallbackControl::Stop {
+                                self.stop(callback, None)?;
                             }
                             continue;
                         }
@@ -343,10 +355,13 @@ impl<D: CaptureDriver> Capture<D> {
             };
             match command {
                 Command::Run(reply) => {
+                    if !self.running {
+                        next = None;
+                    }
                     let _ = reply.send(self.start());
                 }
                 Command::Halt(reply) => {
-                    let result = self.stop(callback);
+                    let result = self.stop(callback, Some(&mut next));
                     let stopped = result.is_ok();
                     let _ = reply.send(result);
                     if !stopped {
@@ -354,7 +369,7 @@ impl<D: CaptureDriver> Capture<D> {
                     }
                 }
                 Command::Close(reply) => {
-                    let _ = reply.send(self.stop(callback));
+                    let _ = reply.send(self.stop(callback, Some(&mut next)));
                     return Ok(());
                 }
             }
@@ -364,20 +379,97 @@ impl<D: CaptureDriver> Capture<D> {
     fn start(&mut self) -> io::Result<()> {
         if !self.running {
             self.driver.start()?;
+            self.tracker = PacketTracker::default();
             self.running = true;
         }
         Ok(())
     }
 
-    fn stop(&mut self, callback: &InputCallback) -> io::Result<()> {
+    fn deliver_packet(
+        &mut self,
+        callback: &InputCallback,
+        info: PacketInfo,
+        next: &mut Option<f64>,
+    ) -> io::Result<CallbackControl> {
+        if info.frames == 0 {
+            return Ok(CallbackControl::Continue);
+        }
+        let frames = info.frames as usize;
+        let qpc = info.qpc_100ns as f64 / 10_000_000.;
+        let issue = self.tracker.observe(info, self.rate);
+        if let Some(issue) = issue
+            && dispatch(callback, InputEvent::Continuity(issue))?
+                == CallbackControl::Stop
+        {
+            return Ok(CallbackControl::Stop);
+        }
+        let control = if let Some((timed, offset)) = &self.timing {
+            // Deliver whole driver packets to the recorder. A 1024-frame
+            // batch can straddle both a real gap and a switch boundary.
+            let start = packet_start(*next, qpc + offset, self.rate, issue);
+            *next = start.map(|t| t + frames as f64 / f64::from(self.rate));
+            let event = InputEvent::Pcm {
+                interleaved: &self.pcm,
+                frames,
+                channels: (self.pcm.len() / frames) as u16,
+                flags: 0,
+            };
+            contain_panic(|| Ok(timed(event, start)), "音频采集回调异常。")?
+        } else {
+            self.blocks
+                .push(&self.pcm, 0, |event| dispatch(callback, event))?
+        };
+        Ok(control)
+    }
+
+    fn stop(&mut self, callback: &InputCallback, drain: Option<&mut Option<f64>>) -> io::Result<()> {
         if self.running {
             self.driver.stop()?;
             self.running = false;
+            // Once stopped the queue is finite. Drain before Reset unless the
+            // callback itself requested a stop at its frozen boundary.
+            if let Some(next) = drain {
+                let mut packets = 0;
+                while let Some(info) = self.driver.read_packet(&mut self.pcm)? {
+                    packets += 1;
+                    if packets > 4096 {
+                        return Err(io::Error::other("音频输入流停止后仍持续返回数据。"));
+                    }
+                    if self.deliver_packet(callback, info, next)? == CallbackControl::Stop {
+                        break;
+                    }
+                }
+            }
             self.blocks.flush(|event| dispatch(callback, event))?;
             self.driver.reset()?;
         }
         Ok(())
     }
+}
+
+// Ignore short-term QPC jitter on a continuous device. Loopback can go idle
+// without advancing its position, so re-anchor on a real gap in wall time.
+fn packet_start(
+    next: Option<f64>,
+    time: f64,
+    rate: u32,
+    issue: Option<ContinuityEvent>,
+) -> Option<f64> {
+    let expected = match issue {
+        Some(ContinuityEvent::Anomaly {
+            timestamp_error: true,
+            ..
+        }) => return next,
+        Some(ContinuityEvent::Anomaly {
+            missing_frames: Some(n),
+            ..
+        }) => next.map(|t| t + n as f64 / f64::from(rate)),
+        Some(_) => return Some(next.map_or(time, |t| t.max(time))),
+        None => next,
+    };
+    // A slow device clock must never move the next packet into a block
+    // already delivered. Only a forward jump can represent loopback idle.
+    Some(expected.filter(|t| time - t < 0.020).unwrap_or(time))
 }
 
 impl WasapiStream {
@@ -402,7 +494,7 @@ impl CaptureDriver for WasapiStream {
         unsafe { self.client.Reset() }.map_err(|error| self.error("重置音频输入流", error))
     }
 
-    fn read_packet(&mut self, pcm: &mut Vec<f32>) -> io::Result<Option<PacketFlags>> {
+    fn read_packet(&mut self, pcm: &mut Vec<f32>) -> io::Result<Option<PacketInfo>> {
         // SAFETY: The running stream and capture service are owned by this thread.
         let next = unsafe { self.reader.GetNextPacketSize() }
             .map_err(|error| self.error("查询录音缓冲", error))?;
@@ -413,10 +505,17 @@ impl CaptureDriver for WasapiStream {
         let mut data = ptr::null_mut();
         let mut frames = 0;
         let mut flags = 0;
+        let mut position = 0;
+        let mut qpc_100ns = 0;
         // SAFETY: Output pointers are valid. The previous packet has already been released.
         unsafe {
-            self.reader
-                .GetBuffer(&mut data, &mut frames, &mut flags, None, None)
+            self.reader.GetBuffer(
+                &mut data,
+                &mut frames,
+                &mut flags,
+                Some(&mut position),
+                Some(&mut qpc_100ns),
+            )
         }
         .map_err(|error| self.error("读取录音缓冲", error))?;
         if frames == 0 {
@@ -447,7 +546,12 @@ impl CaptureDriver for WasapiStream {
         packet
             .release()
             .map_err(|error| self.error("释放录音缓冲", error))?;
-        Ok(Some(flags))
+        Ok(Some(PacketInfo {
+            flags,
+            frames: frames as u32,
+            position,
+            qpc_100ns,
+        }))
     }
 }
 

@@ -1,11 +1,14 @@
 import type { BackendEventEnvelope } from './protocol/events';
 import type {
   AudioSourceState, ChatContextState, ChatConversation, ChatMessage, ChatPreview, Configuration, DeviceInfo, Hello,
-  MeetingData, MeetingItem, Snapshot, TranslationResult, TranslationUnit,
+  MeetingData, MeetingItem, Snapshot, TranslationResult, TranslationUnit, VoiceProgress,
 } from './protocol/types';
 
-export const labels: Record<string, string> = { idle: '就绪 · 本地识别，自动保存', preparing: '正在准备识别模型…', recording: '正在转写', draining: '正在收齐尾句…', ended: '本次转写已结束', error: '转写已停止，请查看提示' };
+export const labels: Record<string, string> = { idle: '就绪 · 本地识别，自动保存', preparing: '正在准备识别模型…', recording: '正在转写', draining: '正在处理最后几句…', ended: '本次转写已结束', error: '转写已停止，请查看提示' };
 export interface DesktopSnapshot extends Omit<Snapshot, 'audio_source' | 'translations' | 'translation_units' | 'translation_state'> {
+  speakersAvailable?: boolean;
+  playbackAvailable?: boolean;
+  voiceProgress?: VoiceProgress;
   backendSequence: number;
   connected: boolean;
   connectionReady: boolean;
@@ -33,13 +36,13 @@ export interface DesktopSnapshot extends Omit<Snapshot, 'audio_source' | 'transl
   finishedSession?: string | null;
 }
 
-const summaryHint = '只总结新增内容，原始转写自动保存';
+const summaryHint = '仅总结新增发言，转写自动保存';
 const emptyChatContext: ChatContextState = {
   summary: '', through_message: 0, model: '', updated_at: '', status: 'idle', request_id: '', error: '', revision: 0,
 };
 export const initial: DesktopSnapshot = {
   sequence: 0, backendSequence: 0, session_id: null, state: 'idle', mode: 'idle', active: false,
-  connected: false, connectionReady: false, status: '正在连接本地后端…', error: '',
+  connected: false, connectionReady: false, status: '正在连接本地服务…', error: '',
   meeting: null, meetings: [], meetingsReady: false, devices: [],
   selectedDevices: { microphone_id: null, system_id: null }, sourceSending: false,
   captions: [], pending: null, translation_units: [], translations: [], translation_state: '',
@@ -58,6 +61,8 @@ export function mergeSnapshot(old: DesktopSnapshot, snapshot: Snapshot): Desktop
   return {
     ...old, ...snapshot,
     sequence: old.sequence, backendSequence: snapshot.sequence,
+    voiceProgress: snapshot.meeting && old.voiceProgress?.meeting_id === snapshot.meeting.metadata.id
+      ? old.voiceProgress : undefined,
     audio_source: snapshot.audio_source ?? old.audio_source,
     translation_units: snapshot.translation_units ?? [],
     translations: snapshot.translations ?? [],
@@ -71,16 +76,24 @@ export function mergeSnapshot(old: DesktopSnapshot, snapshot: Snapshot): Desktop
 
 export function time(seconds = 0) {
   const total = Math.floor(Math.max(0, seconds));
-  return [Math.floor(total / 3600) % 24, Math.floor(total / 60) % 60, total % 60].map(value => String(value).padStart(2, '0')).join(':');
+  return [Math.floor(total / 3600), Math.floor(total / 60) % 60, total % 60].map(value => String(value).padStart(2, '0')).join(':');
 }
 export function loadMeeting(old: DesktopSnapshot, meeting: MeetingData | null): DesktopSnapshot {
-  return { ...old, meeting, captureWarnings: old.meeting?.metadata.id === meeting?.metadata.id ? old.captureWarnings : [], chat: [], chat_activity: '', chat_context: emptyChatContext, chat_preview: null, summary_busy: false, summary_state: summaryHint };
+  return {
+    ...old, meeting, voiceProgress: meeting && old.voiceProgress?.meeting_id === meeting.metadata.id
+      ? old.voiceProgress : undefined,
+    captureWarnings: old.meeting?.metadata.id === meeting?.metadata.id ? old.captureWarnings : [],
+    chat: [], chat_activity: '', chat_context: emptyChatContext, chat_preview: null,
+    summary_busy: false, summary_state: summaryHint,
+  };
 }
 export function loadHello(old: DesktopSnapshot, hello: Hello): DesktopSnapshot {
   const snapshot = hello.snapshot;
   return {
-    ...mergeSnapshot(loadMeeting(old, snapshot.meeting), snapshot), configuration: hello.configuration,
+    ...mergeSnapshot(loadMeeting(old, snapshot.meeting), snapshot), configuration: hello.configuration, speakersAvailable: hello.speakers === true,
+    playbackAvailable: hello.playback === true,
     retiredTranslationGeneration: undefined,
+    voiceProgress: undefined,
     connected: true, needsRefresh: false, error: '', status: labels[snapshot.state] ?? snapshot.state,
   };
 }
@@ -121,7 +134,7 @@ export function loadChat(old: DesktopSnapshot, data: ChatConversation): DesktopS
 }
 const scoped = new Set(['transcript', 'captions', 'translation.units', 'translation.progress', 'translation.paused', 'translation', 'translation.reset', 'translation.status', 'capture.warning', 'captions.cleared', 'meeting.status', 'session.source', 'finished', 'progress', 'file.progress']);
 function resetCaptions(value: DesktopSnapshot, session_id = value.session_id): DesktopSnapshot {
-  return { ...value, session_id, captureWarnings: [], captions: [], pending: null, translation_units: [], translations: [], translation_state: '', retiredTranslationGeneration: undefined };
+  return { ...value, session_id, voiceProgress: undefined, captureWarnings: [], captions: [], pending: null, translation_units: [], translations: [], translation_state: '', retiredTranslationGeneration: undefined };
 }
 function resetTranslations(value: DesktopSnapshot, generation?: number | null): DesktopSnapshot {
   const retiredTranslationGeneration = value.translations.reduce((latest, item) =>
@@ -132,8 +145,8 @@ export function applyEvent(old: DesktopSnapshot, event: BackendEventEnvelope, no
   if (event.seq <= old.sequence) return old;
   const next: DesktopSnapshot = { ...old, sequence: event.seq };
   if (event.type === 'timeout') return { ...next, needsRefresh: true, error: event.message };
-  if (event.type === 'disconnected') return { ...next, connected: false, connectionReady: false, active: false, summary_busy: false,
-    translations: next.translations.filter(item => !['running', 'queued'].includes(item.state)), chat_preview: null, preparation: undefined, status: '后端已断开', error: event.message };
+  if (event.type === 'disconnected') return { ...next, connected: false, connectionReady: false, active: false, summary_busy: false, voiceProgress: undefined,
+    translations: next.translations.filter(item => !['running', 'queued'].includes(item.state)), chat_preview: null, preparation: undefined, status: '本地服务已断开', error: event.message };
   if (event.type === 'connected') return loadHello(next, event.hello);
   const { session_id: session, seq: backendSequence } = event.data;
   if (backendSequence !== undefined && backendSequence <= old.backendSequence) return next;
@@ -153,6 +166,57 @@ export function applyEvent(old: DesktopSnapshot, event: BackendEventEnvelope, no
       const loaded = loadMeeting(next, event.data.payload);
       return session !== undefined && session !== old.session_id ? resetCaptions(loaded, session) : loaded;
     }
+    case 'meeting.resegmented': {
+      const meeting = event.data.payload;
+      return next.meeting?.metadata.id === meeting.metadata.id ? { ...next, meeting, voiceProgress: undefined } : next;
+    }
+    case 'meeting.edited': {
+      const { meeting_id, edit, caption, translation } = event.data.payload;
+      const current = next.meeting;
+      if (!current?.edits || current.metadata.id !== meeting_id || (session !== undefined && session !== old.session_id) ||
+        (current.edits[edit.entry.id]?.revision ?? 0) >= edit.state.revision) return next;
+      const index = current.entries.findIndex(e => e.id === edit.entry.id && e.source_key === edit.entry.source_key);
+      if (index < 0) return next;
+      const entries = current.entries.slice();
+      entries[index] = { ...entries[index], ...edit.entry };
+      next.meeting = { ...current, entries, edits: { ...current.edits, [edit.entry.id]: edit.state } };
+      if (!caption) return next;
+      if (caption.pending) {
+        if (next.pending?.key === caption.key) next.pending = caption;
+        else if (!translation?.removed.some(key => next.translation_units.some(u => u.key === key))) return next;
+      } else {
+        next.captions = next.captions.map(item => item.key === caption.key ? caption : item);
+      }
+      if (translation) {
+        const removed = new Set(translation.removed);
+        const first = next.translation_units.findIndex(u => removed.has(u.key));
+        const units = next.translation_units.filter(u => !removed.has(u.key));
+        units.splice(first < 0 ? units.length : first, 0, ...translation.units);
+        next.translation_units = units;
+        next.translations = next.translations.filter(result => !removed.has(result.key));
+        if (old.translations.length !== next.translations.length && !next.translations.some(r => r.error === next.translation_state))
+          next.translation_state = '';
+      }
+      return next;
+    }
+    case 'meeting.voice.status': {
+      const p=event.data.payload;
+      return next.connected && p.meeting_id===next.meeting?.metadata.id && (!next.voiceProgress || next.voiceProgress.meeting_id!==p.meeting_id || p.generation>=next.voiceProgress.generation)
+        ? {...next,voiceProgress:p} : next;
+    }
+    case 'meeting.voice': {
+      const {meeting_id,entry_id,revision,label}=event.data.payload;
+      const m=next.meeting, s=m?.speakers;
+      if(!m || m.metadata.id!==meeting_id || !s || s.settings.revision!==revision ||
+        s.turns[entry_id]===undefined || s.labels?.[entry_id]?.manual) return next;
+      return {...next,meeting:{...m,speakers:{...s,labels:{...s.labels,[entry_id]:label}}}};
+    }
+    case 'meeting.speakers': {
+      const { meeting_id, speakers } = event.data.payload;
+      return next.meeting?.metadata.id === meeting_id && (!next.meeting.speakers ||
+        speakers.settings.revision > next.meeting.speakers.settings.revision)
+        ? { ...next, meeting: { ...next.meeting, speakers } } : next;
+    }
     case 'meeting.recording': {
       const p = event.data.payload;
       return next.meeting && next.meeting.metadata.id === p.meeting_id
@@ -168,6 +232,7 @@ export function applyEvent(old: DesktopSnapshot, event: BackendEventEnvelope, no
     case 'transcript': {
       const p = event.data.payload;
       if (!next.meeting || !next.active || next.mode === 'captions') return next;
+      if (next.meeting.edits?.[p.id]?.revision) return next;
       const entries = next.meeting.entries.slice();
       if (!entries.length || entries[entries.length - 1].id < p.id) entries.push(p);
       else {
@@ -175,7 +240,13 @@ export function applyEvent(old: DesktopSnapshot, event: BackendEventEnvelope, no
         if (entries[index].id === p.id) entries[index] = p;
         else entries.splice(index, 0, p);
       }
-      return { ...next, meeting: { ...next.meeting, entries } };
+      const current = next.meeting.speakers;
+      const speakers = p.speaker_id !== undefined && current
+        ? { ...current, turns: { ...current.turns, [p.id]: p.speaker_id },
+            continuations: p.continued_from !== undefined
+              ? { ...current.continuations, [p.id]: p.continued_from } : current.continuations,
+            sources: p.speaker_source ? { ...current.sources, [p.id]: p.speaker_source } : current.sources } : current;
+      return { ...next, meeting: { ...next.meeting, entries, speakers } };
     }
     case 'captions': {
       const p = event.data.payload;
@@ -250,7 +321,9 @@ export function applyEvent(old: DesktopSnapshot, event: BackendEventEnvelope, no
     case 'finished': return { ...next, finishedSession: session ?? next.session_id, pending: null, preparation: undefined, audio_source: { ...next.audio_source, switching: false, requested_source: null } };
     case 'capture.warning': {
       const message = event.data.payload;
-      return { ...next, captureWarnings: [...new Set([...(next.captureWarnings ?? []), message])].slice(-5) };
+      const prefix = message.match(/^(麦克风|系统声音)音频不连续或时间戳异常共 /)?.[0];
+      const previous = (next.captureWarnings ?? []).filter(line => prefix ? !line.startsWith(prefix) : line !== message);
+      return { ...next, captureWarnings: [...previous, message].slice(-5) };
     }
     case 'error': return { ...next, error: event.data.payload || '操作失败' };
     case 'progress': {
@@ -269,4 +342,4 @@ export function applyEvent(old: DesktopSnapshot, event: BackendEventEnvelope, no
     default: return next;
   }
 }
-export const stageLabels: Record<string, string> = { file_decode: '解码录音', startup_total: '准备完成', capture_import: '导入采集依赖', recognizer_import: '导入识别接口', endpoint_import: '导入检测接口', segmentation_prepare: '准备分段模型', vad_prepare: '加载 Silero', endpoint_prepare: '加载 Smart Turn', recognizer_prepare: '准备识别模型', engine_load: '加载识别模型', native_model_validate: '校验 GGUF 格式', native_library: '加载原生运行库', native_weights: '将模型装入设备', native_model: '复用原生模型', warmup: '首次推理预热', stream_setup: '创建识别会话', audio_start: '打开音频设备' };
+export const stageLabels: Record<string, string> = { file_decode: '解码录音', startup_total: '准备完成', capture_import: '准备录音设备', recognizer_import: '准备语音识别', endpoint_import: '准备语音检测', segmentation_prepare: '准备分段模型', vad_prepare: '加载语音检测模型', endpoint_prepare: '加载断句模型', recognizer_prepare: '准备识别模型', engine_load: '加载识别模型', native_model_validate: '检查模型格式', native_library: '加载识别引擎', native_weights: '将模型装入设备', native_model: '复用原生模型', warmup: '模型预热', stream_setup: '创建识别会话', audio_start: '打开音频设备' };

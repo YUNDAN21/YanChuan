@@ -48,6 +48,7 @@ class Trace:
     def __init__(self, destination, source, args):
         self.destination = destination
         self.records = []
+        self.pcm = []
         self.span = None
         self.calls = 0
         self.meta = {
@@ -98,11 +99,24 @@ class Trace:
 
     def save(self):
         self.destination.parent.mkdir(parents=True, exist_ok=True)
+        # Publish JSONL last. A pending JSONL disqualifies the old record if
+        # writing the corresponding PCM succeeds but the final rename fails.
         pending = self.destination.with_suffix(".jsonl.tmp")
+        if self.pcm:
+            self.meta["pcm_source"] = "recorded"
+        else:
+            self.meta.pop("pcm_source", None)
         with pending.open("w", encoding="utf-8", newline="\n") as output:
             output.write(as_json({"kind": "meta", **self.meta}) + "\n")
             for record in self.records:
                 output.write(as_json(record) + "\n")
+        if self.pcm:
+            sidecar = self.destination.with_suffix(".f32")
+            pending_pcm = sidecar.with_suffix(".f32.tmp")
+            with pending_pcm.open("xb") as stream:
+                for block in self.pcm:
+                    np.asarray(block, dtype="<f4").tofile(stream)
+            pending_pcm.replace(sidecar)
         pending.replace(self.destination)
 
 
@@ -278,6 +292,7 @@ class TracedFileDecoder:
                 "chunk", index=index, start=chunk.start, end=chunk.end, boundary=chunk.boundary
             )
             self.trace.meta["input_samples"] += len(chunk.audio.samples)
+            self.trace.pcm.append(chunk.audio.samples)
             self.trace.span = chunk.start, chunk.end
             if chunk.audio.is_silent:
                 self.trace.asr("", "unknown", skipped_silent=True)
@@ -365,6 +380,7 @@ def run(args, source, trace):
         pcm = np.concatenate(
             [chunk.audio.samples for chunk in chunks] + [np.zeros(SILENCE, dtype=np.float32)]
         )
+        trace.pcm.append(pcm)
         trace.meta.update(input_samples=len(pcm) - SILENCE, appended_silence_samples=SILENCE)
         capture = FileCapture(pcm) if args.mode == "M4" else None
         recognizer = TracedRecognizer(engine, trace, capture=capture)

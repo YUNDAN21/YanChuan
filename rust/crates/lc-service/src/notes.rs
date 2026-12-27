@@ -104,6 +104,7 @@ impl NotesService {
             _ => {
                 let notes = self.store()?;
                 match action {
+                    "tree" => value(notes.tree()?),
                     "groups" => value(notes.groups()?),
                     "group.create" => value(notes.create_group(title()?, None)?),
                     "group.rename" => {

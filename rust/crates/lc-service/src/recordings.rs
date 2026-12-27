@@ -1,6 +1,7 @@
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
 use lc_capture::RecordingReceiver;
@@ -14,16 +15,64 @@ use crate::{RecordingRetentionPreview, Result, ServiceError};
 pub(crate) const REPAIR_WARNING: &str = "部分原始录音修复失败，请检查会议目录权限和磁盘空间。";
 pub(crate) const RETENTION_WARNING: &str = "较早的原始录音清理失败，请检查文件占用和目录权限。";
 
-pub(crate) struct Receiver(pub Arc<MeetingRecording>);
+pub(crate) struct SessionRecording {
+    file: MeetingRecording,
+    writing: AtomicBool,
+}
+
+impl SessionRecording {
+    pub fn new(file: MeetingRecording) -> Self {
+        Self {
+            file,
+            writing: AtomicBool::new(false),
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        self.file.path()
+    }
+
+    pub fn complete_stereo(&self) -> bool {
+        self.file.complete_stereo()
+    }
+
+    pub fn receiver(self: &Arc<Self>) -> Arc<dyn RecordingReceiver> {
+        self.writing.store(true, Ordering::Release);
+        Arc::new(Receiver(self.clone()))
+    }
+
+    // The capture owner may still be flushing the backlog after a stop timeout.
+    pub fn finish_if_idle(&self) -> bool {
+        if self.writing.load(Ordering::Acquire) {
+            return false;
+        }
+        self.file.finish();
+        true
+    }
+}
+
+struct Receiver(Arc<SessionRecording>);
+
+impl Drop for Receiver {
+    fn drop(&mut self) {
+        // A runner can also fail to start, before a backlog has been created.
+        let _ = self.finish();
+    }
+}
 
 impl RecordingReceiver for Receiver {
+    fn append_stereo(&self, pcm: &[u8]) -> io::Result<()> {
+        self.0.file.append_stereo(pcm);
+        Ok(())
+    }
     fn append_pcm(&self, pcm: &[u8]) -> io::Result<()> {
-        self.0.append_pcm(pcm);
+        self.0.file.append_pcm(pcm);
         Ok(())
     }
 
     fn finish(&self) -> io::Result<()> {
-        self.0.finish();
+        self.0.file.finish();
+        self.0.writing.store(false, Ordering::Release);
         Ok(())
     }
 }

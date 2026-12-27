@@ -1,4 +1,5 @@
 import { createElement } from 'react';
+import { DownloadProgress, TaskProgress } from '../../ui/TaskProgress';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { createMockRegistry } from '../../dev/mock';
 import { initial } from '../../model';
@@ -7,7 +8,10 @@ import type { backend_call } from '../../protocol/client';
 import type { BackendPayloads } from '../../protocol/events';
 import type { ApiProfile, Configuration, ModelDownload } from '../../protocol/types';
 import { CaptionTranslationSettings, ProfilesView, SettingsView } from './index';
+import { diagnosticsConnectionState } from './SettingsView';
 import { captionDraft, configureRecording, defaultTemplateBody, downloadProgress, recordingParams } from './settingsOperations';
+import { checkTerms, parseTerms, readTermsFile, serializeTerms } from './lexicon';
+import { cleanBook, exportBook, promptUsage, restoreBook, withEntries } from './lexiconBook';
 import { fetchProfileCatalog, profileError } from '../../protocol/profileCatalog';
 
 function check(condition: unknown, message: string): asserts condition {
@@ -49,9 +53,69 @@ export async function runChecks() {
   check(categories.every((category, index) => settings.indexOf(category) > (index > 0 ? settings.indexOf(categories[index - 1]) : -1)),
     '设置分类缺失或顺序错误');
   check(/aria-label="深色主题"[^>]*disabled/.test(settings) && /role="switch"[^>]*disabled/.test(settings), '断线时主题或托盘控件仍可写');
+  const connectedState = diagnosticsConnectionState(true, false);
+  const timeoutState = diagnosticsConnectionState(true, true);
+  const disconnectedState = diagnosticsConnectionState(false, false);
+  check(!connectedState.canReconnect && connectedState.description === '已连接', '正常连接状态诊断结果错误');
+  check(timeoutState.canReconnect && timeoutState.description.includes('响应超时'), '响应超时未允许重新连接或状态文案错误');
+  check(disconnectedState.canReconnect && disconnectedState.description.includes('已断开'), '断线诊断状态错误');
+  const timeoutSettings = renderToStaticMarkup(createElement(SettingsView, {
+    configuration, active: false, connected: true, needsRefresh: true, openModelsRequest: 0, busy: false, version: '0.1.0', devices: [],
+    selectedDevices: { microphone_id: null, system_id: null }, onSelectDevice: noOp, onRefreshDevices: noOp,
+    onReconnect: noOp, onManageProfiles: noOp,
+  }));
+  check(timeoutSettings.includes('外观与窗口'), '传递新增设置属性时渲染异常');
   await mocks.call('window.configure', { close_to_tray: true });
   await mocks.call('appearance.set', { mode: 'dark' });
   check(config.close_to_tray && config.appearance === 'dark', '切换主题丢失托盘设置');
+  const terms = parseTerms('\uFEFF灵枢\r\n延川字幕 → 言川字幕\n言传字幕\t言川字幕\nAI labs -> AI Labs\n');
+  checkTerms(terms);
+  check(terms.length === 4 && terms[0].alias === '' && terms[2].standard === '言川字幕', '词库批量格式解析错误');
+  check(JSON.stringify(parseTerms(serializeTerms(terms))) === JSON.stringify(terms), '词库文本往返错误');
+  const file = new Blob(['\uFEFF', serializeTerms(terms)], { type: 'text/plain' });
+  check(JSON.stringify(parseTerms(await readTermsFile(file))) === JSON.stringify(terms), '词库导出后文件导入不一致');
+  const tsv = await readTermsFile(new Blob(['延川字幕\t言川字幕\r\n']));
+  check(parseTerms(tsv)[0].alias === '延川字幕', '制表符文件导入丢失易错写法');
+  await expectError(() => readTermsFile(new Blob(['  \r\n'])), '没有词条');
+  await expectError(() => readTermsFile(new Blob([new Uint8Array([0xff, 0xfe, 0x61, 0x00])])), 'UTF-8');
+  await expectError(() => readTermsFile(new Blob(['a\0b'])), '无效字符');
+  await expectError(() => readTermsFile(new Blob(['x'.repeat(1024 * 1024 + 1)])), '1 MB');
+  await expectError(() => parseTerms('易错 → '), '格式');
+  await expectError(() => checkTerms([...terms, terms[2]]), '重复');
+  await expectError(() => checkTerms([...terms, { alias: '言传字幕', standard: '其他' }]), '冲突');
+  await expectError(() => checkTerms([...terms, { alias: '灵枢', standard: '其他' }]), '冲突');
+  await expectError(() => checkTerms([{ alias: '灵', standard: '灵枢' }]), '至少');
+  const lexicon = { enabled: true, hints: true, entries: terms };
+  await call('lexicon.save', { lexicon });
+  check(JSON.stringify(await call('lexicon.get')) === JSON.stringify(lexicon), '词库设置未保存');
+  check(!JSON.stringify(config).includes('言川字幕'), '词库泄露至公共配置');
+  check(JSON.stringify(parseTerms(serializeTerms(terms, 'tsv'))) === JSON.stringify(terms), 'TSV 往返丢失词条');
+  const base = await call('lexicon.book');
+  const both = { ...base, active_group: '示例', groups: [{ name: '示例', entries: parseTerms('同音误写 → 标准短语') }] };
+  const saved = await call('lexicon.saveBook', { book: both });
+  check(saved.revision === base.revision + 1 && promptUsage(saved).words === 4, '专题合并提示数量错误');
+  await expectError(() => call('lexicon.saveBook', { book: both }), '已更新');
+  const backup = exportBook(saved);
+  check(!backup.includes('"revision"') && exportBook(restoreBook(backup, 33)) === backup, 'JSON 词库备份往返丢失字段');
+  check(restoreBook(backup, 33).revision === 33, '备份覆盖了本地版本号');
+  const scoped = exportBook({ ...saved, cues: [' 场景短语 ', 'ASR'] });
+  const restored = restoreBook(scoped, 37);
+  check(!backup.includes('"cues"') && restored.cues?.join('/') === '场景短语/ASR' && restored.revision === 37 &&
+    exportBook(restored) === scoped, '场景词未正确保存或恢复');
+  check(exportBook({ ...restored, cues: [] }) === backup, '清空场景词后应兼容旧备份');
+  await expectError(() => restoreBook(scoped.replace('"version": 2', '"version": 1'), 1), '格式无效');
+  await expectError(() => restoreBook(scoped.replace('"ASR"', 'false'), 1), '格式无效');
+  await expectError(() => restoreBook(scoped.replace('"场景短语"', '"ASR"'), 1), '场景词');
+  for (const cues of [['场'], ['工作,学习'], ['场景', ''], ['会议', ' 会议'], ['字'.repeat(33)], Array(33).fill('场景')])
+    await expectError(() => cleanBook({ ...saved, cues }), '场景词');
+  await expectError(() => cleanBook(withEntries(saved, '示例', terms)), '重复');
+  await expectError(() => cleanBook({ ...saved, active_group: '已移除' }), '已有专题');
+  await expectError(() => cleanBook({ ...saved, groups: [...saved.groups, ...saved.groups] }), '重复');
+  await expectError(() => restoreBook(backup.replace('"version": 1', '"version": 2'), 1), '格式无效');
+  await expectError(() => restoreBook(backup.replace('"enabled": true', '"enabled": "true"'), 1), '格式无效');
+  await expectError(() => restoreBook(backup.replace('"entries"', '"unknown"'), 1), '格式无效');
+  await expectError(() => restoreBook('{}', 1), '格式无效');
+  await expectError(() => restoreBook('示例私人词', 1), '格式无效');
   const retain = recordingParams('recent', '1');
   for (const invalid of ['', '0', '1000', '1.5']) {
     await expectError(() => recordingParams('recent', invalid), '1–999');
@@ -102,12 +166,30 @@ export async function runChecks() {
   check(!profileError(new Error('保存失败：' + synthetic), [edited]).includes(synthetic), '保存错误包含草稿密钥');
 
   const inventory = await mocks.call('models.list', {});
-  await mocks.call('models.configure', { ...inventory.settings, device: 'cpu', directory: inventory.directory });
+  const defaultsSaved = await mocks.call('models.configure', { ...inventory.settings, device: 'cpu' });
   check(configured.join() === 'cpu', '未发出模型配置事件');
+  check(defaultsSaved.settings.directory === null && defaultsSaved.directory === inventory.directory, '默认路径被写成显式目录');
+  const custom = inventory.directory + '-custom';
+  const changed = await mocks.call('models.configure', { ...defaultsSaved.settings, directory: custom });
+  check(changed.directory === custom && changed.settings.directory === custom, '未保留指定的模型目录');
+  const restoredModels = await mocks.call('models.configure', { ...changed.settings, directory: null });
+  check(restoredModels.directory === inventory.directory && restoredModels.settings.directory === null, '清空后未恢复跟随默认目录');
   const began = await mocks.call('models.download', {});
   check(downloadProgress(began) === undefined, '未知下载总量应显示不定进度');
+  const waiting = renderToStaticMarkup(createElement(TaskProgress, { name: '识别进度', label: '正在分析录音…' }));
+  check(waiting.includes('<progress') && !waiting.includes('value=') && !waiting.includes('%'), '准备阶段不能显示虚构的百分比');
+  for (const target of ['recognition', 'speakers'] as const) {
+    const view = renderToStaticMarkup(createElement(DownloadProgress, {
+      download: { state: 'downloading', message: 'model', target, current: 1_500_000, total: 6_000_000 },
+    }));
+    check(view.includes('25%') && view.includes('value="25"') && view.includes('1.5 MB / 6.0 MB'),
+      '两类模型均需显示已下载大小、总大小和进度条');
+  }
   await expectError(() => mocks.call('models.configure', inventory.settings), '模型下载中');
-  await mocks.call('models.cancel', {});
+  if (began.generation === undefined) throw new Error('下载缺少任务编号');
+  check(!await mocks.call('models.cancel', { target: 'speakers', generation: began.generation }), '不能取消其他下载目标');
+  check(!await mocks.call('models.cancel', { target: 'recognition', generation: began.generation - 1 }), '不能取消过期任务');
+  await mocks.call('models.cancel', { target: 'recognition', generation: began.generation });
   check(downloads[downloads.length - 1]?.state === 'cancelled', '取消事件未更新下载状态');
   const finished = new Promise<void>(resolve => { complete = resolve; });
   await mocks.call('models.download', {});
@@ -136,6 +218,7 @@ export async function runChecks() {
   check(caption.includes('翻译设置') && caption.includes('disabled'), '字幕忙碌时仍可打开翻译设置');
 
   return [
+    '自定义词库导入、导出、重复、冲突与独立保存',
     '设置六类、外观与托盘独立保存、音频设备回退和断线禁用',
     '录音预览、取消、零删除、确认 token 与过期拒绝',
     'API 预设、草稿密钥、增删改、保存失败与 HTTP / Agent 候选',

@@ -178,12 +178,21 @@ impl RecognitionEngine for NativeQwenEngine {
 
     fn warmup(&self) -> Result<()> {
         let runtime = self.runtime.lock();
-        runtime
-            .borrow_mut()
+        let mut inner = runtime.borrow_mut();
+        let result = inner
             .session
             .as_mut()
             .ok_or_else(model_not_ready)?
-            .warmup(self.settings.max_new_tokens)
+            .warmup(self.settings.max_new_tokens);
+        if let Err(error) = &result
+            && error.code == "native_parameter_failed"
+        {
+            drop(inner.session.take());
+            let mut status = self.status.lock();
+            status.state = EngineState::Error;
+            status.last_error = Some(error.message.clone());
+        }
+        result
     }
 }
 

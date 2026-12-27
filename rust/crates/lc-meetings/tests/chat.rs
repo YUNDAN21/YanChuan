@@ -1519,3 +1519,48 @@ fn chat_schema_and_begin_transaction_match_python_contract() {
     history.recover().unwrap();
     assert_eq!(history.messages().unwrap()[0].status, "interrupted");
 }
+
+#[test]
+fn independent_coordinator_does_not_recover_active_or_read_foreign_history() {
+    let dir = common::TestDir::new();
+    let a = MeetingStore::create(dir.path(), "甲").unwrap();
+    let b = MeetingStore::create(dir.path(), "乙").unwrap();
+    let first = coordinator();
+    let second = coordinator();
+    let blocked = Client::new("回答", true, false);
+    let id = a.metadata().unwrap().id;
+    let snap = a.context_snapshot().unwrap();
+    assert!(send(&second, &b, &snap, "错误", blocked.clone(), 272000).is_err());
+    assert!(second.snapshot(b.directory(), &id).is_err());
+    assert!(second.reset_context(b.directory(), &id).is_err());
+    assert!(
+        second
+            .compress(b.directory(), &id, blocked.clone(), 272000)
+            .is_err()
+    );
+    assert!(
+        second
+            .send(
+                ChatRequest {
+                    directory: a.directory(),
+                    snapshot: &snap,
+                    question: "错误",
+                    reference: Some(b.reference_snapshot().unwrap()),
+                    context_tokens: 272000,
+                    answer: None
+                },
+                blocked.clone()
+            )
+            .is_err()
+    );
+    assert!(blocked.calls.lock().unwrap().is_empty());
+    ask(&first, &a, "问题", blocked.clone()).unwrap();
+    blocked.wait_entered();
+    assert_eq!(second.list(a.directory()).unwrap()[1].status, "pending");
+    assert!(ask(&second, &a, "抢占", blocked.clone()).is_err());
+    blocked.release();
+    wait(|| second.list(a.directory()).unwrap()[1].status == "completed");
+    assert!(second.list(b.directory()).unwrap().is_empty());
+    first.close().unwrap();
+    second.close().unwrap();
+}

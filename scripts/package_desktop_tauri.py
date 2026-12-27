@@ -29,11 +29,15 @@ STAMP = "YanChuan.build.json"
 TAURI = ROOT / "apps/desktop-tauri"
 NATIVE = "backend/native"
 NATIVE_MANIFEST = f"{NATIVE}/runtime-manifest.json"
+VOICE_DLLS = ("sherpa-onnx-c-api.dll", "onnxruntime.dll", "onnxruntime_providers_shared.dll")
+VOICE_FILES = (*VOICE_DLLS, "voice-worker.exe", "sherpa.LICENSE", "ort.LICENSE")
 DLLS = {
+    *(f"backend/voice/{name}" for name in VOICE_DLLS),
     *(f"backend/{name}" for name in (*ORT_DLLS, *VC_CRT_DLLS)),
     *(f"{NATIVE}/{name}" for name in NATIVE_FILES if name.endswith(".dll")),
 }
 PAYLOAD_FILES = {
+    *(f"backend/voice/{name}" for name in VOICE_FILES),
     FRONTEND,
     STAMP,
     MARKER,
@@ -87,6 +91,49 @@ def verify_build_stamp(directory):
     image = exe.read_bytes()
     if not image.startswith(b"MZ") or any(asset.encode("ascii") not in image for asset in assets):
         raise ValueError("YanChuan.exe is missing embedded Tauri entry assets")
+
+
+def validate_program(path, *, dll=False):
+    """Check x64 PE headers and a file-backed executable section without loading code."""
+    size = path.stat().st_size
+    error = ValueError(f"Invalid Windows x64 image: {path.name}")
+    with path.open("rb") as stream:
+        dos = stream.read(64)
+        if len(dos) != 64 or dos[:2] != b"MZ":
+            raise error
+        pe = struct.unpack_from("<I", dos, 60)[0]
+        if pe < 64 or pe + 264 > size:
+            raise error
+        stream.seek(pe)
+        header = stream.read(264)
+        count = struct.unpack_from("<H", header, 6)[0]
+        flags = struct.unpack_from("<H", header, 22)[0]
+        if (header[:6] != b"PE\0\0\x64\x86" or not 1 <= count <= 96
+                or struct.unpack_from("<H", header, 20)[0] != 240
+                or header[24:26] != b"\x0b\x02" or not flags & 2
+                or bool(flags & 0x2000) != dll or pe + 264 + count * 40 > size):
+            raise error
+        for _ in range(count):
+            section = stream.read(40)
+            length, start = struct.unpack_from("<II", section, 16)
+            if (
+                length
+                and start + length <= size
+                and start >= pe + 264 + count * 40
+                and struct.unpack_from("<I", section, 36)[0] & 0x20000000
+            ):
+                return
+        raise error
+
+
+def validate_backend_files(backend, sources):
+    validate_program(backend)
+    for name in VOICE_FILES:
+        path = sources[name]
+        if not path.is_file() or not path.stat().st_size:
+            raise FileNotFoundError(name)
+        if name.endswith((".dll", ".exe")):
+            validate_program(path, dll=name.endswith(".dll"))
 
 
 def native_entries(manifest):
@@ -186,6 +233,7 @@ def audit_package(package, *, require_manifest=True):
     if missing := expected - files:
         raise ValueError(f"Tauri payload is missing: {min(missing)}")
 
+    validate_backend_files(package / RUST_BACKEND, {n: package / "backend/voice" / n for n in VOICE_FILES})
     marker = read_json(package / MARKER)
     version = marker.get("version", "")
     if (
@@ -238,11 +286,15 @@ def write_ui_notices(package):
     )
 
 
-def assemble(package, frontend, backend, ort_dir, vc_redist):
+def assemble(package, frontend, backend, ort_dir, vc_redist, voice_dir=None):
     verify_build_stamp(frontend.parent)
+    voice_dir = voice_dir or backend.parent / "voice"
+    validate_backend_files(backend, {n: voice_dir / n for n in VOICE_FILES})
     copy_file(frontend, package / FRONTEND)
     copy_file(frontend.with_name(STAMP), package / STAMP)
     copy_file(backend, package / RUST_BACKEND)
+    for name in VOICE_FILES:
+        copy_file(voice_dir / name, package / "backend/voice" / name)
     copy_file(TAURI / "src-tauri/icons/icon.ico", package / "Assets/AppIcon.ico")
     copy_ort_runtime(ROOT, package / "backend", ort_dir=ort_dir)
     copy_vc_runtime(ROOT, package / "backend", vc_redist=vc_redist)
@@ -263,22 +315,33 @@ def assemble(package, frontend, backend, ort_dir, vc_redist):
         + "\n",
         "utf-8",
     )
-    write_rust_licenses(ROOT, package)
+    write_rust_licenses(ROOT, package, tauri=True)
     write_ui_notices(package)
 
     version = read_json(TAURI / "src-tauri/tauri.conf.json")["version"]
     (package / MARKER).write_text(json.dumps(runtime_marker(version), indent=2) + "\n", "utf-8")
-    (package / "使用说明.txt").write_text(
-        f"言川 {version} Windows x64 便携版\n\n"
-        "解压全部文件后，双击 YanChuan.exe。\n"
-        "运行需要 Microsoft Edge WebView2 Evergreen 运行时。\n"
-        "官方下载页：https://developer.microsoft.com/microsoft-edge/webview2/\n"
-        "首次使用时，在「模型管理」中下载模型，或选择已有的兼容模型。\n"
-        "GPU 识别需要支持 Vulkan 的显卡驱动。\n"
-        "配置和会议保存在 %LOCALAPPDATA%\\YanChuan。"
-        "若已有 %LOCALAPPDATA%\\LiveCaptions，继续使用原目录。\n",
-        "utf-8",
-    )
+    (package / "使用说明.txt").write_text(usage_notes(version), "utf-8")
+
+
+def usage_notes(version):
+    return rf"""言川 {version} · Windows x64
+
+启动言川需要 Microsoft Edge WebView2 Evergreen 运行时。
+首次使用时，在「模型管理」中下载语音识别模型，或选择已有的兼容模型。GPU 识别需要支持 Vulkan 的显卡驱动。
+
+在「设置 → 发言人识别」中开启「自动区分发言人」，未填写参会人名单也能分组。自动匹配姓名需启用本机声纹识别并配置声纹模型。会后可在「识别发言人」中查看分组或保存声纹。
+
+在「设置 → 音频设备」中选择录音保留方式和音质。原音保存为 WAV，也可选择每路 32、24 或 16 kbps 的 Opus 录音。压缩在会议结束后进行，需要本机可用的 FFmpeg。录音设置从下一场生效。
+同时录制系统声音和麦克风时，两路分别保存，可混合回听或单独听其中一路。
+
+有录音的会议可在转写下方播放录音。点击转写正文可跳到本句开头，播放或暂停状态保持不变。
+点击转写中的发言人标签，选择已有发言人或新建发言人，仅更改本句归属。点击「修改姓名」，本场属于该发言人的所有句子和导出内容会同步更新，声纹库不变。
+会后点击「修改 → 拆分本句」，在两句之间点击，试听并分别选择发言人。相邻发言也可合并。若需撤销最近一次分段，请在再次更正文字或重新识别之前操作。
+「可能是」表示候选提示，发言仍归原分组。旧记录中与系统编号相似的自定义姓名会在选择列表中标明。
+保存声纹时，系统会自动排除已标为其他姓名的片段，并显示冲突的时间和姓名。
+
+配置和会议保存在 %LOCALAPPDATA%\YanChuan。若已有 %LOCALAPPDATA%\LiveCaptions，继续使用原目录。
+"""
 
 
 def archive_package(package, archive, files):
@@ -310,6 +373,7 @@ def main():
     parser.add_argument("--rust-exe", type=Path, required=True)
     parser.add_argument("--ort-dir", type=Path)
     parser.add_argument("--vc-redist", type=Path)
+    parser.add_argument("--voice-dir", type=Path, help="Isolated voice worker, DLLs and licenses")
     parser.add_argument("--output", type=Path, default=PACKAGE)
     args = parser.parse_args()
     try:
@@ -327,6 +391,7 @@ def main():
                 args.rust_exe,
                 args.ort_dir,
                 args.vc_redist,
+                args.voice_dir,
             )
             _, listing = audit_package(package, require_manifest=False)
             write_manifest(package, listing)

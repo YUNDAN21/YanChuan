@@ -124,6 +124,12 @@ impl CaptionTranslation {
         })
     }
 
+    pub(crate) fn retire(&self, keys: &[String]) {
+        if let Some(worker) = self.worker.lock().as_ref() {
+            worker.retire(keys);
+        }
+    }
+
     pub fn reset_pending(&self, keys: &[String]) {
         let worker = self.worker.lock().clone();
         if let Some(worker) = worker {
@@ -178,6 +184,8 @@ pub struct CaptionTranslationState {
     watched: bool,
     available: bool,
     pending_revision: u64,
+    indices: std::collections::HashMap<String, usize>,
+    result_indices: std::collections::HashMap<String, usize>,
 }
 
 impl Default for CaptionTranslationState {
@@ -191,6 +199,8 @@ impl Default for CaptionTranslationState {
             watched: false,
             available: false,
             pending_revision: 0,
+            indices: Default::default(),
+            result_indices: Default::default(),
         }
     }
 }
@@ -206,7 +216,9 @@ impl CaptionTranslationState {
         worker.configure(None, target_language)?;
         self.source_language = source_language.to_owned();
         self.units.clear();
+        self.indices.clear();
         self.translations.clear();
+        self.result_indices.clear();
         if self.available {
             self.status.clear();
         }
@@ -245,6 +257,7 @@ impl CaptionTranslationState {
         }
         worker.configure(None, &fingerprint.target_language)?;
         self.translations.clear();
+        self.result_indices.clear();
         self.available = false;
         self.status.clear();
         if fingerprint.enabled && fingerprint.translated_display {
@@ -254,7 +267,14 @@ impl CaptionTranslationState {
                 }
                 profile => match profile.and_then(|profile| factory(profile).ok()) {
                     Some(translator) => {
-                        worker.configure(Some(translator), &fingerprint.target_language)?;
+                        if worker
+                            .configure(Some(translator), &fingerprint.target_language)
+                            .is_err()
+                        {
+                            self.status = "翻译线程启动失败，稍后重试".into();
+                            self.fingerprint = None;
+                            return Ok(true);
+                        }
                         self.available = true;
                     }
                     None => self.status = "请在 API 配置中设置翻译模型和密钥".into(),
@@ -270,6 +290,14 @@ impl CaptionTranslationState {
         confirmed: &[CaptionEntry],
         pending: Option<&CaptionEntry>,
     ) -> Result<TranslationUnitsUpdate> {
+        self.project_languages(confirmed, pending, &Default::default())
+    }
+    pub(crate) fn project_languages(
+        &mut self,
+        confirmed: &[CaptionEntry],
+        pending: Option<&CaptionEntry>,
+        languages: &std::collections::HashMap<String, String>,
+    ) -> Result<TranslationUnitsUpdate> {
         let previous = self.pending_keys();
         let mut update = CaptionTranslation::project_units(
             confirmed,
@@ -277,6 +305,16 @@ impl CaptionTranslationState {
             &self.source_language,
             &previous,
         )?;
+        for u in &mut update.units {
+            if let Some(language) = u
+                .key
+                .rsplit_once(':')
+                .and_then(|(key, _)| languages.get(key))
+                .filter(|language| !language.is_empty())
+            {
+                u.source_language.clone_from(language);
+            }
+        }
         // Preserve unchanged cues within the same pending segment. A removed
         // or revised cue gets a fresh identity even if the text changes back.
         for unit in update.units.iter_mut().filter(|unit| unit.pending) {
@@ -300,35 +338,115 @@ impl CaptionTranslationState {
                 unit.key.push_str(&format!("@{}", self.pending_revision));
             }
         }
-        self.units.retain(|unit| !unit.pending);
-        for unit in &update.units {
-            upsert(&mut self.units, unit.clone(), |unit| &unit.key);
+        while self.units.last().is_some_and(|u| u.pending) {
+            self.indices.remove(&self.units.pop().unwrap().key);
         }
-        let old_count = self.translations.len();
-        self.translations.retain(|result| {
-            !update.removed.contains(&result.key)
-                || self
-                    .units
-                    .iter()
-                    .any(|unit| unit.key == result.key && unit.text == result.source_text)
-        });
-        if old_count != self.translations.len()
-            && self.available
-            && !self
-                .translations
-                .iter()
-                .any(|item| item.error == self.status)
-        {
-            self.status.clear();
+        for unit in &update.units {
+            if let Some(&index) = self.indices.get(&unit.key) {
+                self.units[index] = unit.clone();
+            } else {
+                self.indices.insert(unit.key.clone(), self.units.len());
+                self.units.push(unit.clone());
+            }
+        }
+        if update.removed.is_empty() {
+            return Ok(update);
+        }
+        for key in &update.removed {
+            let Some(&pos) = self.result_indices.get(key) else {
+                continue;
+            };
+            let result = &self.translations[pos];
+            if self
+                .indices
+                .get(key)
+                .is_some_and(|i| self.units[*i].text == result.source_text)
+            {
+                continue;
+            }
+            let removed = self.translations.remove(pos);
+            self.result_indices.remove(key);
+            for i in pos..self.translations.len() {
+                self.result_indices
+                    .insert(self.translations[i].key.clone(), i);
+            }
+            if self.available
+                && !self.status.is_empty()
+                && self.status == removed.error
+                && !self.translations.iter().any(|r| r.error == self.status)
+            {
+                self.status.clear();
+            }
         }
         Ok(update)
     }
 
-    pub fn pending_keys(&self) -> Vec<String> {
-        self.units
+    /// Re-split just the revised caption. Keep its position and language even
+    /// if a later sentence has already switched languages. Use fresh ids on
+    /// undo too, so old responses cannot become valid again.
+    pub(crate) fn revise(&mut self, entry: &CaptionEntry) -> TranslationUnitsUpdate {
+        let prefix = format!("{}:", entry.key);
+        let start = self
+            .units
             .iter()
-            .filter(|unit| unit.pending)
-            .map(|unit| unit.key.clone())
+            .position(|unit| unit.key.starts_with(&prefix))
+            .unwrap_or(self.units.len());
+        let count = self.units[start..]
+            .iter()
+            .take_while(|unit| unit.key.starts_with(&prefix))
+            .count();
+        let language = self
+            .units
+            .get(start)
+            .map_or(self.source_language.as_str(), |u| {
+                u.source_language.as_str()
+            });
+        let mut update =
+            CaptionTranslation::project_units(std::slice::from_ref(entry), None, language, &[])
+                .unwrap_or_else(|_| TranslationUnitsUpdate {
+                    units: vec![TranslationUnit {
+                        key: format!("{prefix}0"),
+                        text: entry.text.clone(),
+                        start_seconds: entry.start_seconds,
+                        source_language: language.to_owned(),
+                        pending: entry.pending,
+                    }],
+                    removed: vec![],
+                });
+        for unit in &mut update.units {
+            self.pending_revision += 1;
+            unit.key.push_str(&format!("@{}", self.pending_revision));
+        }
+        update.removed = self
+            .units
+            .splice(start..start + count, update.units.iter().cloned())
+            .map(|u| u.key)
+            .collect();
+        self.indices = self
+            .units
+            .iter()
+            .enumerate()
+            .map(|(i, u)| (u.key.clone(), i))
+            .collect();
+        self.translations
+            .retain(|t| !update.removed.contains(&t.key));
+        self.rebuild_results();
+        if self.available && !self.translations.iter().any(|t| t.error == self.status) {
+            self.status.clear();
+        }
+        update
+    }
+
+    pub fn pending_keys(&self) -> Vec<String> {
+        let count = self
+            .units
+            .iter()
+            .rev()
+            .take_while(|unit| unit.pending)
+            .count();
+        self.units[self.units.len() - count..]
+            .iter()
+            .map(|u| u.key.clone())
             .collect()
     }
 
@@ -355,6 +473,7 @@ impl CaptionTranslationState {
         if !enabled && mode != "captions" {
             worker.configure(None, target_language)?;
             self.translations.retain(|item| item.state == "ready");
+            self.rebuild_results();
             if self.available {
                 self.status.clear();
             }
@@ -367,6 +486,21 @@ impl CaptionTranslationState {
         })
     }
 
+    fn rebuild_results(&mut self) {
+        self.result_indices = self
+            .translations
+            .iter()
+            .enumerate()
+            .map(|(index, r)| (r.key.clone(), index))
+            .collect();
+    }
+
+    pub fn result_for(&self, key: &str) -> Option<&TranslationResult> {
+        self.result_indices
+            .get(key)
+            .and_then(|i| self.translations.get(*i))
+    }
+
     pub fn apply_result(
         &mut self,
         worker: &CaptionTranslation,
@@ -374,11 +508,16 @@ impl CaptionTranslationState {
         redact: impl FnOnce(&str) -> String,
     ) -> Option<TranslationResult> {
         if worker.generation() != Some(result.generation)
-            || !self.units.iter().any(|unit| {
-                unit.key == result.key
-                    && unit.text == result.source_text
-                    && unit.pending == result.pending
-            })
+            || !self
+                .indices
+                .get(&result.key)
+                .and_then(|i| self.units.get(*i))
+                .is_some_and(|unit| {
+                    unit.key == result.key
+                        && unit.text == result.source_text
+                        && unit.pending == result.pending
+                        && unit.start_seconds == result.start_seconds
+                })
             || !self
                 .fingerprint
                 .as_ref()
@@ -389,27 +528,21 @@ impl CaptionTranslationState {
         result.error = redact(&result.error);
         if result.state == "queued"
             && self
-                .translations
-                .iter()
-                .any(|previous| previous.key == result.key && previous.error == self.status)
+                .result_for(&result.key)
+                .is_some_and(|previous| previous.error == self.status)
         {
             self.status.clear();
         } else if !matches!(result.state.as_str(), "queued" | "running") {
             self.status.clone_from(&result.error);
         }
-        upsert(&mut self.translations, result.clone(), |result| &result.key);
+        if let Some(index) = self.result_indices.get(&result.key) {
+            self.translations[*index] = result.clone();
+        } else {
+            self.result_indices
+                .insert(result.key.clone(), self.translations.len());
+            self.translations.push(result.clone());
+        }
         Some(result)
-    }
-}
-
-fn upsert<T>(items: &mut Vec<T>, item: T, key: impl Fn(&T) -> &str) {
-    if let Some(existing) = items
-        .iter_mut()
-        .find(|existing| key(existing) == key(&item))
-    {
-        *existing = item;
-    } else {
-        items.push(item);
     }
 }
 
@@ -442,6 +575,16 @@ impl Translator for ApiTranslator {
         source_language: &str,
         target_language: &str,
     ) -> std::result::Result<String, String> {
+        self.translate_cancellable(text, source_language, target_language, &Default::default())
+    }
+
+    fn translate_cancellable(
+        &self,
+        text: &str,
+        source_language: &str,
+        target_language: &str,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> std::result::Result<String, String> {
         let (language, aliases): (&str, &[&str]) = match target_language {
             "zh" => ("简体中文", &["zh", "chinese", "中文"]),
             "ja" => ("日本語", &["ja", "japanese", "日本語"]),
@@ -459,11 +602,13 @@ impl Translator for ApiTranslator {
             },
         )
         .map_err(|error| error.to_string())?;
-        self.client.generate(&content).map_err(|error| {
-            self.client
-                .redact(&error.message)
-                .replace("总结", "翻译")
-                .replace("AI 服务", "翻译服务")
-        })
+        self.client
+            .generate_with_cancel(&content, Some(cancel))
+            .map_err(|error| {
+                self.client
+                    .redact(&error.message)
+                    .replace("总结", "翻译")
+                    .replace("AI 服务", "翻译服务")
+            })
     }
 }

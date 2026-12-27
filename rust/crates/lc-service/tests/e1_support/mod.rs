@@ -76,6 +76,7 @@ pub fn request(mode: &str) -> StartSession {
         selection: InputSelection::default(),
         file: None,
         resume: None,
+        participants: None,
     }
 }
 
@@ -246,7 +247,7 @@ impl Runtime for FakeRuntime {
             return Ok(Some(recognizer.transcribe_file_from(
                 lc_asr_core::AudioSource::Reader(session.input),
                 Some(session.language),
-                "",
+                session.context,
                 Some(session.on_segment),
                 Some(session.stop),
                 None,
@@ -545,6 +546,7 @@ pub fn historical_meeting(root: &Path, title: &str) -> PathBuf {
 
 #[derive(Default)]
 pub struct FakeSummary {
+    pub observer: Mutex<Option<Arc<lc_meetings::worker::SummaryObserver>>>,
     pub calls: Mutex<Vec<String>>,
     pub worker: AtomicBool,
     pub busy: AtomicBool,
@@ -568,14 +570,24 @@ impl SummaryManager for FakeSummary {
         _store: Arc<lc_meetings::MeetingStore>,
         _settings: &lc_service::MeetingSettings,
         automatic: bool,
-        _on_update: Arc<lc_meetings::worker::SummaryObserver>,
+        on_update: Arc<lc_meetings::worker::SummaryObserver>,
     ) -> Result<()> {
         self.calls.lock().push(format!("ensure:{automatic}"));
         if let Some(error) = self.failure.lock().clone() {
             return Err(error);
         }
+        *self.observer.lock() = Some(on_update);
         self.worker.store(true, SeqCst);
         Ok(())
+    }
+    fn request(&self) -> Result<bool> {
+        if self.is_pending() {
+            return Ok(false);
+        }
+        self.busy.store(true, SeqCst);
+        let observer = self.observer.lock().clone().unwrap();
+        observer(lc_meetings::worker::SummaryUpdate::Busy(true));
+        Ok(true)
     }
     fn close_current(&self, drain: bool) -> Result<()> {
         self.calls.lock().push(format!("close:{drain}"));

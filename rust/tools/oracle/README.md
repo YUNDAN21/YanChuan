@@ -14,7 +14,7 @@ uv run --project apps/desktop-backend --no-sync python rust/tools/oracle/make_un
 uv run --project apps/desktop-backend --no-sync python rust/tools/oracle/run_matrix.py --device cpu --budget-seconds 1500
 ~~~
 
-- `make_fixtures.py` 生成数值和文本夹具。入口清单位于 `rust/testdata/fixtures/` 的各个子目录。文本结果位于 `rust/testdata/text/`。
+- `make_fixtures.py` 生成数值和文本夹具。5,000,000 字节预算只统计本入口负责的 fixtures 和 text 两棵目录。入口清单位于 `rust/testdata/fixtures/` 的各个子目录。文本结果位于 `rust/testdata/text/`。
 - `make_decode.py` 生成 `rust/testdata/synthetic/` 中的十个合成夹具，再解码公开样本和合成音频。夹具使用 `.wav.fixture` 或 `.flac.fixture` 后缀，容器包括 WAV、WAVEX、RF64 和 FLAC。用 `--synthetic-only` 只处理合成音频，用 `--extra-only` 把新增的 PCM32、float64 和 RF64 追加到现有解码全量清单。
 - `make_unicode.py` 导出 Python 3.12 的四份全码点位图，格式见 [Unicode 夹具](../../testdata/unicode/README.md)。
 - `run_case.py` 运行一个用例，接受 `--case`、`--mode`、`--language`、`--device`。C5 和 C6 通过 `--input` 指定一个文件。`--output-dir` 可将两次对照运行保存在不同目录。Python 抛出的运行错误写入 JSONL 的 `end`，失败时进程返回 1。
@@ -55,7 +55,7 @@ uv run --project apps/desktop-backend --no-sync python rust/tools/oracle/compare
 
 - `meta` 比较 `case`、`mode`、`language`、`input`、`device`、`threads`、`sample_rate`、`input_samples`、`appended_silence_samples`、`packet_samples`。O 的旧记录省略 `sample_rate` 时按已固定的整数 `16000` 读取。
 - 每侧须有运行时、NumPy、ONNX Runtime、CrispASR 版本字段，版本值可不同。运行时可写 `python`、`python_version` 或 `rust_version`，NumPy 可写 `numpy` 或 `numpy_version`，ONNX Runtime 可写 `onnxruntime` 或 `onnxruntime_version`。未使用的运行库可写 `null`。额外的 `*_version` 字段也须成对存在。其余键在结果的 `ignored_meta_fields` 中列出。
-- C1 在 `<name>.jsonl` 旁导出 `<name>.f32`。文件无头部，每样本为 4 字节小端 IEEE 754 float32，按 16 kHz 单声道顺序写入实际解码 PCM。完整写入流末追加的静音时共 `input_samples + appended_silence_samples` 个样本。侧车只含 `input_samples` 个样本时，比较器根据记录补零。M5 直接拼接实际解码块，`appended_silence_samples` 为 0。两个显式 PCM 参数各自优先于同名侧车，历史 Python 运行除此之外还可回查 `work/rust/oracle/decode/<input>.f32`。
+- C1 在 `<name>.jsonl` 旁导出 `<name>.f32`。文件无头部，每样本为 4 字节小端 IEEE 754 float32，按 16 kHz 单声道顺序写入实际解码 PCM。完整写入流末追加的静音时共 `input_samples + appended_silence_samples` 个样本。侧车只含 `input_samples` 个样本时，比较器根据记录补零。M5 直接拼接实际解码块，`appended_silence_samples` 为 0。两个显式 PCM 参数各自优先于同名侧车，历史 Python 记录未标明实际 PCM 时按未知处理，不自动采用旧侧车或 `work/rust/oracle/decode/<input>.f32`。
 - PCM 比较使用 float32 原始位。已确认 PCM 不同时 VAD 容差为 `1e-5`；相同或未知时 VAD 比较原始概率记号。端点概率容差为 `1e-4`。同值而拼写不同的概率记号判为差异。
 
 ### 首处差异和触发证据

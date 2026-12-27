@@ -63,15 +63,15 @@ export function TemplateEditor({ configuration, connected, onClose }: {
     } finally { setSaving(false); }
   }
 
-  return <Modal title="提示词模板" className="ft-settings-template-modal" onClose={() => { if (!saving) onClose(); }}
+  return <Modal title="提示词模板" className="ft-settings-template-modal" busy={saving} backdropClose={false} onClose={() => { if (!saving) onClose(); }}
     footer={<>
-      <button className="ui-button accent" disabled={disabled || !draft} onClick={() => void save()}>保存并使用</button>
-      <button className="ui-button" disabled={saving} onClick={onClose}>取消</button>
+      <button type="button" className="ui-button accent" disabled={disabled || !draft} onClick={() => void save()}>保存并使用</button>
+      <button type="button" className="ui-button" data-modal-close disabled={saving} onClick={onClose}>取消</button>
     </>}>
     <div className="ft-settings-modal-body">
       {loading && <p className="ft-settings-help" role="status"><span className="spinner" />正在读取模板…</p>}
       <div className="ft-settings-template-layout">
-        <nav className="ft-settings-list" aria-label="提示词模板">
+        <nav className="ft-settings-list" data-modal-tablist aria-label="提示词模板">
           {templates.map(template => <button key={template.id} className="ui-button"
             aria-current={template.id === selectedId ? 'true' : undefined} disabled={saving}
             onClick={() => setSelectedId(template.id)}>{template.name}</button>)}

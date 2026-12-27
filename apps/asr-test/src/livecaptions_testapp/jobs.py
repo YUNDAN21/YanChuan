@@ -25,6 +25,7 @@ class FileJob:
         self.segments = []
         self.result = None
         self.error = None
+        self.future = None
         self.cancel = threading.Event()
         self.done = threading.Event()
         self.lock = threading.Lock()
@@ -87,8 +88,8 @@ class TranscriptionJobs:
                 completed = [key for key, value in self.jobs.items() if value.done.is_set()]
                 for key in completed[:-3]:
                     del self.jobs[key]
+                job.future = self.pool.submit(self._run, job)
                 self.jobs[job.id] = job
-            self.pool.submit(self._run, job)
             return job.snapshot()
         except Exception as exc:
             if path:
@@ -104,6 +105,9 @@ class TranscriptionJobs:
     def _run(self, job):
         try:
             with job.lock:
+                if job.cancel.is_set():
+                    job.state = "cancelled"
+                    return
                 job.state = "running"
             if job.path.stat().st_size == 0:
                 raise ASRError("empty_audio", "音频文件为空。")
@@ -131,12 +135,25 @@ class TranscriptionJobs:
                 job.state = "error"
                 job.error = {"code": "transcription_failed", "message": str(exc)}
         finally:
-            try:
-                job.path.unlink(missing_ok=True)
-            except OSError:
-                logger.exception("Could not remove temporary upload %s", job.path)
-            self.slots.release()
-            job.done.set()
+            self._release(job)
+
+    def _release(self, job):
+        try:
+            job.path.unlink(missing_ok=True)
+        except OSError:
+            logger.exception("Could not remove temporary upload %s", job.path)
+        self.slots.release()
+        job.done.set()
+
+    def cancel(self, job_id):
+        job = self.find(job_id)
+        with job.lock:
+            job.cancel.set()
+            # Future.cancel can also return True for an already cancelled future.
+            if job.state == "queued" and job.future.cancel():
+                job.state = "cancelled"
+                self._release(job)
+        return job.snapshot()
 
     def find(self, job_id):
         with self.lock:
@@ -148,5 +165,5 @@ class TranscriptionJobs:
         with self.lock:
             jobs = list(self.jobs.values())
         for job in jobs:
-            job.cancel.set()
+            self.cancel(job.id)
         self.pool.shutdown(wait=True)

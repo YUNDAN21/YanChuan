@@ -125,17 +125,24 @@ class HttpSummaryClient:
     def summarize(self, title: str, entries: list[TranscriptEntry], previous_summary="") -> str:
         return self.generate(summary_input(title, entries, previous_summary))
 
-    def generate(self, content: str) -> str:
+    def generate(self, content: str, *, cancelled=None) -> str:
         """Generate text with the configured protocol and prompt, without meeting wrapping."""
-        return self._request(self.wire.body(self.settings, content))
+        text = self._request(self.wire.body(self.settings, content), cancelled)
+        return text.replace(self.settings.api_key, "[redacted]") if self.settings.api_key else text
 
     def chat(self, messages: list[dict[str, str]]) -> str:
         """Stateless multi-turn transport; meeting context and scheduling belong to callers."""
-        return self._request(self.wire.conversation_body(self.settings, messages))
+        return _redact_chat(
+            self._request(self.wire.conversation_body(self.settings, messages)),
+            self.settings.api_key,
+        )
 
     def chat_cancellable(self, messages: list[dict[str, str]], cancelled) -> str:
         """Cancelling closes the connection, so the provider request ends instead of running on."""
-        return self._request(self.wire.conversation_body(self.settings, messages), cancelled)
+        return _redact_chat(
+            self._request(self.wire.conversation_body(self.settings, messages), cancelled),
+            self.settings.api_key,
+        )
 
     def _request(self, body, cancelled=None) -> str:
         started = monotonic()
@@ -223,7 +230,7 @@ class HttpSummaryClient:
                 raise SummaryError("模型仅返回推理过程，没有生成正文；请降低思考强度或切换模型。")
             raise SummaryError("API 返回成功状态但正文为空，请重试或检查渠道的模型/协议配置。")
         text = re.sub(r"&(?:\#x0*20|\#0*32|nbsp);", " ", text, flags=re.IGNORECASE)
-        return text.strip().replace(self.settings.api_key, "[redacted]")
+        return text.strip()
 
 
 class ChatSummaryClient(HttpSummaryClient):
@@ -236,3 +243,43 @@ def create_summary_client(
     if isinstance(settings, LocalAgentSettings):
         return LocalAgentClient(settings)
     return HttpSummaryClient(settings)
+
+
+def _redact_chat(text, key):
+    """Protect user-visible strings without rewriting the agent's JSON grammar."""
+    if not key:
+        return text
+
+    def scrub(value):
+        if isinstance(value, str):
+            return value.replace(key, "[redacted]")
+        if isinstance(value, list):
+            return [scrub(v) for v in value]
+        if isinstance(value, dict):
+            out = {}
+            for name, item in value.items():
+                field = (
+                    name
+                    if name
+                    in ("text", "citations", "action", "terms", "cursor", "findings", "mode")
+                    else scrub(name)
+                )
+                if (
+                    name == "action" and item in ("search", "read", "answer", "directory", "scan")
+                ) or (name == "mode" and item in ("targeted", "global")):
+                    out[field] = item
+                else:
+                    out[field] = scrub(item)
+            return out
+        return value
+
+    content = text
+    if content.startswith("\x60\x60\x60") and content.endswith("\x60\x60\x60"):
+        content = content[3:-3].removeprefix("json").strip()
+    try:
+        value = json.loads(content)
+    except ValueError:
+        return scrub(text)
+    if not isinstance(value, dict):
+        return scrub(text)
+    return json.dumps(scrub(value), ensure_ascii=False)

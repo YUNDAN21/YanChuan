@@ -151,6 +151,7 @@ public sealed partial class MainWindow
     {
         var completed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         void Changed(string kind) { if (kind == "finished") completed.TrySetResult(); }
+        var original = Model.Configuration.Captions;
         Model.Changed += Changed;
         try
         {
@@ -178,7 +179,17 @@ public sealed partial class MainWindow
                 JsonSerializer.Serialize(new { success = false, error = error.Message,
                     type = error.GetType().FullName, hresult = error.HResult, stack = error.StackTrace }));
         }
-        finally { Model.Changed -= Changed; }
+        finally
+        {
+            Model.Changed -= Changed;
+            try { await Model.Backend.CallAsync("captions.configure", original); }
+            catch (Exception error)
+            {
+                Model.ShowError(error);
+                await File.WriteAllTextAsync(reportPath ?? Path.Combine(root, "data", "caption-verification.json"),
+                    JsonSerializer.Serialize(new { success = false, error = "字幕验证后无法恢复设置，请检查字幕偏好。" }));
+            }
+        }
     }
 
     private async Task<Dictionary<string, double>> VerifyPresentationAsync()
@@ -186,7 +197,7 @@ public sealed partial class MainWindow
         var timings = new Dictionary<string, double>();
         if (screenshotPath is null) return timings;
         var previousView = view;
-        var previousTheme = Model.Configuration.Appearance;
+        var previousTheme = Root.RequestedTheme;
         ShowView("meeting");
         await CaptureVerificationAsync(Root, "meeting");
         var clock = Stopwatch.StartNew();
@@ -221,12 +232,21 @@ public sealed partial class MainWindow
         dialog.Hide();
         await management;
         ShowView("chat");
-        await CaptureVerificationAsync(Root, "chat-light");
-        await SetAppearance("dark");
-        await Task.Delay(100);
-        await CaptureVerificationAsync(Root, "chat-dark");
-        await SetAppearance(previousTheme);
-        ShowView(previousView);
+        try
+        {
+            foreach (var theme in new[] { ElementTheme.Light, ElementTheme.Dark })
+            {
+                Root.RequestedTheme = theme;
+                await Task.Delay(100);
+                if (Root.ActualTheme != theme) throw new InvalidOperationException("聊天主题尚未生效");
+                await CaptureVerificationAsync(Root, theme == ElementTheme.Light ? "chat-light" : "chat-dark");
+            }
+        }
+        finally
+        {
+            Root.RequestedTheme = previousTheme;
+            ShowView(previousView);
+        }
         return timings;
     }
 

@@ -292,3 +292,48 @@ def test_closing_unconsumed_event_iterator_cancels_stream():
     assert next(pending).kind == "partial"
     pending.close()
     assert stream.closed and stream.buffered_seconds == 0
+
+
+def test_commit_final_window_before_cancellation():
+    class Decoder:
+        def chunks(self, source, chunk_seconds):
+            yield AudioChunk(0, 1, AudioData.from_pcm16k(np.ones(16000) * 0.1), "end")
+
+    engine = Engine()
+    engine.recognize = lambda *_: Recognition("tail", "English")
+    cancel = threading.Event()
+    result = Recognizer(engine, decoder=Decoder()).transcribe_file(
+        "memory", on_segment=lambda _: cancel.set(), cancel=cancel
+    )
+    assert cancel.is_set() and result.semantic_sections[0].text == "tail"
+
+
+def test_cancel_before_last_window_does_not_fetch_another_chunk():
+    class Decoder:
+        def chunks(self, source, chunk_seconds):
+            yield AudioChunk(0, 1, AudioData.from_pcm16k(np.full(16000, 0.1)), "duration")
+            pytest.fail("decoder consumed another window after cancellation")
+
+    cancel = threading.Event()
+    with pytest.raises(ASRError) as error:
+        Recognizer(Engine(), decoder=Decoder()).transcribe_file(
+            "memory", on_segment=lambda _: cancel.set(), cancel=cancel
+        )
+    assert error.value.code == "cancelled"
+
+
+def test_segmenter_close_failure_is_terminal():
+    class Segmenter:
+        calls = 0
+        def flush(self, end):
+            return None
+        def close(self):
+            self.calls += 1
+            raise RuntimeError("close failed")
+
+    segmenter = Segmenter()
+    stream = Recognizer(Engine()).create_stream(segmenter=segmenter)
+    with pytest.raises(RuntimeError, match="close failed"):
+        list(stream.finish())
+    stream.cancel()
+    assert stream.closed and list(stream.finish()) == [] and segmenter.calls == 1

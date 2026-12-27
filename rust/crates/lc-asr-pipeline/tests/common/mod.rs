@@ -20,6 +20,7 @@ pub struct Engine {
     pub info: Mutex<EngineStatus>,
     pub calls: Mutex<Vec<Call>>,
     pub text: &'static str,
+    pub prompted: Option<&'static str>,
     pub keep_audio: bool,
     pub model_failure: Option<usize>,
 }
@@ -32,6 +33,7 @@ impl Default for Engine {
             info: Mutex::new(info),
             calls: Mutex::new(Vec::new()),
             text: "完整句子。",
+            prompted: None,
             keep_audio: true,
             model_failure: None,
         }
@@ -73,7 +75,12 @@ impl RecognitionEngine for Engine {
             return Err(AsrError::new("inference_failed", "model failed"));
         }
         Ok(Recognition {
-            text: self.text.into(),
+            text: if context.is_empty() {
+                self.text
+            } else {
+                self.prompted.unwrap_or(self.text)
+            }
+            .into(),
             language: language.unwrap_or("Chinese").into(),
         })
     }

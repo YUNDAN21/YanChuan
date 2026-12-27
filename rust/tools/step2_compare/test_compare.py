@@ -10,6 +10,21 @@ from run_script import Backend, CheckError
 
 
 class ComparisonChecks(unittest.TestCase):
+    def test_only_declared_hello_capabilities_are_removed(self):
+        from run_script import common_hello
+        base = {"protocol": 1, "snapshot": {}, "configuration": {}}
+        left = common_hello({"result": base}, "Python")
+        right = common_hello({"result": {**base, "speakers": True}}, "Rust")
+        self.assertIsNone(first_difference(left, right))
+        for bad in (base, {**base, "speakers": 1}, {**base, "speakers": False}):
+            with self.assertRaises(CheckError):
+                common_hello({"result": bad}, "Rust")
+        with self.assertRaises(CheckError):
+            common_hello({"result": {**base, "speakers": True}}, "Python")
+        extra = common_hello({"result": {**base, "speakers": True, "future": True}}, "Rust")
+        self.assertTrue(first_difference(left, extra))
+        self.assertTrue(first_difference([left, {"seq":1}], [right, {"seq":2}]))
+
     def test_initial_event_snapshot_and_duration_values_are_compared(self):
         snapshot = decode_json(
             """{"type":"response","id":"hello","result":{"snapshot":{

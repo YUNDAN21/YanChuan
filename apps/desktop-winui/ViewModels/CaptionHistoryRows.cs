@@ -64,6 +64,20 @@ public sealed class CaptionHistoryRows
         return result;
     }
 
+    public async Task<List<CaptionRow>?> CompactAsync(IReadOnlyList<CaptionEntry> source, CaptionEntry? pending,
+        Func<CaptionEntry, Task<List<string>>> split)
+    {
+        var version = revision;
+        var output = new List<CaptionRow>();
+        foreach (var entry in Tail(source, pending))
+        {
+            var lines = await split(entry);
+            if (version != revision) return null;
+            Append(output, entry, lines);
+        }
+        return output;
+    }
+
     public async Task<bool> UpdateAsync(IReadOnlyList<CaptionEntry> source, CaptionEntry? pending,
         Func<CaptionEntry, Task<List<string>>> split)
     {

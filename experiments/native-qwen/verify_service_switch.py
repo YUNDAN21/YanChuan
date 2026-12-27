@@ -1,4 +1,8 @@
-"""Real model switching and failure recovery through the public headless service API."""
+"""Real model switching and failure recovery through the public headless service API.
+
+Run from the repository root with apps/desktop-backend/.venv/Scripts/python.exe.
+The standalone native-qwen experiment does not depend on the desktop service.
+"""
 
 import argparse
 import json

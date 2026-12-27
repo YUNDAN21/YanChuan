@@ -18,12 +18,13 @@ members = [
     "crates/lc-tools",
     "crates/lc-meetings",
     "crates/lc-translation",
+    "crates/lc-voice",
     "crates/lc-service",
     "crates/lc-backend",
 ]
 
 [workspace.package]
-version = "0.5.1"
+version = "0.6.0"
 edition = "2024"
 rust-version = "1.100"
 
@@ -44,6 +45,7 @@ lc-capture = { path = "crates/lc-capture" }
 lc-capture-wasapi = { path = "crates/lc-capture-wasapi" }
 lc-meetings = { path = "crates/lc-meetings" }
 lc-translation = { path = "crates/lc-translation" }
+lc-voice = { path = "crates/lc-voice" }
 lc-service = { path = "crates/lc-service" }
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-31"] }
 rustfft = "6.4.1"

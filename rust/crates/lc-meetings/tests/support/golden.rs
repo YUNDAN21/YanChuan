@@ -26,3 +26,16 @@ pub fn case<'a>(fixture: &'a Value, id: &str) -> &'a Value {
         .find(|case| case["id"] == id)
         .unwrap_or_else(|| panic!("missing golden case {id}"))
 }
+
+/// Only the Codex initialize frame records the package version of the fixture generator.
+pub fn current_client_frame(frame: &str) -> String {
+    if frame.contains("\"method\": \"initialize\"") {
+        frame.replacen(
+            "\"version\": \"0.3.0\"",
+            concat!("\"version\": \"", env!("CARGO_PKG_VERSION"), "\""),
+            1,
+        )
+    } else {
+        frame.to_owned()
+    }
+}

@@ -4,9 +4,14 @@ namespace LiveCaptions.Desktop.ViewModels;
 
 public static class SubtitleProjection
 {
+    public static bool SameUnit(TranslationUnit unit, TranslationResult result) =>
+        result.Key == unit.Key && result.SourceText == unit.Text && result.Pending == unit.Pending
+        && result.StartSeconds == unit.StartSeconds
+        && (result.SourceLanguage is null || result.SourceLanguage == unit.SourceLanguage);
+
     public static TranslationResult? Matching(TranslationUnit unit, CaptionSettings settings,
         IReadOnlyDictionary<string, TranslationResult> results) =>
-        results.TryGetValue(unit.Key, out var result) && result.SourceText == unit.Text
+        results.TryGetValue(unit.Key, out var result) && SameUnit(unit, result)
         && result.TargetLanguage == settings.TargetLanguage ? result : null;
 
     public static (string Top, string Bottom) Compact(CaptionSettings settings,

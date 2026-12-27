@@ -24,37 +24,60 @@ public sealed class BackendClient(string root, string? serviceRoot = null, strin
         _ => DefaultTimeout,
     };
 
-    private Process? process;
-    private readonly SemaphoreSlim writes = new(1, 1);
+    private sealed class Connection(Process process)
+    {
+        internal Process Process { get; } = process;
+        internal readonly SemaphoreSlim Writes = new(1, 1);
+        internal readonly ConcurrentDictionary<long, TaskCompletionSource<JsonElement>> Pending = new();
+        internal Task Reader = Task.CompletedTask;
+        internal Task Errors = Task.CompletedTask;
+        internal volatile bool Ready, Lost, Closing;
+    }
+
+    private readonly SemaphoreSlim lifecycle = new(1, 1);
     private readonly object connectionGate = new();
-    private bool connected;
-    private readonly ConcurrentDictionary<long, TaskCompletionSource<JsonElement>> pending = new();
+    private Connection? current;
+    private bool disposed;
     private long nextId;
-    private bool closing;
-    private Task? reader;
-    private Task? errors;
     public event Action<BackendEvent>? EventReceived;
     public event Action<string>? Disconnected;
 
     public async Task<Hello> ConnectAsync()
     {
-        if (process is not null && !process.HasExited && connected)
-            return WireJson.Read<Hello>(await CallAsync("hello"));
-        if (process is not null && !process.HasExited) await EndProcessAsync(process);
-        if (reader is not null) await reader;
-        if (errors is not null) await errors;
-        process?.Dispose();
-        closing = false;
-        var start = CreateStartInfo(root, serviceRoot, verificationFile, nativeLibrary, pythonExecutable,
-            backend, Environment.GetEnvironmentVariable("YANCHUAN_BACKEND"));
-        process = Process.Start(start) ?? throw new IOException("无法启动后端进程");
-        lock (connectionGate) connected = true;
-        reader = ReadAsync(process);
-        errors = DrainErrorsAsync(process);
-        var hello = WireJson.Read<Hello>(await CallAsync("hello"));
-        if (hello.Protocol != 1) throw new InvalidDataException("后端协议版本不匹配");
-        StartupMetrics.Record("backend_ready");
-        return hello;
+        await lifecycle.WaitAsync();
+        try
+        {
+            ObjectDisposedException.ThrowIf(disposed, this);
+            var session = current;
+            if (session is null || session.Process.HasExited || session.Lost)
+            {
+                if (session is not null) await ReleaseAsync(session, false);
+                var start = CreateStartInfo(root, serviceRoot, verificationFile, nativeLibrary, pythonExecutable,
+                    backend, Environment.GetEnvironmentVariable("YANCHUAN_BACKEND"));
+                session = new Connection(Process.Start(start) ?? throw new IOException("无法启动后端进程"));
+                lock (connectionGate) current = session;
+                session.Errors = DrainErrorsAsync(session.Process);
+                session.Reader = ReadAsync(session);
+            }
+            try
+            {
+                var hello = WireJson.Read<Hello>(await SendAsync(session, "hello", null));
+                if (hello.Protocol != 1) throw new InvalidDataException("后端协议版本不匹配");
+                lock (connectionGate)
+                {
+                    if (session.Lost) throw new IOException("后端已断开，请重新连接。");
+                    session.Ready = true;
+                }
+                StartupMetrics.Record("backend_ready");
+                return hello;
+            }
+            catch
+            {
+                await ReleaseAsync(session, false);
+                throw;
+            }
+        }
+        finally { lifecycle.Release(); }
     }
 
     internal static ProcessStartInfo CreateStartInfo(string root, string? serviceRoot = null,
@@ -90,59 +113,104 @@ public sealed class BackendClient(string root, string? serviceRoot = null, strin
         return start;
     }
 
-    public async Task<JsonElement> CallAsync(string method, object? parameters = null)
+    public Task<JsonElement> CallAsync(string method, object? parameters = null)
     {
-        var target = process;
-        if (target is null || target.HasExited) throw new IOException("后端未连接，请重新连接。");
+        Connection? session;
+        lock (connectionGate) session = current;
+        return session is null
+            ? Task.FromException<JsonElement>(new IOException("后端未连接，请重新连接。"))
+            : SendAsync(session, method, parameters);
+    }
+
+    private async Task<JsonElement> SendAsync(Connection session, string method, object? parameters)
+    {
+        var timeout = TimeoutFor(method);
+        using var deadline = new CancellationTokenSource(timeout);
         var id = Interlocked.Increment(ref nextId);
         var source = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
         lock (connectionGate)
         {
-            if (!connected) throw new IOException("后端未连接，请重新连接。");
-            pending[id] = source;
+            if (session != current || session.Lost || (!session.Ready && method != "hello")
+                || (session.Closing && method != "shutdown"))
+                throw new IOException("后端未连接，请重新连接。");
+            session.Pending[id] = source;
         }
+        var sent = false;
         try
         {
             var message = JsonSerializer.Serialize(new { id, method, @params = parameters ?? new { } }, WireJson.Options);
-            await writes.WaitAsync();
-            try { await target.StandardInput.WriteLineAsync(message); await target.StandardInput.FlushAsync(); }
-            finally { writes.Release(); }
-            var timeout = TimeoutFor(method);
-            try { return await source.Task.WaitAsync(timeout); }
-            catch (TimeoutException)
-            {
-                // A late response finds no pending request and is dropped by the reader.
-                throw new TimeoutException($"后端在 {timeout.TotalSeconds:F0} 秒内没有响应，请稍后重试或重新连接。");
-            }
+            await session.Writes.WaitAsync(deadline.Token);
+            // Redirected anonymous pipes may block synchronously even for WriteLineAsync.
+            var write = Task.Run(async () => {
+                try
+                {
+                    var input = session.Process.StandardInput;
+                    await input.WriteLineAsync(message);
+                    await input.FlushAsync();
+                }
+                finally { session.Writes.Release(); }
+            });
+            _ = write.ContinueWith(t => { _ = t.Exception; }, TaskContinuationOptions.OnlyOnFaulted);
+            await write.WaitAsync(deadline.Token);
+            sent = true;
+            return await source.Task.WaitAsync(deadline.Token);
         }
-        catch { pending.TryRemove(id, out _); throw; }
-    }
-
-    private static async Task EndProcessAsync(Process target)
-    {
-        try { target.StandardInput.Close(); } catch (IOException) { }
-        try { await target.WaitForExitAsync().WaitAsync(ExitGrace); }
-        catch (TimeoutException)
+        catch (OperationCanceledException) when (deadline.IsCancellationRequested)
         {
-            // A stuck backend must not keep reconnect or exit waiting; end it and its children.
-            try { target.Kill(entireProcessTree: true); } catch (InvalidOperationException) { }
-            await target.WaitForExitAsync();
+            session.Pending.TryRemove(id, out _);
+            // A completed write can still receive a late response. An incomplete frame
+            // makes the whole pipe unusable and must never share a later connection.
+            if (!sent)
+            {
+                Disconnect(session, "后端写入超时，请重新连接。");
+                Abort(session.Process);
+            }
+            throw new TimeoutException($"后端在 {timeout.TotalSeconds:F0} 秒内没有响应，请稍后重试或重新连接。");
         }
+        catch (IOException)
+        {
+            Disconnect(session, "后端通信中断，请重新连接。");
+            throw;
+        }
+        finally { session.Pending.TryRemove(id, out _); }
     }
 
-    private async Task ReadAsync(Process target)
+    private static void Abort(Process target)
+    {
+        try { if (!target.HasExited) target.Kill(entireProcessTree: true); }
+        catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception) { }
+    }
+
+    private void Disconnect(Connection session, string message)
+    {
+        bool notify;
+        lock (connectionGate)
+        {
+            if (session.Lost) return;
+            session.Lost = true;
+            notify = current == session && session.Ready && !session.Closing;
+            foreach (var pair in session.Pending)
+                if (session.Pending.TryRemove(pair.Key, out var source))
+                    source.TrySetException(new IOException(message));
+        }
+        if (notify) Disconnected?.Invoke(message);
+    }
+
+    private async Task ReadAsync(Connection session)
     {
         string message = "后端已退出，已保存的会议记录可重新打开。";
         try
         {
-            while (await target.StandardOutput.ReadLineAsync() is { } line)
+            while (await session.Process.StandardOutput.ReadLineAsync() is { } line)
             {
+                lock (connectionGate)
+                    if (current != session || session.Lost) return;
                 using var doc = JsonDocument.Parse(line);
                 var value = doc.RootElement;
                 if (value.GetProperty("type").GetString() == "event")
                     EventReceived?.Invoke(WireJson.Read<BackendEvent>(value));
                 else if (value.TryGetProperty("id", out var identifier) && identifier.TryGetInt64(out var id)
-                         && pending.TryRemove(id, out var response))
+                         && session.Pending.TryRemove(id, out var response))
                 {
                     if (value.TryGetProperty("error", out var error))
                         response.TrySetException(new InvalidOperationException(error.GetProperty("message").GetString()));
@@ -150,31 +218,36 @@ public sealed class BackendClient(string root, string? serviceRoot = null, strin
                 }
             }
         }
-        catch (Exception ex) when (ex is IOException or JsonException or InvalidOperationException)
+        catch (Exception ex) when (ex is IOException or JsonException or InvalidOperationException or KeyNotFoundException)
         { message = "后端通信中断，请重新连接。"; }
-        finally
-        {
-            lock (connectionGate)
-            {
-                connected = false;
-                foreach (var pair in pending)
-                    if (pending.TryRemove(pair.Key, out var source)) source.TrySetException(new IOException(message));
-            }
-            if (!closing) Disconnected?.Invoke(message);
-        }
+        finally { Disconnect(session, message); }
     }
 
-    private async Task DrainErrorsAsync(Process target)
+    private Task DrainErrorsAsync(Process target) => DrainLogAsync(target.StandardError, () =>
     {
         var path = ApplicationPaths.BackendLogPath(serviceRoot ?? root);
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         RotateLog(path);
-        await using var file = new FileStream(path,
-            FileMode.Append, FileAccess.Write, FileShare.ReadWrite);
-        await using var log = new StreamWriter(file, Encoding.UTF8);
-        // Python's adapter never logs requests or configuration payloads.
-        while (await target.StandardError.ReadLineAsync() is { } line)
-        { await log.WriteLineAsync(line); await log.FlushAsync(); }
+        return new StreamWriter(new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite), Encoding.UTF8);
+    });
+
+    internal static async Task DrainLogAsync(TextReader input, Func<TextWriter> open)
+    {
+        try
+        {
+            try
+            {
+                await using var log = open();
+                while (await input.ReadLineAsync() is { } line)
+                { await log.WriteLineAsync(line); await log.FlushAsync(); }
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or NotSupportedException)
+            {
+                Debug.WriteLine("后端日志不可写，继续读取诊断输出。");
+                while (await input.ReadLineAsync() is not null) { }
+            }
+        }
+        catch (Exception error) when (error is IOException or ObjectDisposedException) { }
     }
 
     // Each backend start appends to one log; keep the current file and one older generation.
@@ -190,18 +263,55 @@ public sealed class BackendClient(string root, string? serviceRoot = null, strin
         catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
     }
 
+    private async Task ReleaseAsync(Connection session, bool shutdown)
+    {
+        lock (connectionGate) session.Closing = true;
+        var target = session.Process;
+        if (!target.HasExited && shutdown && session.Ready && !session.Lost)
+        {
+            try { await SendAsync(session, "shutdown", null); }
+            catch (Exception error) when (error is IOException or TimeoutException) { }
+            catch
+            {
+                // A refused shutdown keeps the live session available for a save retry.
+                lock (connectionGate) session.Closing = false;
+                throw;
+            }
+        }
+        try
+        {
+            if (!target.HasExited)
+            {
+                var close = Task.Run(() => {
+                    try { target.StandardInput.Close(); }
+                    catch (Exception error) when (error is IOException or InvalidOperationException) { }
+                });
+                try { await Task.WhenAll(close, target.WaitForExitAsync()).WaitAsync(callTimeout ?? ExitGrace); }
+                catch (TimeoutException)
+                {
+                    Abort(target);
+                    await target.WaitForExitAsync().WaitAsync(ExitGrace);
+                }
+            }
+            try { await Task.WhenAll(session.Reader, session.Errors).WaitAsync(TimeSpan.FromSeconds(2)); }
+            catch (TimeoutException) { }
+        }
+        finally
+        {
+            Disconnect(session, "后端连接已关闭。");
+            lock (connectionGate) if (current == session) current = null;
+            target.Dispose();
+        }
+    }
+
     public async ValueTask DisposeAsync()
     {
-        closing = true;
-        if (process is { HasExited: false })
+        await lifecycle.WaitAsync();
+        try
         {
-            try { if (connected) await CallAsync("shutdown"); }
-            catch (Exception error) when (error is IOException or TimeoutException) { }
-            await EndProcessAsync(process);
+            if (current is { } session) await ReleaseAsync(session, true);
+            disposed = true;
         }
-        if (reader is not null) await reader;
-        if (errors is not null) await errors;
-        process?.Dispose();
-        process = null;
+        finally { lifecycle.Release(); }
     }
 }

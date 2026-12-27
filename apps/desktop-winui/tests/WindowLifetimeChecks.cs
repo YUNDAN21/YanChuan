@@ -4,6 +4,32 @@ static class WindowLifetimeChecks
 {
     public static async Task RunAsync()
     {
+        foreach (var tray in new[] { true, false })
+        foreach (var verifyExit in new[] { true, false })
+        {
+            var verification = new WindowLifetime();
+            var keep = WindowLifetime.ShouldHide(tray, false, false, true, verifyExit);
+            await verification.CloseAsync(keep, () => throw new Exception("Verification hid in tray"),
+                () => Task.CompletedTask, () => { });
+            if (!verification.Finished) throw new Exception("Startup verification did not finish");
+        }
+        var guarded = new WindowLifetime();
+        int guardedStops = 0, resumed = 0;
+        guarded.ResumeNotes = () => resumed++;
+        Task GuardedClose(bool tray) => guarded.CloseAsync(tray, () => { },
+            () => { guardedStops++; return Task.CompletedTask; }, () => { });
+        guarded.SaveNotesAsync = () => throw new IOException("draft");
+        await GuardedClose(true);
+        try { await GuardedClose(false); } catch (IOException) { }
+        if (guardedStops != 0 || guarded.Exiting || guarded.Finished || resumed != 1)
+            throw new Exception("Saving a draft failed but shutdown continued");
+        var saved = new TaskCompletionSource();
+        guarded.SaveNotesAsync = () => saved.Task;
+        var waiting = GuardedClose(false);
+        if (guardedStops != 0 || waiting.IsCompleted) throw new Exception("Draft was not awaited");
+        saved.SetResult();
+        await waiting;
+        if (guardedStops != 1 || !guarded.Finished) throw new Exception("Draft retry failed");
         var lifetime = new WindowLifetime();
         int hidden = 0, stopped = 0, closed = 0;
         var drain = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);

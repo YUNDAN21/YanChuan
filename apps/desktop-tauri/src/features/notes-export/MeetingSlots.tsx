@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { backend_call, clipboard_write, open_directory, reveal_file } from '../../protocol/client';
+import { backend_call, clipboard_write, export_text, open_directory, reveal_file } from '../../protocol/client';
 import type { Configuration, MeetingData, MeetingItem } from '../../protocol/types';
 import { notify, run } from '../../state/actions';
 import { Flyout } from '../../ui/Flyout';
@@ -13,7 +13,7 @@ export function SummarySchedule({ configuration, connected, busy }: SummarySched
   const minutes = configuration.interval_minutes ?? 5;
   const label = automatic ? `自动总结 · 每 ${minutes} 分钟` : '自动总结 · 已关闭';
   return <Flyout className="ft-notes-schedule" label={label} disabled={busy} trigger={<>
-    <i className="ui-glyph" aria-hidden="true"></i>{label}<i className="ui-glyph" aria-hidden="true"></i>
+    <i className="ui-glyph" aria-hidden="true"></i><span className="schedule-name">自动总结 · </span>{automatic ? `每 ${minutes} 分钟` : '已关闭'}<i className="ui-glyph" aria-hidden="true"></i>
   </>}>
     {() => <ScheduleFields automatic={automatic} minutes={minutes} disabled={!connected || busy} />}
   </Flyout>;
@@ -60,7 +60,7 @@ function ScheduleFields({ automatic, minutes, disabled }: { automatic: boolean; 
           if (event.key === 'Enter') { event.preventDefault(); void save(automatic); }
         }} />
     </label>
-    <p>只总结新增内容；总结失败不影响转写。</p>
+    <p>每次仅总结新增发言。总结失败不影响转写。</p>
   </div>;
 }
 
@@ -71,6 +71,22 @@ const copied = {
   transcript: '已复制全部转写',
   summaries: '已复制全部总结',
 };
+
+const exported = {
+  all: '已导出会议全部内容',
+  transcript: '已导出全部转写',
+  summaries: '已导出全部总结',
+};
+
+const exportSuffix = {
+  all: '',
+  transcript: '-转写',
+  summaries: '-总结',
+};
+
+export function meetingExportTitle(title: string | undefined, kind: keyof typeof exported) {
+  return (title?.trim() || '会议记录') + exportSuffix[kind];
+}
 
 export async function copyMeetingContent(kind: keyof typeof copied, meeting_id: string, io = {
   content: (kind: keyof typeof copied) => backend_call('meetings.content', { kind, meeting_id }),
@@ -83,13 +99,53 @@ export async function copyMeetingContent(kind: keyof typeof copied, meeting_id: 
   io.notify(copied[kind]);
 }
 
+export async function exportMeetingContent(
+  kind: keyof typeof exported,
+  meeting_id: string,
+  title?: string,
+  io = {
+    content: (kind: keyof typeof exported) => backend_call('meetings.content', { kind, meeting_id }),
+    save: export_text,
+    notify,
+  },
+) {
+  const { text } = await io.content(kind);
+  if (!text.trim()) return false;
+  const saved = await io.save({ title: meetingExportTitle(title, kind), text, format: 'md' });
+  if (saved) io.notify(exported[kind]);
+  return saved;
+}
+
 export function MeetingToolbarActions({ meeting, connected, busy }: MeetingActionProps) {
   const directory = meeting?.directory;
   const recording = meeting?.recording_path;
-  const hasContent = meeting && (meeting.entries.length > 0 || meeting.summaries.length > 0);
+  const hasEntries = Boolean(meeting?.entries.length);
+  const hasSummaries = Boolean(meeting?.summaries.length);
+  const hasContent = hasEntries || hasSummaries;
+  const meetingId = meeting?.metadata.id;
+  const meetingTitle = meeting?.metadata.title;
   return <>
-    <IconButton className="ft-notes-tool" label="复制会议全部内容" glyph=""
-      disabled={!connected || busy || !hasContent} onClick={() => run(() => copyMeetingContent('all', meeting!.metadata.id))} />
+    <button type="button" className="ui-button ft-notes-tool ft-notes-copy-all" title="复制会议全部内容"
+      disabled={!connected || busy || !hasContent} onClick={() => run(() => copyMeetingContent('all', meetingId!))}>
+      <i className="ui-glyph" aria-hidden="true">&#xE8C8;</i><span>复制全部</span>
+    </button>
+    <Flyout className="ft-notes-export" label="导出会议内容" disabled={!connected || busy || !hasContent}
+      trigger={<><i className="ui-glyph" aria-hidden="true">&#xE792;</i><span>导出</span><i className="ui-glyph" aria-hidden="true">&#xE70D;</i></>}>
+      {close => <div className="ft-notes-export-menu" role="menu" aria-label="导出内容">
+        <button type="button" role="menuitem" className="ui-button" disabled={!hasContent} onClick={() => {
+          close();
+          return run(() => exportMeetingContent('all', meetingId!, meetingTitle));
+        }}>全部内容</button>
+        <button type="button" role="menuitem" className="ui-button" disabled={!hasEntries} onClick={() => {
+          close();
+          return run(() => exportMeetingContent('transcript', meetingId!, meetingTitle));
+        }}>会议转写</button>
+        <button type="button" role="menuitem" className="ui-button" disabled={!hasSummaries} onClick={() => {
+          close();
+          return run(() => exportMeetingContent('summaries', meetingId!, meetingTitle));
+        }}>AI 总结</button>
+      </div>}
+    </Flyout>
     <IconButton className="ft-notes-tool" label="打开记录目录" glyph=""
       disabled={!directory} onClick={() => directory && run(() => open_directory({ path: directory }))} />
     {recording && <IconButton className="ft-notes-tool" label="在文件夹中显示录音" glyph=""
@@ -129,13 +185,13 @@ export interface SummaryActionsProps extends MeetingActionProps { summaryBusy: b
 
 export async function requestSummary(onSummaryState: SummaryActionsProps['onSummaryState'],
   request = () => backend_call('summary.request')) {
-  if (await request() === false) onSummaryState('暂无未总结的新内容');
+  if (await request() === false) onSummaryState('暂无新增发言');
 }
 
 export function SummaryActions({ meeting, connected, busy, summaryBusy, onSummaryState }: SummaryActionsProps) {
   return <>
     <button type="button" className="ui-button ft-notes-summary-action" aria-label="立即总结"
-      title="立即总结尚未总结的新内容" disabled={!connected || busy || summaryBusy || !meeting?.entries.length}
+      title="总结新增发言" disabled={!connected || busy || summaryBusy || !meeting?.entries.length}
       onClick={() => run(() => requestSummary(onSummaryState, () => backend_call('summary.request', { meeting_id: meeting?.metadata.id })))}>
       <i className="ui-glyph" aria-hidden="true">{summaryBusy ? '' : ''}</i>{summaryBusy ? '总结中…' : '立即总结'}
     </button>

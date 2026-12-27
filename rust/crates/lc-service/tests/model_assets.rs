@@ -222,10 +222,11 @@ fn test_download_resume_validates_response_and_never_replaces_good_target() {
     ] {
         let scratch = Scratch::new();
         let target = scratch.path().join("模型.gguf");
-        let partial = target.with_extension("gguf.download");
-        let invalid = target.with_extension("gguf.invalid");
-        fs::write(&target, b"preserved previous model").unwrap();
-        fs::write(&partial, &payload[..100]).unwrap();
+        let legacy = target.with_extension("gguf.download");
+        let partial = scratch.path().join(".lc-downloads/模型.gguf.download");
+        let invalid = partial.with_extension("invalid");
+
+        fs::write(&legacy, &payload[..100]).unwrap();
         let expected = payload.clone();
         let requests = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&requests);
@@ -286,7 +287,7 @@ fn test_download_resume_validates_response_and_never_replaces_good_target() {
             }
             _ => {
                 assert!(call().is_err(), "{mode}");
-                assert_eq!(fs::read(&target).unwrap(), b"preserved previous model");
+                assert!(!target.exists());
                 if mode == "corrupt" {
                     assert_eq!(fs::metadata(invalid).unwrap().len(), total as u64);
                     assert!(!partial.exists());
@@ -295,6 +296,7 @@ fn test_download_resume_validates_response_and_never_replaces_good_target() {
                 }
             }
         }
+        assert_eq!(fs::read(legacy).unwrap(), payload[..100]);
         assert_eq!(*requests.lock().unwrap(), ["bytes=100-"]);
     }
 }
@@ -321,8 +323,8 @@ fn winhttp_cancellation_resumes_206_and_never_waits_for_error_body() {
     let base = format!("http://{}", listener.local_addr().unwrap());
     let scratch = Scratch::new();
     let destination = scratch.path().join("model.gguf");
-    let partial = destination.with_extension("gguf.download");
-    fs::write(&partial, b"ab").unwrap();
+    let partial = scratch.path().join(".lc-downloads/model.gguf.download");
+    fs::write(destination.with_extension("gguf.download"), b"ab").unwrap();
     let mut expected = b"ab".to_vec();
     expected.extend(std::iter::repeat_n(b'x', BLOCK));
     expected.extend_from_slice(b"end");
@@ -448,7 +450,10 @@ fn winhttp_cancellation_resumes_206_and_never_waits_for_error_body() {
         let retry = WinHttpClient.cancellation_scope();
         let download = AssetDownload::new(&WinHttpClient, &*retry, &|_| {});
         let attempt = || download_verified(&url, &destination, TOTAL as u64, &download, &validate);
-        assert_eq!(attempt().unwrap_err().message, "不支持的下载响应");
+        let failure = attempt().unwrap_err();
+        assert_eq!(failure.code, "download_http");
+        assert!(failure.message.contains("HTTP 500"));
+        assert!(!failure.message.contains("fixture-provider-body"));
         assert_eq!(fs::read(&partial).unwrap(), expected[..BLOCK + 2]);
         assert_eq!(attempt().unwrap(), destination);
         assert_eq!(fs::read(&destination).unwrap(), expected);
@@ -482,7 +487,7 @@ fn test_cancel_callback_preserves_partial_then_resumes_without_publishing() {
     let scratch = Scratch::new();
     let target = scratch.path().join("resume.gguf");
     let total = 1024 * 1024;
-    fs::write(&target, b"existing").unwrap();
+
     let offsets = Arc::new(Mutex::new(Vec::new()));
     let seen = Arc::clone(&offsets);
     let http = FakeHttp::new(move |request, _| {
@@ -518,9 +523,9 @@ fn test_cancel_callback_preserves_partial_then_resumes_without_publishing() {
     )
     .unwrap_err();
     assert_eq!(error.code, "cancelled");
-    assert_eq!(fs::read(&target).unwrap(), b"existing");
+    assert!(!target.exists());
     assert_eq!(
-        fs::metadata(target.with_extension("gguf.download"))
+        fs::metadata(scratch.path().join(".lc-downloads/resume.gguf.download"))
             .unwrap()
             .len(),
         256 * 1024
@@ -549,7 +554,7 @@ fn test_endpoint_download_size_schema_failure_and_retry() {
     let path = root.join("endpoint/fixture.onnx");
     let temporary = path.with_extension("download");
     fs::create_dir(path.parent().unwrap()).unwrap();
-    fs::write(&path, b"previous-incomplete").unwrap();
+    fs::write(&temporary, b"unrelated").unwrap();
     let payload = b"synthetic-model-fixture".repeat(100);
     let bytes = payload.clone();
     let http = FakeHttp::new(move |_, _| Ok(response(200, None, bytes.clone())));
@@ -566,15 +571,28 @@ fn test_endpoint_download_size_schema_failure_and_retry() {
     let observer = |progress| updates.lock().unwrap().push(progress);
     let download = AssetDownload::new(&http, scope.as_ref(), &observer);
     let validate = |candidate: &Path| fs::read(candidate).is_ok_and(|bytes| bytes == payload);
+    let existing = root.join("endpoint/other.onnx");
+    fs::write(&existing, b"previous-incomplete").unwrap();
+    let other = EndpointAsset {
+        filename: "other.onnx",
+        ..asset
+    };
+    assert!(
+        download_endpoint_asset(&other, root, &download, &validate)
+            .unwrap_err()
+            .message
+            .contains("同名")
+    );
+    assert_eq!(fs::read(existing).unwrap(), b"previous-incomplete");
     for size in [asset.size - 1, asset.size + 1] {
         let bad = EndpointAsset { size, ..asset };
         assert!(download_endpoint_asset(&bad, root, &download, &validate).is_err());
-        assert!(!temporary.exists());
-        assert_eq!(fs::read(&path).unwrap(), b"previous-incomplete");
+        assert_eq!(fs::read(&temporary).unwrap(), b"unrelated");
+        assert!(!path.exists());
     }
     assert!(download_endpoint_asset(&asset, root, &download, &|_| false).is_err());
-    assert!(!temporary.exists());
-    assert_eq!(fs::read(&path).unwrap(), b"previous-incomplete");
+    assert_eq!(fs::read(&temporary).unwrap(), b"unrelated");
+    assert!(!path.exists());
 
     assert_eq!(
         download_endpoint_asset(&asset, root, &download, &validate).unwrap(),
@@ -601,7 +619,7 @@ fn test_endpoint_download_size_schema_failure_and_retry() {
             .message
             .contains("跳过")
     );
-    assert!(!temporary.exists());
+    assert_eq!(fs::read(&temporary).unwrap(), b"unrelated");
 }
 
 #[test]
@@ -734,4 +752,64 @@ fn native_manifest_checks_only_allowlisted_file_names_and_lengths() {
         validate_native_manifest(root).unwrap_err().code,
         "native_library_invalid"
     );
+}
+
+#[test]
+fn shared_resume_is_exclusive_and_destination_is_never_clobbered() {
+    let root = Scratch::new();
+    let path = root.path().join("fixture.gguf");
+    let partial = path.with_extension("gguf.download");
+    fs::write(&partial, b"ab").unwrap();
+    let second_path = path.clone();
+    let first = FakeHttp::new(move |_, _| {
+        let other = no_requests();
+        let scope = other.cancellation_scope();
+        let download = AssetDownload::new(&other, scope.as_ref(), &|_| {});
+        assert!(
+            download_verified("fake", &second_path, 4, &download, &|_| true)
+                .unwrap_err()
+                .message
+                .contains("实例")
+        );
+        Ok(response(206, Some("bytes 2-3/4".into()), b"cd".to_vec()))
+    });
+    let scope = first.cancellation_scope();
+    let download = AssetDownload::new(&first, scope.as_ref(), &|_| {});
+    download_verified("fake", &path, 4, &download, &|_| true).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"abcd");
+    assert_eq!(fs::read(&partial).unwrap(), b"ab");
+    assert!(
+        download_verified("fake", &path, 4, &download, &|_| false)
+            .unwrap_err()
+            .message
+            .contains("同名")
+    );
+    assert_eq!(fs::read(&path).unwrap(), b"abcd");
+}
+
+#[test]
+fn independent_settings_writers_do_not_reuse_existing_temp() {
+    let root = Scratch::new();
+    let path = root.path().join("data/model-settings.json");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path.with_extension("tmp"), "unrelated").unwrap();
+    let a = model_manager(root.path());
+    let b = model_manager(root.path());
+    std::thread::scope(|scope| {
+        for (manager, device) in [(&a, "Vulkan1"), (&b, "cpu")] {
+            scope.spawn(move || {
+                manager
+                    .configure(ModelSettings {
+                        device: device.into(),
+                        ..ModelSettings::default()
+                    })
+                    .unwrap()
+            });
+        }
+    });
+    assert!(matches!(
+        model_manager(root.path()).settings().device.as_str(),
+        "Vulkan1" | "cpu"
+    ));
+    assert_eq!(fs::read(path.with_extension("tmp")).unwrap(), b"unrelated");
 }

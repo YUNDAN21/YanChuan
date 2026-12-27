@@ -156,3 +156,12 @@ fn connectors_and_abbreviations_match_python_ignorecase() {
 fn count(value: &str) -> f64 {
     value.chars().count() as f64
 }
+
+#[test]
+fn multidot_abbreviations_keep_internal_periods() {
+    for text in ["Use e.g. fruit, i.e. apples.", "Try E.G. apples.", "Example i.e."] {
+        let cues = SubtitleSplitter::default().split(text, None, None).unwrap();
+        assert_eq!(cues.len(), 1);
+        assert_eq!(cues[0].text, text);
+    }
+}

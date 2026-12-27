@@ -6,6 +6,37 @@ use lc_service::{
 };
 use serde_json::{Map, Value, json};
 
+#[test]
+fn speaker_routes_preserve_request_and_operation() {
+    struct VoiceRoutes;
+    impl ServiceFacade for VoiceRoutes {
+        fn redact(&self,text:&str)->String { text.to_owned() }
+        fn voice_action(&self, method: &str, params: &Map<String, Value>) -> Result<Value> {
+            Ok(json!([method, params]))
+        }
+    }
+    let router = Router::new(&VoiceRoutes);
+    let args = json!({"meeting_id":"meeting-a","generation":17,"revision":2});
+    for method in [
+        "speakers.correct",
+        "speakers.analyze",
+        "speakers.cancel",
+        "voiceprints.list",
+        "voiceprints.clip",
+        "voiceprints.configure",
+        "voiceprints.download",
+        "voiceprints.enroll",
+        "voiceprints.undo",
+        "voiceprints.rename",
+        "voiceprints.forget",
+    ] {
+        assert_eq!(
+            router.dispatch(method, args.as_object().unwrap()).unwrap(),
+            json!([method, args])
+        );
+    }
+}
+
 struct Routes;
 
 impl ServiceFacade for Routes {
@@ -602,4 +633,282 @@ fn reserved_routes_keep_raw_arguments_and_facade_preflight_errors() {
             "{method}",
         );
     }
+}
+
+#[test]
+fn vocabulary_wire_format_keeps_single_words_and_explicit_pairs_separate() {
+    use lc_meetings::store::TextCorrection;
+    use lc_service::lexicon::Lexicon;
+
+    #[derive(Default)]
+    struct Local(std::sync::Mutex<Lexicon>);
+    impl ServiceFacade for Local {
+        fn redact(&self, message: &str) -> String {
+            message.into()
+        }
+        fn save_lexicon(&self, value: Lexicon) -> Result<()> {
+            *self.0.lock().unwrap() = value;
+            Ok(())
+        }
+        fn lexicon(&self) -> Result<Lexicon> {
+            Ok(self.0.lock().unwrap().clone())
+        }
+        fn corrections(&self, id: Option<&str>) -> Result<Vec<TextCorrection>> {
+            let Some(id) = id else {
+                return Ok(vec![]);
+            };
+            assert_eq!(id, "fixture");
+            Ok(vec![TextCorrection {
+                unprompted: None, suggestion: None,
+                start_seconds: 0.5,
+                original: "延川字幕".into(),
+                text: "言川字幕".into(),
+            }])
+        }
+    }
+    let service = Local::default();
+    let router = Router::new(&service);
+    let call = |method: &str, params: Value| router.dispatch(method, params.as_object().unwrap());
+    let mut lexicon = json!({"enabled":true, "hints":true,
+        "entries":[{"standard":"灵枢"},{"alias":"延川字幕","standard":"言川字幕"}]});
+    for guarded in [false, true] {
+        if guarded {
+            lexicon["guarded"] = Value::Bool(true);
+        }
+        assert_eq!(
+            call("lexicon.save", json!({"lexicon":lexicon})).unwrap(),
+            true
+        );
+        let mut expected = lexicon.clone();
+        expected["entries"][0]["alias"] = json!("");
+        assert_eq!(call("lexicon.get", json!({})).unwrap(), expected);
+        for invalid in [
+            json!({"standard":"示例保密词","extra":true}),
+            json!({"standard":["示例保密词"]}),
+        ] {
+            let bad = json!({"lexicon":{"enabled":true,"hints":true,"entries":[invalid]}});
+            let error = call("lexicon.save", bad).unwrap_err();
+            assert_eq!(error.message, "词库格式无效。");
+            assert_eq!(call("lexicon.get", json!({})).unwrap(), expected);
+        }
+    }
+    assert_eq!(call("lexicon.review", json!({})).unwrap(), json!([]));
+    assert_eq!(
+        call("lexicon.review", json!({"meeting_id":"fixture"})).unwrap(),
+        json!([{"start_seconds":0.5,"original":"延川字幕","text":"言川字幕"}])
+    );
+    assert!(call("lexicon.review", json!({"meeting_id":false})).is_err());
+}
+
+#[test]
+fn omitted_anonymous_and_named_speaker_settings_round_trip() {
+    use lc_meetings::store::{SpeakerEdit, Speakers};
+    struct Local;
+    impl ServiceFacade for Local {
+        fn redact(&self, message: &str) -> String {
+            message.into()
+        }
+        fn start(&self, request: StartSession) -> Result<StartedSession> {
+            Ok(StartedSession {
+                session_id: request
+                    .participants
+                    .map(|names| names.join(","))
+                    .unwrap_or_else(|| "off".into()),
+            })
+        }
+        fn update_speakers(&self, meeting_id: &str, settings: SpeakerEdit) -> Result<Speakers> {
+            assert_eq!(meeting_id, "fixture");
+            assert_eq!(settings.bindings.get(&33).unwrap(), "测试乙");
+            assert_eq!(settings.overrides.get(&4), Some(&33));
+            Ok(Speakers {
+                undo_group_entry: None,
+                continuations: Default::default(),
+                settings,
+                turns: [(4, 1)].into(),
+                labels: Default::default(),
+                sources: Default::default(),
+            })
+        }
+    }
+    let router = Router::new(&Local);
+    for (params, expected) in [
+        (json!({}), "off"),
+        (json!({"participants":[]}), ""),
+        (json!({"participants":["测试甲","测试乙"]}), "测试甲,测试乙"),
+    ] {
+        let result = router
+            .dispatch("session.start", params.as_object().unwrap())
+            .unwrap();
+        assert_eq!(result["session_id"], expected);
+    }
+    let settings = json!({"revision":2,"participants":["测试甲","测试乙"],"bindings":{"33":"测试乙"},"overrides":{"4":33}});
+    let params = json!({"meeting_id":"fixture","settings":settings});
+    assert_eq!(
+        router
+            .dispatch("speakers.update", params.as_object().unwrap())
+            .unwrap(),
+        json!({"settings":settings,"turns":{"4":1}})
+    );
+    for (method, params) in [
+        ("session.start", json!({"participants":"示例姓名"})),
+        (
+            "speakers.update",
+            json!({"meeting_id":"fixture","settings":{"revision":"示例姓名"}}),
+        ),
+    ] {
+        let error = router
+            .dispatch(method, params.as_object().unwrap())
+            .unwrap_err();
+        assert!(!error.message.contains("示例姓名"));
+    }
+}
+
+#[test]
+fn subject_settings_roundtrip_is_explicit_and_errors_do_not_echo_contents() {
+    use lc_service::lexicon::LexiconBook;
+    struct Books(std::sync::Mutex<LexiconBook>);
+    impl ServiceFacade for Books {
+        fn redact(&self, s: &str) -> String {
+            s.into()
+        }
+        fn lexicon_book(&self) -> Result<LexiconBook> {
+            Ok(self.0.lock().unwrap().clone())
+        }
+        fn save_lexicon_book(&self, mut book: LexiconBook) -> Result<LexiconBook> {
+            book.revision += 1;
+            *self.0.lock().unwrap() = book.clone();
+            Ok(book)
+        }
+    }
+    let mut book = json!({"revision":0,"universal":{"enabled":true,"hints":true,"entries":[]},"groups":[],"active_group":null});
+    let books = Books(std::sync::Mutex::new(
+        serde_json::from_value(book.clone()).unwrap(),
+    ));
+    let router = Router::new(&books);
+    let call = |op: &str, params: Value| router.dispatch(op, params.as_object().unwrap());
+    assert_eq!(call("lexicon.book", json!({})).unwrap(), book);
+    book["groups"] = json!([{"name":"模拟专题","entries":[{"standard":"目标词","alias":""}]}]);
+    book["active_group"] = json!("模拟专题");
+    let saved = call("lexicon.saveBook", json!({"book":book})).unwrap();
+    book["revision"] = json!(1);
+    assert_eq!(saved, book);
+    book["groups"][0]["sensitive"] = json!("模拟私有词");
+    let err = call("lexicon.saveBook", json!({"book":book})).unwrap_err();
+    assert!(!err.message.contains("模拟"));
+    assert_eq!(call("lexicon.book", json!({})).unwrap(), saved);
+}
+
+#[test]
+fn manual_transcript_calls_are_strict_and_do_not_echo_bad_inputs() {
+    use lc_meetings::store::{EditAction, EditedText, TextEdit, TextReview};
+    struct Handler;
+    impl ServiceFacade for Handler {
+        fn redact(&self, message: &str) -> String {
+            message.into()
+        }
+        fn review_text(&self, id: &str, entry_id: i64) -> Result<TextReview> {
+            assert_eq!((id, entry_id), ("current", 2));
+            Ok(TextReview {
+                unprompted: None, suggestion: None,
+                entry_id,
+                automatic: "自动".into(),
+                original: "原文".into(),
+                current: "当前".into(),
+                state: Default::default(),
+            })
+        }
+        fn edit_text(&self, id: &str, edit: TextEdit) -> Result<EditedText> {
+            assert_eq!(id, "current");
+            assert_eq!(edit.entry_id, 2);
+            let text = match edit.action {
+                EditAction::Replace { replacement, .. } => replacement,
+                EditAction::Undo {} => "自动".into(),
+            };
+            Ok(EditedText {
+                entry: lc_meetings::TranscriptEntry {
+                    id: 2,
+                    source_key: "file:2".into(),
+                    start_seconds: 0.,
+                    end_seconds: 1.,
+                    text,
+                },
+                state: Default::default(),
+            })
+        }
+    }
+    let router = Router::new(&Handler);
+    let call = |op: &str, params: Value| router.dispatch(op, params.as_object().unwrap());
+    assert_eq!(
+        call(
+            "transcript.review",
+            json!({"meeting_id":"current","entry_id":2})
+        )
+        .unwrap()["automatic"],
+        "自动"
+    );
+    for value in [json!(false), json!(-1), json!(2.5), json!("2")] {
+        assert!(
+            call(
+                "transcript.review",
+                json!({"meeting_id":"current","entry_id":value})
+            )
+            .is_err()
+        );
+    }
+    let apply = |action: Value| {
+        call(
+            "transcript.edit",
+            json!({"meeting_id":"current","edit":{"entry_id":2,"revision":0,"action":action}}),
+        )
+    };
+    assert_eq!(apply(json!({"kind":"replace","start_utf16":0,"end_utf16":1,"expected":"错","replacement":"正"})).unwrap()["entry"]["text"],"正");
+    assert_eq!(
+        apply(json!({"kind":"undo"})).unwrap()["entry"]["text"],
+        "自动"
+    );
+    for bad in [
+        json!({"kind":"undo","extra":"保密测试"}),
+        json!({"kind":"replace","expected":"保密测试"}),
+    ] {
+        let err = apply(bad).unwrap_err();
+        assert!(!err.message.contains("保密"));
+    }
+}
+
+#[test]
+fn cancel_download_requires_the_original_target_and_generation() {
+    struct Downloads;
+    impl ServiceFacade for Downloads {
+        fn redact(&self, text: &str) -> String {
+            text.to_owned()
+        }
+        fn cancel_download(&self, target: &str, generation: u64) -> Result<()> {
+            assert_eq!((target, generation), ("speakers", 17));
+            Ok(())
+        }
+    }
+    let router = Router::new(&Downloads);
+    for invalid in [
+        json!({}),
+        json!({"target":"speakers"}),
+        json!({"generation":17}),
+        json!({"target":null,"generation":null}),
+        json!({"target":"speakers","generation":-1}),
+    ] {
+        assert!(
+            router
+                .dispatch("models.cancel", invalid.as_object().unwrap())
+                .is_err()
+        );
+    }
+    assert!(
+        router
+            .dispatch(
+                "models.cancel",
+                json!({"target":"speakers","generation":17})
+                    .as_object()
+                    .unwrap()
+            )
+            .is_ok()
+    );
 }

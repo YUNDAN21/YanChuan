@@ -162,6 +162,52 @@ def test_stop_signal_freezes_duration_and_rejects_late_callbacks(devices):
     assert all(s.closed for s in devices.streams)
 
 
+@pytest.mark.parametrize("delay", [4.5, 100.0])
+def test_switch_cannot_extend_archive_after_stop(devices, tmp_path, delay):
+    spool = PcmSpool(tmp_path)
+    capture = WasapiRecording("system", None, None, None, archive=spool)
+    capture.start()
+    devices.block_kind = "microphone"
+    change = capture.set_source("both")
+    assert devices.opening.wait(3)
+    try:
+        devices.clock = 100.5
+        devices.latest("system").emit(0.25, 0.5)
+        capture.request_stop()
+        devices.clock += delay
+    finally:
+        devices.release.set()
+    try:
+        capture.stop()
+        with pytest.raises(ASRError, match="结束"):
+            change.result(1)
+        assert capture.duration == spool.duration == 0.5
+        np.testing.assert_allclose(spool.samples(0, 0.5), 0.25, atol=1e-4)
+    finally:
+        spool.close()
+
+
+def test_stop_error_still_drains_other_input_and_persists_tail(devices, tmp_path):
+    spool = PcmSpool(tmp_path)
+    capture = WasapiRecording("both", None, None, None, archive=spool)
+    capture.start()
+    devices.clock = 100.1
+    devices.latest("system").emit(0.25)
+
+    def failed_stop():
+        raise OSError("stop failed")
+
+    devices.latest("microphone").stop_stream = failed_stop
+    try:
+        with pytest.raises(ASRError, match="stop failed"):
+            capture.stop()
+        assert devices.latest("system").stopped
+        assert all(s.closed for s in devices.streams)
+        assert spool.duration == pytest.approx(0.1)
+    finally:
+        spool.close()
+
+
 def test_stopped_recording_releases_ownership_but_stays_readable_until_close(devices):
     capture = WasapiRecording("system", None, None, None)
     capture.start()
@@ -342,3 +388,71 @@ def test_recording_tee_receives_same_mixed_timeline_across_source_switch(devices
         np.testing.assert_allclose(saved[3200:], 0.4, atol=1e-4)
     finally:
         capture.close()
+
+
+def test_stop_timeout_leaves_recording_open_for_delayed_tail(devices, monkeypatch):
+    from livecaptions_audio.recording import RecordingBacklog
+    from livecaptions_audio.session import SessionRunner
+
+    events = []
+    spool = SimpleNamespace(append=lambda _: None, finish=lambda: None,
+                            close=lambda: events.append("close"))
+    writer = SimpleNamespace(append_pcm=lambda pcm: events.append(len(pcm)),
+                             finish=lambda: events.append("finish"))
+    capture = WasapiRecording("system", None, None, None, backlog=RecordingBacklog(spool, writer))
+    stop = threading.Event()
+    cancelled = []
+    stream = SimpleNamespace(closed=False, cancel=lambda: cancelled.append(True))
+    runner = SessionRunner(
+        SimpleNamespace(prepare=lambda: None, create_stream=lambda **kw: stream),
+        lambda: None,
+        lambda: capture,
+    )
+
+    def on_state(state):
+        if state == "recording":
+            devices.block_kind = "microphone"
+            capture.set_source("both")
+            assert devices.opening.wait(3)
+            devices.clock += 0.1
+            devices.latest("system").emit(0.25)
+            stop.set()
+
+    monkeypatch.setattr(capture.done_event, "wait", lambda _: False)
+    try:
+        with pytest.raises(ASRError, match="结束超时"):
+            runner.run("auto", stop, threading.Event(), lambda _: None, on_state)
+        assert cancelled == [True]
+        assert not events and capture in wasapi._OWNERS
+        with pytest.raises(ASRError, match="仍在释放"):
+            WasapiRecording("system", None, None, None).start()
+    finally:
+        devices.release.set()
+        capture.thread.join(3)
+    assert events == [3200, "finish", "close", "finish"]
+    assert capture not in wasapi._OWNERS
+
+
+@pytest.mark.parametrize("failure", ["close", "terminate", "finish"])
+def test_cleanup_failure_releases_device_and_completes_waiters(devices, failure):
+    finished = []
+
+    def fail():
+        raise RuntimeError(failure)
+
+    archive = SimpleNamespace(finish=fail if failure == "finish" else lambda: finished.append(True))
+    capture = WasapiRecording("system", None, None, None, archive=archive)
+    capture.start()
+    if failure == "close":
+        devices.latest("system").close = fail
+    if failure == "terminate":
+        devices.terminate = fail
+    with pytest.raises(ASRError, match=failure):
+        capture.stop()
+    capture.thread.join(3)
+    assert capture.ready_event.is_set() and capture.done_event.is_set()
+    assert capture not in wasapi._OWNERS and (finished or failure == "finish")
+    fresh = WasapiRecording("system", None, None, None)
+    fresh.request_stop()
+    fresh.start()
+    fresh.stop()

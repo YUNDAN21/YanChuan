@@ -601,3 +601,46 @@ fn configure_resets_tick_and_validates_zero_interval() {
     assert!(worker.wait(Some(WAIT)));
     assert_eq!(cursor(&store), entry.id);
 }
+
+#[test]
+fn resume_while_draining_restarts_the_automatic_timer() {
+    let (_dir, store) = meeting();
+    let base = Instant::now();
+    let elapsed = Arc::new(AtomicU64::new(0));
+    let clock = elapsed.clone();
+    let first = append(&store, "a", "第一段内容");
+    let (send, calls) = mpsc::channel();
+    let (release, blocked) = mpsc::channel();
+    let blocked = std::sync::Mutex::new(blocked);
+    let (worker, _) = worker(
+        &store,
+        client("test", move |_, entries, _| {
+            send.send(ids(entries)).unwrap();
+            if entries[0].id == first.id {
+                blocked.lock().unwrap().recv_timeout(WAIT).unwrap();
+            }
+            Ok("阶段总结".into())
+        }),
+        SummaryWorkerOptions {
+            clock: Arc::new(move || base + Duration::from_secs(clock.load(Ordering::Acquire))),
+            ..manual()
+        },
+    );
+    worker.start().unwrap();
+    assert!(worker.request().unwrap());
+    assert_eq!(calls.recv_timeout(WAIT).unwrap(), [first.id]);
+    worker.close(true);
+    assert!(worker.resume_automatic(Duration::from_secs(60)).unwrap());
+    release.send(()).unwrap();
+    wait_for(|| cursor(&store) == first.id);
+    for n in 1..=2 {
+        let next = append(&store, &format!("after-{n}"), "继续转写");
+        elapsed.store(60 * n, Ordering::Release);
+        worker.tick().unwrap();
+        assert_eq!(calls.recv_timeout(WAIT).unwrap(), [next.id]);
+        wait_for(|| cursor(&store) == next.id);
+    }
+    worker.close(false);
+    assert!(worker.wait(Some(WAIT)));
+    assert!(!worker.resume_automatic(Duration::from_secs(60)).unwrap());
+}

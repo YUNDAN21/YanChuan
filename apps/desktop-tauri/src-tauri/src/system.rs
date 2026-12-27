@@ -360,6 +360,99 @@ fn dialog_result(file: Option<FilePath>) -> Result<Option<PathBuf>, String> {
 }
 
 #[tauri::command]
+pub async fn lexicon_export(
+    window: WebviewWindow,
+    text: String,
+    format: Option<String>,
+) -> Result<bool, String> {
+    require_main(window.label())?;
+    if text.is_empty() || text.len() > 1024 * 1024 {
+        return Err("词库为空或超出大小限制。".into());
+    }
+    let (extension, label, name) = match format.as_deref().unwrap_or("txt") {
+        "txt" => ("txt", "UTF-8 文本", "言川词库.txt"),
+        "tsv" => ("tsv", "UTF-8 制表符文本", "言川词库.tsv"),
+        "json" => ("json", "言川完整词库备份", "言川词库备份.json"),
+        _ => return Err("词库导出格式无效。".into()),
+    };
+    save_text_file(window, text, extension, label, name).await
+}
+
+#[tauri::command]
+pub async fn export_text(
+    window: WebviewWindow,
+    title: String,
+    text: String,
+    format: String,
+) -> Result<bool, String> {
+    require_main(window.label())?;
+    let (extension, label) = match format.as_str() {
+        "md" => ("md", "Markdown"),
+        "txt" => ("txt", "UTF-8 文本"),
+        _ => return Err("请选择 Markdown 或文本格式。".into()),
+    };
+    if text.trim().is_empty() {
+        return Err("暂无可导出的内容。".into());
+    }
+    let safe: String = title
+        .chars()
+        .take(80)
+        .map(|c| {
+            if c.is_control() || r#"<>:"/\|?*"#.contains(c) {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let title = safe.trim_matches([' ', '.']);
+    let name = if title.is_empty() {
+        "言川".to_owned()
+    } else {
+        format!("言川 - {title}")
+    };
+    save_text_file(
+        window,
+        text,
+        extension,
+        label,
+        &format!("{name}.{extension}"),
+    )
+    .await
+}
+
+async fn save_text_file(
+    window: WebviewWindow,
+    text: String,
+    extension: &str,
+    label: &str,
+    name: &str,
+) -> Result<bool, String> {
+    let (send, receive) = tokio::sync::oneshot::channel();
+    window
+        .dialog()
+        .file()
+        .set_parent(&window)
+        .add_filter(label, &[extension])
+        .set_file_name(name)
+        .save_file(move |file| {
+            let _ = send.send(dialog_result(file));
+        });
+    let Some(file) = receive.await.map_err(|error| error.to_string())?? else {
+        return Ok(false);
+    };
+    reject_network_path(&file)?;
+    if !file
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case(extension))
+    {
+        return Err(format!("请将文件保存为 .{extension} 文件。"));
+    }
+    fs::write(file, text).map_err(|_| "无法写入文件，请检查保存位置。".to_string())?;
+    Ok(true)
+}
+
+#[tauri::command]
 pub async fn recording_open(window: WebviewWindow) -> Result<Option<PathBuf>, String> {
     require_main(window.label())?;
     let (send, receive) = tokio::sync::oneshot::channel();

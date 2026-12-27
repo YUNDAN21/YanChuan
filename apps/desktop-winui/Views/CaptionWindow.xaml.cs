@@ -9,13 +9,13 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using Windows.Foundation;
 using Windows.Graphics;
-using Row = LiveCaptions.Desktop.ViewModels.CaptionRow;
 
 namespace LiveCaptions.Desktop.Views;
 
 public sealed partial class CaptionWindow : Window
 {
     private readonly DesktopViewModel model;
+    private readonly CaptionSessionControl capture;
     private readonly Func<(string? Microphone, string? System)> devices;
     private readonly CaptionHistoryRows historyRows = new();
     private ObservableCollection<CaptionDisplayRow> rows => historyRows.Rows;
@@ -36,7 +36,8 @@ public sealed partial class CaptionWindow : Window
 
     public CaptionWindow(DesktopViewModel model, Func<(string?, string?)> devices)
     {
-        this.model = model; this.devices = devices;
+        this.model = model;
+        capture = new(model); this.devices = devices;
         renderRequests = new(QueueFrame, RenderFrame);
         InitializeComponent();
         AppIcons.Apply(this);
@@ -72,9 +73,9 @@ public sealed partial class CaptionWindow : Window
             disposed = true; model.Changed -= Changed; historyRows.Invalidate();
             renderRequests.Dispose(); pendingFrame = null; CompositionTarget.Rendering -= RenderingFrame;
             hoverTimer.Stop(); surface.Dispose();
+            var stopping = capture.StopAsync();
             try { await model.WatchCaptionsAsync(false); } catch (Exception) { }
-            if (model.Active && model.Mode == "captions")
-                try { await model.Backend.CallAsync("session.stop"); } catch (Exception) { }
+            try { await stopping; } catch (Exception) { }
         };
     }
 
@@ -147,22 +148,30 @@ public sealed partial class CaptionWindow : Window
     {
         try
         {
-            if (model.Active) await model.Backend.CallAsync("session.stop");
+            if (model.Active) await capture.StopAsync();
             else
             {
                 var selected = devices();
-                await model.StartAsync("captions", "", (string)((ComboBoxItem)SourcePicker.SelectedItem).Tag,
+                StartButton.IsEnabled = false;
+                await capture.StartAsync((string)((ComboBoxItem)SourcePicker.SelectedItem).Tag,
                     (string)((ComboBoxItem)LanguagePicker.SelectedItem).Tag, selected.Microphone, selected.System);
             }
         }
-        catch (Exception error) { Status.Text = error.Message; }
+        catch (Exception error) { if (!disposed) Status.Text = error.Message; }
+        finally { if (!disposed) Changed("capture"); }
     }
 
     private void Changed(string kind)
     {
+        if (kind == "captions.cleared") kind = "captions.reset";
         if (kind is "captions.reset" or "snapshot" or "configuration") historyRows.Invalidate();
-        if (kind is "captions.reset" or "snapshot") splitCache.Clear();
-        StartButton.IsEnabled = model.Connected && (!model.Active || model.Mode == "captions");
+        if (kind == "finished") capture.Finished(model.SessionId);
+        if (kind is "captions.reset" or "snapshot")
+        {
+            splitCache.Clear();
+            Line1.Text = Line2.Text = "";
+        }
+        StartButton.IsEnabled = !capture.Starting && model.Connected && (!model.Active || model.Mode == "captions");
         var running = model.Active && model.Mode == "captions";
         StartIcon.Glyph = running ? "\uE71A" : "\uE768";
         IconActions.Describe(StartButton, running ? "停止字幕" : "开始字幕");
@@ -237,10 +246,8 @@ public sealed partial class CaptionWindow : Window
                 }
                 else
                 {
-                    var output = new List<Row>();
-                    foreach (var entry in CaptionHistoryRows.Tail(model.Captions, model.Pending))
-                        CaptionHistoryRows.Append(output, entry, await SplitAsync(entry));
-                    if (disposed) return;
+                    var output = await historyRows.CompactAsync(model.Captions, model.Pending, SplitAsync);
+                    if (disposed || output is null || expanded || !model.Connected) return;
                     var tail = output.TakeLast(2).Select(row => row.Text).ToList();
                     Line1.Text = tail.Count > 1 ? tail[0] : "";
                     Line2.Text = tail.Count > 0 ? tail[^1] : "字幕将在这里显示";

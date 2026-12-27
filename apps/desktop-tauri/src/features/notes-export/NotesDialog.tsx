@@ -4,20 +4,21 @@ import { Flyout } from '../../ui/Flyout';
 import { IconButton } from '../../ui/IconButton';
 import { InfoBar } from '../../ui/InfoBar';
 import { Modal } from '../../ui/Modal';
-import { Notebook, notesError, type NoteDraft, type NotebookTarget } from './notebook';
+import { copyNoteContent, exportNoteMarkdown, Notebook, notesError, type NoteDraft, type NotebookTarget } from './notebook';
+import { deleteGroupWarning, deleteNoteWarning, isNoteDirty, isSaveShortcut } from './noteDialogState';
 
 const emptyDraft: NoteDraft = { title: '', content: '' };
-const saveHint = '修改在切换笔记、关闭或退出时保存';
+const saveHint = '按 Ctrl+S 立即保存，切换笔记、关闭窗口或退出时也会自动保存';
 const Markdown = lazy(() => import('../../Markdown').then(module => ({ default: module.Markdown })));
 
-function DeleteAction({ label, warning, disabled, confirm }: {
-  label: string; warning: string; disabled: boolean; confirm: () => void;
+function DeleteAction({ label, confirmLabel, warning, disabled, confirm }: {
+  label: string; confirmLabel: string; warning: string; disabled: boolean; confirm: () => void;
 }) {
   return <Flyout label={label} disabled={disabled} className="ft-notes-delete"
-    trigger={<i className="ui-glyph" aria-hidden="true"></i>}>
+    trigger={<i className="ui-glyph" aria-hidden="true">&#xE74D;</i>}>
     {close => <>
       <p>{warning}</p>
-      <button type="button" className="ui-button" onClick={() => { close(); confirm(); }}>确认删除</button>
+      <button type="button" className="ui-button danger" onClick={() => { close(); confirm(); }}>{confirmLabel}</button>
     </>}
   </Flyout>;
 }
@@ -28,11 +29,17 @@ export function NotesDialog({ target, onClose, reconnect }: { target: NotebookTa
   const [groupTitle, setGroupTitle] = useState('');
   const [preview, setPreview] = useState(false);
   const [busy, setBusy] = useState(true);
+  const [transferring, setTransferring] = useState(false);
   const [error, setError] = useState('');
   const [saved, setSaved] = useState(false);
+  const body = useRef<HTMLDivElement>(null);
   const latest = useRef({ draft: emptyDraft, groupTitle: '' });
   const operation = useRef<Promise<void> | null>(null);
   const loading = useRef<Promise<void> | null>(null);
+  const initialized = useRef(false);
+  const switching = useRef(false);
+  const mounted = useRef(true);
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
 
   function displayCurrent() {
     const value = { draft: notebook.note ?? emptyDraft, groupTitle: notebook.group?.title ?? '' };
@@ -42,6 +49,7 @@ export function NotesDialog({ target, onClose, reconnect }: { target: NotebookTa
   }
 
   function edit(change: Partial<typeof latest.current>) {
+    if (switching.current) return;
     latest.current = { ...latest.current, ...change };
     setDraft(latest.current.draft);
     setGroupTitle(latest.current.groupTitle);
@@ -49,12 +57,14 @@ export function NotesDialog({ target, onClose, reconnect }: { target: NotebookTa
   }
 
   useEffect(() => {
+    if (initialized.current) return;
     let cancelled = false;
     loading.current ??= notebook.load(target);
     // An exit during an initial read must wait for the editor to adopt the
     // loaded values, not submit its empty initial draft.
     operation.current = loading.current.finally(() => {
       if (cancelled) return;
+      initialized.current = true;
       displayCurrent();
       operation.current = null;
       setBusy(false);
@@ -68,10 +78,8 @@ export function NotesDialog({ target, onClose, reconnect }: { target: NotebookTa
   async function save() {
     const value = latest.current;
     await notebook.save(value.draft);
-    if (notebook.group && value.groupTitle !== notebook.group.title) {
-      await notebook.renameGroup(value.groupTitle);
-    }
-    if (latest.current !== value) throw new Error('保存期间笔记有新修改，请再次保存。');
+    await notebook.renameGroup(value.groupTitle);
+    if (latest.current !== value) throw new Error('笔记有新的修改，请再次保存。');
   }
 
   useLayoutEffect(() => registerExitSave(async () => {
@@ -91,10 +99,16 @@ export function NotesDialog({ target, onClose, reconnect }: { target: NotebookTa
     }
   }), [notebook]);
 
-  async function execute(action: () => Promise<void>, closing = false) {
+  async function execute(action: () => Promise<void>, options: { closing?: boolean; mutatesSelection?: boolean } = {}) {
+    const { closing = false, mutatesSelection = false } = options;
     if (operation.current) return;
     const submitted = latest.current;
     const previousId = notebook.note?.id;
+    const active = !closing && !mutatesSelection && document.activeElement instanceof HTMLElement &&
+      body.current?.contains(document.activeElement) ? document.activeElement : null;
+    const selection = active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement
+      ? { start: active.selectionStart, end: active.selectionEnd } : null;
+    switching.current = closing || mutatesSelection;
     setBusy(true);
     setError('');
     try {
@@ -108,27 +122,81 @@ export function NotesDialog({ target, onClose, reconnect }: { target: NotebookTa
       if (latest.current === submitted && notebook.note?.id !== previousId) displayCurrent();
       setError(notesError(error));
     } finally {
+      switching.current = false;
       operation.current = null;
       setBusy(false);
+      if (active && active.isConnected) {
+        requestAnimationFrame(() => {
+          if (!active.isConnected || active.matches(':disabled')) return;
+          active.focus();
+          if (selection && (active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement) &&
+            selection.start !== null && selection.end !== null) {
+            try { active.setSelectionRange(selection.start, selection.end); } catch {}
+          }
+        });
+      }
     }
   }
 
-  const close = () => void execute(save, true);
-  const saveThen = (action: () => Promise<void>) => void execute(async () => { await save(); await action(); });
+  const close = () => void execute(save, { closing: true });
+  const saveThen = (action: () => Promise<void>, after?: () => void) => void execute(async () => {
+    await save();
+    await action();
+    after?.();
+  }, { mutatesSelection: true });
+
+  async function runTransfer(task: () => Promise<unknown>) {
+    if (busy || transferring) return;
+    setTransferring(true);
+    setError('');
+    try {
+      await task();
+    } catch (err) {
+      if (mounted.current) setError(notesError(err));
+    } finally {
+      if (mounted.current) setTransferring(false);
+    }
+  }
+
+  const saveShortcut = useRef<() => void>(() => {});
+  saveShortcut.current = () => {
+    if (!busy && (notebook.note || notebook.group)) void execute(save);
+  };
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (!isSaveShortcut(event)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      saveShortcut.current();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
   const noGroup = busy || !notebook.group;
   const noNote = busy || !notebook.note;
+  const dirty = isNoteDirty(notebook.note, notebook.group, draft, groupTitle);
 
-  return <Modal title="笔记" className="ft-notes-dialog" onClose={close}
+  return <Modal title="笔记" className="ft-notes-dialog" busy={busy} backdropClose={false} onClose={close}
     footer={<>
       {reconnect && <button type="button" className="ui-button" disabled={busy}
-        onClick={() => void reconnect().catch(error => setError(notesError(error)))}>重新连接后端</button>}
-      <button type="button" className="ui-button" disabled={busy} onClick={close}>关闭</button>
+        onClick={() => void reconnect().catch(error => setError(notesError(error)))}>重新连接</button>}
+      <button type="button" className="ui-button" data-modal-close disabled={busy} onClick={close}>关闭</button>
     </>}>
-    <div className="ft-notes-dialog-body" aria-busy={busy}>
+    <div ref={body} className="ft-notes-dialog-body" aria-busy={busy}>
       <div className="ft-notes-dialog-columns">
         <div className="ft-notes-dialog-groups">
-          <label>笔记分组
-            <select className="ui-select" value={notebook.group?.id ?? ''} disabled={busy || !notebook.groups.length}
+          <section className="ft-notes-section" aria-label="分组">
+            <div className="ft-notes-section-head">
+              <span className="ft-notes-section-title">分组</span>
+              <div className="ft-notes-dialog-actions">
+                <IconButton label="新建分组" glyph="&#xE710;" disabled={busy} onClick={() => saveThen(() => notebook.createGroup())} />
+                <DeleteAction label="删除分组" confirmLabel="确认删除分组"
+                  warning={deleteGroupWarning(notebook.group?.title)}
+                  disabled={noGroup} confirm={() => void execute(() => notebook.deleteGroup(), { mutatesSelection: true })} />
+              </div>
+            </div>
+            <select className="ui-select" aria-label="笔记分组" value={notebook.group?.id ?? ''} disabled={busy || !notebook.groups.length}
               onChange={event => {
                 const id = event.currentTarget.value;
                 saveThen(() => notebook.switchGroup(id));
@@ -136,38 +204,62 @@ export function NotesDialog({ target, onClose, reconnect }: { target: NotebookTa
               {!notebook.group && <option value="" disabled>选择分组</option>}
               {notebook.groups.map(group => <option key={group.id} value={group.id}>{group.title}</option>)}
             </select>
-          </label>
-          <input className="ui-input" aria-label="分组名称" placeholder="分组名称" value={groupTitle}
-            disabled={noGroup} onChange={event => edit({ groupTitle: event.currentTarget.value })} />
-          <div className="ft-notes-dialog-actions">
-            <IconButton label="新建分组" glyph="" disabled={busy} onClick={() => saveThen(() => notebook.createGroup())} />
-            <IconButton label="保存分组名称" glyph="" disabled={noGroup}
-              onClick={() => void execute(save)} />
-            <DeleteAction label="删除分组" warning="删除当前分组及其中全部笔记？会议原文和问答仍会保留。"
-              disabled={noGroup} confirm={() => void execute(() => notebook.deleteGroup())} />
-          </div>
-          <div className="ft-notes-dialog-actions">
-            <IconButton label="新建笔记" glyph="" disabled={busy} onClick={() => saveThen(() => notebook.createNote())} />
-            <DeleteAction label="删除笔记" warning="删除当前笔记？此操作无法撤销。"
-              disabled={noNote} confirm={() => void execute(() => notebook.deleteNote())} />
-          </div>
-          <ul className="ft-notes-dialog-list" aria-label="笔记列表">
-            {notebook.notes.map(note => <li key={note.id}>
-              <button type="button" className="ui-button ft-notes-tree-row" title={note.title}
-                aria-current={notebook.note?.id === note.id} disabled={busy} onClick={() => {
-                  if (notebook.note?.id !== note.id) saveThen(() => notebook.selectNote(note.id));
-                }}><span>{note.title}</span></button>
-            </li>)}
-          </ul>
+            <div className="ft-notes-group-rename">
+              <input className="ui-input" aria-label="分组名称" placeholder="分组名称" value={groupTitle}
+                disabled={noGroup} onChange={event => edit({ groupTitle: event.currentTarget.value })} />
+              <IconButton label="保存分组名称" glyph="&#xE74E;" disabled={noGroup} onClick={() => void execute(save)} />
+            </div>
+          </section>
+          <section className="ft-notes-section ft-notes-section-notes" aria-label="笔记">
+            <div className="ft-notes-section-head">
+              <span className="ft-notes-section-title">笔记</span>
+              <div className="ft-notes-dialog-actions">
+                <IconButton label="新建笔记" glyph="&#xE710;" disabled={busy}
+                  onClick={() => saveThen(() => notebook.createNote(), () => setPreview(false))} />
+                <DeleteAction label="删除笔记" confirmLabel="确认删除笔记"
+                  warning={deleteNoteWarning(notebook.note?.title)}
+                  disabled={noNote} confirm={() => void execute(async () => {
+                    await notebook.renameGroup(latest.current.groupTitle);
+                    await notebook.deleteNote();
+                  }, { mutatesSelection: true })} />
+              </div>
+            </div>
+            <ul className="ft-notes-dialog-list" aria-label="笔记列表">
+              {notebook.notes.map(note => <li key={note.id}>
+                <button type="button" className="ui-button ft-notes-tree-row" title={note.title}
+                  aria-current={notebook.note?.id === note.id} disabled={busy} onClick={() => {
+                    if (notebook.note?.id !== note.id) saveThen(() => notebook.selectNote(note.id));
+                  }}><span>{note.title}</span></button>
+              </li>)}
+            </ul>
+          </section>
         </div>
         <div className="ft-notes-dialog-editor">
           <input className="ui-input" aria-label="笔记标题" placeholder="笔记标题" value={draft.title}
             disabled={noNote} onChange={event => edit({ draft: { ...latest.current.draft, title: event.currentTarget.value } })} />
-          <div className="ft-notes-dialog-actions">
-            <button type="button" role="switch" aria-label="预览" aria-checked={preview}
-              className="ui-button ft-notes-preview-toggle" disabled={busy}
-              onClick={() => setPreview(!preview)}>{preview ? '预览' : '编辑'}</button>
-            <IconButton label="保存笔记" glyph="" disabled={noNote} onClick={() => void execute(save)} />
+          <div className="ft-notes-editor-bar">
+            <div className="ft-notes-segmented" role="group" aria-label="编辑或预览">
+              <button type="button" className="ui-button" aria-pressed={!preview} disabled={busy}
+                onClick={() => setPreview(false)}>编辑</button>
+              <button type="button" className="ui-button" aria-pressed={preview} disabled={busy}
+                onClick={() => setPreview(true)}>预览</button>
+            </div>
+            <div className="ft-notes-editor-actions">
+              <button type="button" className="ui-button ft-notes-action-btn"
+                disabled={noNote || transferring || !draft.content.trim()}
+                title="复制笔记正文" onClick={() => void runTransfer(() => copyNoteContent(latest.current.draft.content))}>
+                <i className="ui-glyph" aria-hidden="true">&#xE8C8;</i>复制正文
+              </button>
+              <button type="button" className="ui-button ft-notes-action-btn"
+                disabled={noNote || transferring || (!draft.content.trim() && !draft.title.trim())}
+                title="另存为 Markdown 文件" onClick={() => void runTransfer(() => exportNoteMarkdown(latest.current.draft))}>
+                <i className="ui-glyph" aria-hidden="true">&#xE792;</i>导出 Markdown
+              </button>
+              <button type="button" className="ui-button ft-notes-save-btn" disabled={noNote && noGroup}
+                title="保存笔记（Ctrl+S）" onClick={() => void execute(save)}>
+                <i className="ui-glyph" aria-hidden="true">&#xE74E;</i>保存
+              </button>
+            </div>
           </div>
           {preview ? <div className="ft-notes-preview">
             <Suspense fallback={<p className="ft-notes-save-hint">正在显示内容…</p>}>
@@ -177,7 +269,7 @@ export function NotesDialog({ target, onClose, reconnect }: { target: NotebookTa
             value={draft.content} disabled={noNote} onChange={event => edit({ draft: { ...latest.current.draft, content: event.currentTarget.value } })} />}
         </div>
       </div>
-      <p className="ft-notes-save-hint" role="status">{saved ? '已保存 · ' : ''}{saveHint}</p>
+      <p className="ft-notes-save-hint" role="status">{dirty ? '有未保存修改 · ' : saved ? '已保存 · ' : ''}{saveHint}</p>
       {error && <InfoBar>{error}</InfoBar>}
     </div>
   </Modal>;

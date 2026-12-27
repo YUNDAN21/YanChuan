@@ -159,3 +159,21 @@ fn invalid_timing_cannot_poison_caption_history_or_emit_null_seconds() {
     assert_eq!(error.message, "转写时间范围无效");
     assert!(history.pending().is_none());
 }
+
+#[test]
+fn silent_final_windows_never_backdate_new_pending_audio() {
+    let mut history = CaptionHistory::new();
+    for n in 0..500 {
+        history.apply(&segment(n, n as f64, " ", 2, true)).unwrap();
+    }
+    history
+        .apply(&segment(10, 10., "迟到片段", 1, false))
+        .unwrap();
+    history
+        .apply(&segment(500, 500., "有效文本", 1, false))
+        .unwrap();
+    let pending = history.pending().unwrap();
+    assert_eq!(pending.text, "有效文本");
+    assert_eq!(pending.start_seconds, 500.);
+    assert_eq!(pending.key, "pending:1:500");
+}

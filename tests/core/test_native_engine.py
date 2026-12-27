@@ -47,6 +47,41 @@ def engine(tmp_path, monkeypatch):
     return NativeQwenEngine(NativeQwenOptions(model, tmp_path / "crispasr.dll"))
 
 
+def test_owned_pcm_is_immutable():
+    original = np.zeros(16000, dtype=np.float32)
+    data = AudioData.from_pcm16k(original)
+    original[:] = 0.3
+    assert data.is_silent and not data.samples.any()
+    with pytest.raises(ValueError):
+        data.samples[:] = 1
+    data = AudioData.from_pcm16k(original[::2])
+    original[:] = 0
+    assert not data.is_silent and data.samples.min() > 0.2
+
+
+@pytest.mark.parametrize("inference_failed", [False, True])
+def test_restore_failure_discards_session(engine, inference_failed):
+    engine.load()
+    binding = engine._binding
+
+    def fail(*_):
+        try:
+            if inference_failed:
+                raise ASRError("inference_failed", "推理失败")
+        finally:
+            raise ASRError("native_parameter_failed", "恢复失败")
+
+    binding.warmup = fail
+    with pytest.raises(ASRError, match="恢复失败"):
+        engine.warmup()
+    assert engine.status().state == "error"
+    engine.close()
+    assert binding.closes == 1
+    engine.load()
+    assert binding.opens == 2
+    engine.close()
+
+
 def test_loading_is_serialized_reused_and_explicitly_released(engine):
     threads = [threading.Thread(target=engine.load) for _ in range(4)]
     for thread in threads:
@@ -187,3 +222,10 @@ def test_gguf_cache_invalidates_metadata_and_identity_and_isolates_results(tmp_p
     with pytest.raises(ASRError) as error:
         inspect_qwen_gguf(path)
     assert error.value.code == "invalid_model"
+
+
+def test_threads_fit_signed_native_field():
+    assert NativeQwenOptions(Path("model"), Path("library"), threads=2**31-1).threads == 2**31-1
+    for threads in (2**31, 2**32, True):
+        with pytest.raises(ASRError, match="线程数"):
+            NativeQwenOptions(Path("model"), Path("library"), threads=threads)

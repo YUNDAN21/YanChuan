@@ -168,6 +168,20 @@ impl SummaryWorker {
         self.shared.state.lock().client = client;
     }
 
+    pub fn resume_automatic(&self, interval: Duration) -> Result<bool> {
+        validate_interval(interval)?;
+        let mut state = self.shared.state.lock();
+        if !state.running || self.shared.cancelled.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        state.closing = false;
+        state.interval = interval;
+        state.automatic = true;
+        state.last_tick = (self.shared.clock)();
+        self.shared.changed.notify_all();
+        Ok(true)
+    }
+
     pub fn running(&self) -> bool {
         self.shared.state.lock().running
     }

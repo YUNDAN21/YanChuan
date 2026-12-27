@@ -216,6 +216,8 @@ class Recognizer:
                     sections.extend(completed)
                     if on_segment:
                         on_segment(FileProgress(chunk.end, len(segments), segment, completed))
+                    if chunk.boundary == "end":
+                        break
             finally:
                 iterator.close()
             sections.extend(grouper.flush())

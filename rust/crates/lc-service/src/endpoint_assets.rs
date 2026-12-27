@@ -134,12 +134,18 @@ pub fn download_endpoint_asset(
     let directory = storage.join("endpoint");
     fs::create_dir_all(&directory).map_err(download_io)?;
     let destination = directory.join(asset.filename);
-    let temporary = TemporaryFile(destination.with_extension("download"));
+    let _owner = crate::models::lock_destination(&destination)?;
+    if let Some(path) = local_endpoint_asset(asset, storage, validate) {
+        return Ok(path);
+    }
+    crate::models::require_empty(&destination)?;
     let (mut response, _cancellation) = download.send(asset.url, Vec::new())?;
     if !(200..300).contains(&response.status) {
         return Err(ServiceError::request_failed("不支持的下载响应"));
     }
-    let mut output = File::create(&temporary.0).map_err(download_io)?;
+    let staging = directory.join(format!("{}.download", uuid::Uuid::new_v4()));
+    let mut output = File::create_new(&staging).map_err(download_io)?;
+    let temporary = TemporaryFile(staging);
     let mut current = 0;
     download.read_chunks(&mut response.body, |chunk| {
         current += chunk.len() as u64;
@@ -160,7 +166,7 @@ pub fn download_endpoint_asset(
         return Err(ServiceError::request_failed("下载校验失败，请重试"));
     }
     download.check_cancelled()?;
-    fs::rename(&temporary.0, &destination).map_err(download_io)?;
+    fs::hard_link(&temporary.0, &destination).map_err(download_io)?;
     Ok(destination)
 }
 

@@ -182,15 +182,22 @@ class ModelSegmenter:
 
     def flush(self, end):
         # Stop is authoritative: do not run another endpoint model to approve it.
+        if not self._closed and self.start is None and len(self._pending) >= RATE // 10:
+            frame = np.pad(self._pending, (0, self.speech.frame_samples - len(self._pending)))
+            if self._probability(self.speech.probability(frame)) >= self.options.speech_threshold:
+                self.start = max(
+                    self.confirmed_end, self._processed / RATE - self.options.pre_roll_seconds
+                )
         window = self._finish(end, "end") if self.start is not None and end > self.start else None
         self.close()
         return window
 
     def close(self):
         """Release audio/state on normal finish, cancellation or a failed iterator."""
-        if not self._closed:
-            self.speech.reset()
+        if self._closed:
+            return
         self._closed = True
         self.start = None
         self._history.clear()
         self._pending = np.empty(0, dtype=np.float32)
+        self.speech.reset()

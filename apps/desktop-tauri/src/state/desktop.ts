@@ -1,3 +1,4 @@
+import { readRecordingPreferences, saveRecordingPreferences } from './recordingPreferences';
 import { listen } from '../bridge';
 import { applyEvent, initial, loadChat, loadHello, loadMeeting, mergeSnapshot, type DesktopSnapshot } from '../model';
 import { backend_call, backend_connect, backend_subscribe, startup_stage } from '../protocol/client';
@@ -28,7 +29,8 @@ export class DesktopState {
   private firstCaptionRecorded = false;
   private started?: Promise<void>;
   constructor(theme: Theme, private client: DesktopClient = { listen, backend_call, backend_connect, backend_subscribe, startup_stage }) {
-    this.value = { ...initial, configuration: { ...initial.configuration, appearance: theme } };
+    const { microphone_id, system_id } = readRecordingPreferences();
+    this.value = { ...initial, selectedDevices: { microphone_id, system_id }, configuration: { ...initial.configuration, appearance: theme } };
   }
   subscribe = (notify: () => void) => { this.observers.add(notify); return () => { this.observers.delete(notify); }; };
   snapshot = () => this.value;
@@ -118,7 +120,7 @@ export class DesktopState {
     if (event.name === 'captions.reset') this.openRevision++;
     if (event.name === 'meeting.loaded') this.loadedChat = this.refreshChat().catch(this.fail);
     const exportRecovered = event.name === 'summary.export' && !event.data.payload && old.meeting?.export_error;
-    if (exportRecovered || ['meeting.loaded', 'meeting.deleted', 'meeting.renamed', 'finished'].includes(event.name) ||
+    if (exportRecovered || ['meeting.loaded', 'meeting.resegmented', 'meeting.deleted', 'meeting.renamed', 'finished'].includes(event.name) ||
       event.name === 'state' && old.state !== 'recording' && this.value.state === 'recording' && this.value.mode !== 'captions') void this.refreshMeetings();
     if (event.name === 'summary.summary') {
       const p = event.data.payload;
@@ -153,14 +155,16 @@ export class DesktopState {
   private async refreshConnected() {
     const connection = this.connectionRevision;
     await this.refreshMeetings();
-    // Device enumeration belongs to Settings and must not delay the first meeting list.
+    // Only enumerate at startup when a saved device needs to be checked.
+    const selected = this.value.selectedDevices;
+    if (selected.system_id || selected.microphone_id) await this.refreshDevices();
     if (this.value.meeting) await this.refreshChat();
     if (connection === this.connectionRevision && this.value.connected) this.patch({ connectionReady: true });
   }
   async connect(reconnect = true) {
     if (this.connecting) return;
     const connection = ++this.connectionRevision;
-    this.patch({ status: '正在连接本地后端…', error: '', connectionReady: false });
+    this.patch({ status: '正在连接本地服务…', error: '', connectionReady: false });
     this.connecting = true;
     try {
       const hello = await this.client.backend_connect({ reconnect });
@@ -170,9 +174,9 @@ export class DesktopState {
     } finally { this.connecting = false; }
   }
   async open(item: Pick<MeetingItem, 'directory'>) {
-    if (this.value.active) throw new Error('录音进行中，结束后再切换会议');
     const revision = ++this.openRevision;
     if (this.value.meeting?.directory.toLowerCase() === item.directory.toLowerCase()) return true;
+    if (this.value.active) throw new Error('录音进行中，结束后再切换会议');
     const connection = this.connectionRevision;
     const current = () => revision === this.openRevision && connection === this.connectionRevision && !this.disposed;
     const data = await this.client.backend_call('meetings.open', { directory: item.directory, event_only: true });
@@ -217,7 +221,9 @@ export class DesktopState {
     finally { this.patch({ sourceSending: false }); }
   }
   selectDevice(kind: 'microphone' | 'system', id: string | null) {
-    this.patch({ selectedDevices: { ...this.value.selectedDevices, [kind + '_id']: id } });
+    const selectedDevices = { ...this.value.selectedDevices, [kind + '_id']: id };
+    saveRecordingPreferences(selectedDevices);
+    this.patch({ selectedDevices });
   }
   refreshDevices = async () => {
     if (!this.value.connected || this.disposed) return;
@@ -229,10 +235,16 @@ export class DesktopState {
       const devices = await this.client.backend_call('devices.list');
       if (!current()) return;
       const { microphone_id, system_id } = this.value.selectedDevices;
-      this.patch({ devices, selectedDevices: {
+      const selectedDevices = {
         microphone_id: devices.some(item => item.kind === 'microphone' && item.id === microphone_id) ? microphone_id : null,
         system_id: devices.some(item => item.kind === 'system' && item.id === system_id) ? system_id : null,
-      } });
+      };
+      const lost = [microphone_id && !selectedDevices.microphone_id && '麦克风',
+        system_id && !selectedDevices.system_id && '系统声音设备'].filter(Boolean);
+      this.patch({ devices, selectedDevices, ...(lost.length ? {
+        captureWarnings: [ ...new Set([...(this.value.captureWarnings ?? []),
+          '上次选择的' + lost.join('和') + '不可用，已改用系统默认设备。']) ],
+      } : {}) });
     } catch (error) {
       if (current()) this.fail(error);
     }

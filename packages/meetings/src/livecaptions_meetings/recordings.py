@@ -4,11 +4,12 @@ import os
 import sqlite3
 import struct
 import threading
-from contextlib import closing
+from contextlib import ExitStack, closing
 from dataclasses import dataclass
 from pathlib import Path
 
 from .deletion import _reject_link
+from .ownership import acquire
 
 RECORDING_FILENAME = "recording.wav"
 RATE = 16000
@@ -38,6 +39,13 @@ def repair_recording(directory):
     path = recording_path(directory)
     if path is None:
         return
+    owner = acquire(path.parent / ".lc-recording.lock")
+    if owner:
+        with owner:
+            _repair(path)
+
+
+def _repair(path):
     with path.open("rb", buffering=0) as stream:
         header = stream.read(44)
         if (
@@ -65,6 +73,7 @@ class MeetingRecording:
         self.on_error = on_error
         self.on_available = on_available
         self._file = None
+        self._owner = None
         self._closed = False
         self._failed = False
         self._lock = threading.Lock()
@@ -79,7 +88,13 @@ class MeetingRecording:
             except OSError:
                 pass
             self._file = None
+        self._release()
         self.on_error("原始录音写入失败，转写继续；已写出的部分保留，请检查磁盘空间和目录权限。")
+
+    def _release(self):
+        if self._owner:
+            self._owner.close()
+            self._owner = None
 
     def append_pcm(self, pcm):
         with self._lock:
@@ -87,6 +102,9 @@ class MeetingRecording:
                 return
             try:
                 if self._file is None:
+                    self._owner = acquire(self.path.parent / ".lc-recording.lock")
+                    if not self._owner:
+                        raise OSError("录音正在使用")
                     self._file = self.path.open("xb", buffering=0)
                     self._file.write(_header(0))
                 _header(self.frames * 2 + len(pcm))
@@ -115,6 +133,7 @@ class MeetingRecording:
                 except OSError:
                     if not self._failed:
                         self._failure()
+            self._release()
 
 
 def validate_retention(mode, count):
@@ -160,7 +179,14 @@ def plan_recording_retention(root, mode, count=10, *, active_directories=()):
         return []
     active = {Path(item).resolve() for item in active_directories}
     older = files[count:] if mode == "recent" else files
-    return [item for item in older if item.path.parent.resolve() not in active]
+    result = []
+    for item in older:
+        if item.path.parent.resolve() not in active:
+            owner = acquire(item.path.parent / ".lc-recording.lock")
+            if owner:
+                owner.close()
+                result.append(item)
+    return result
 
 
 def apply_recording_retention(root, mode, count=10, *, active_directories=(), confirmed_plan=None):
@@ -180,6 +206,14 @@ def apply_recording_retention(root, mode, count=10, *, active_directories=(), co
             raise ValueError("只能清理会议目录内的固定录音文件")
         if item.path.parent.resolve() in active:
             raise ValueError("正在录音的会议不能清理")
-    for item in plan:
-        item.path.unlink()
+    with ExitStack() as owners:
+        for item in plan:
+            owner = acquire(item.path.parent / ".lc-recording.lock")
+            if owner is None:
+                raise ValueError("正在录音的会议不能清理")
+            owners.enter_context(owner)
+            if item.path.stat().st_size != item.bytes:
+                raise ValueError("录音已变化，请重新确认")
+        for item in plan:
+            item.path.unlink()
     return plan

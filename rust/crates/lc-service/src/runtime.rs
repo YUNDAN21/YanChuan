@@ -12,8 +12,8 @@ use lc_asr_pipeline::{FileProgressCallback, Recognizer, RecognizerOptions};
 use lc_asr_segment::{EndpointOptions, ModelSegmenter};
 #[cfg(windows)]
 use lc_capture::{
-    AudioHost, Backlog, CaptureStatus, Clock, ClosableCapture, PcmSpool, Recording,
-    RecordingBacklog, RecordingOptions, StoppableCapture, SwitchableCapture,
+    AudioHost, Backlog, CaptureStatus, Clock, ClosableCapture, Recording, RecordingBacklog,
+    RecordingOptions, StoppableCapture, SwitchableCapture, TrackSpool,
 };
 use lc_capture::{Capture, Device, RecordingReceiver, SessionRunner, StopSignal};
 use lc_endpoint_smart_turn::SmartTurnEndpoint;
@@ -52,6 +52,9 @@ pub struct FileSession<'a> {
     pub input: &'a mut std::fs::File,
     pub cursor: lc_asr_pipeline::FileCursor,
     pub language: &'a str,
+    pub context: &'a str,
+    pub on_turn: Option<Arc<lc_asr_core::TurnObserver>>,
+    pub context_filter: Option<Arc<lc_asr_pipeline::ContextFilter>>,
     pub stop: &'a StopSignal,
     pub progress: &'a StartupObserver<'a>,
     pub ready: &'a mut dyn FnMut() -> Result<()>,
@@ -60,6 +63,10 @@ pub struct FileSession<'a> {
 
 /// The desktop service serializes model ownership changes with session starts.
 pub trait Runtime: Send + Sync {
+    /// Check local prerequisites before creating a meeting or retiring the previous view.
+    fn preflight(&self) -> Result<()> {
+        Ok(())
+    }
     fn devices(&self) -> Result<Vec<Device>>;
     fn runner(
         &self,
@@ -67,7 +74,59 @@ pub trait Runtime: Send + Sync {
         recording: Option<Arc<dyn RecordingReceiver>>,
         progress: &StartupObserver<'_>,
     ) -> Result<Arc<SessionRunner>>;
+    fn runner_with_filter(
+        &self,
+        selection: InputSelection,
+        recording: Option<Arc<dyn RecordingReceiver>>,
+        progress: &StartupObserver<'_>,
+        _filter: Option<Arc<lc_asr_pipeline::ContextFilter>>,
+    ) -> Result<Arc<SessionRunner>> {
+        self.runner(selection, recording, progress)
+    }
+    fn runner_with_windows(
+        &self,
+        selection: InputSelection,
+        recording: Option<Arc<dyn RecordingReceiver>>,
+        progress: &StartupObserver<'_>,
+        filter: Option<Arc<lc_asr_pipeline::ContextFilter>>,
+        _contexts: Option<Arc<lc_asr_pipeline::WindowContexts>>,
+    ) -> Result<Arc<SessionRunner>> {
+        self.runner_with_filter(selection, recording, progress, filter)
+    }
+    fn runner_with_plans(
+        &self,
+        selection: InputSelection,
+        recording: Option<Arc<dyn RecordingReceiver>>,
+        progress: &StartupObserver<'_>,
+        filter: Option<Arc<lc_asr_pipeline::ContextFilter>>,
+        plans: Option<Arc<lc_asr_pipeline::WindowPlans>>,
+    ) -> Result<Arc<SessionRunner>> {
+        self.runner_with_windows(
+            selection,
+            recording,
+            progress,
+            filter,
+            plans.map(lc_asr_pipeline::WindowPlan::without_conditions),
+        )
+    }
     fn transcribe_file(&self, session: FileSession<'_>) -> Result<Option<TranscriptionResult>>;
+    fn transcribe_file_with_windows(
+        &self,
+        session: FileSession<'_>,
+        _contexts: Option<Arc<lc_asr_pipeline::WindowContexts>>,
+    ) -> Result<Option<TranscriptionResult>> {
+        self.transcribe_file(session)
+    }
+    fn transcribe_file_with_plans(
+        &self,
+        session: FileSession<'_>,
+        plans: Option<Arc<lc_asr_pipeline::WindowPlans>>,
+    ) -> Result<Option<TranscriptionResult>> {
+        self.transcribe_file_with_windows(
+            session,
+            plans.map(lc_asr_pipeline::WindowPlan::without_conditions),
+        )
+    }
     fn set_progress(&self, _observer: Option<Arc<StartupObserver<'static>>>) {}
     fn configure_models(&self, settings: ModelSettings) -> Result<()>;
     fn close(&self) -> Result<()>;
@@ -151,9 +210,9 @@ impl DesktopRuntime {
         let directory = settings.storage(&self.root);
         let location = settings.model_file.as_deref().unwrap_or(&directory);
         let model_path = || {
-            locate_native(asset, location).ok_or_else(|| ServiceError::request_failed(
-            "识别模型尚未下载，请在“模型管理”中下载或选择兼容 GGUF；旧 safetensors 缓存继续保留",
-        ))
+            locate_native(asset, location).ok_or_else(|| {
+                ServiceError::request_failed("请先下载识别模型，或选择兼容的 GGUF 文件。")
+            })
         };
         #[cfg(test)]
         let path = if models.factories.is_some() {
@@ -216,6 +275,36 @@ impl DesktopRuntime {
 }
 
 impl Runtime for DesktopRuntime {
+    fn preflight(&self) -> Result<()> {
+        let models = self.models.lock();
+        #[cfg(test)]
+        if models.factories.is_some() {
+            return Ok(());
+        }
+        let settings = &models.settings;
+        let storage = settings.storage(&self.root);
+        let asset = NATIVE_CATALOG
+            .iter()
+            .find(|a| a.id == settings.selected_model)
+            .ok_or_else(|| ServiceError::request_failed("请选择识别模型。"))?;
+        if models.recognizer.is_none()
+            && locate_native(asset, settings.model_file.as_deref().unwrap_or(&storage)).is_none()
+        {
+            return Err(ServiceError::request_failed(
+                "请先下载识别模型，或选择兼容的 GGUF 文件。",
+            ));
+        }
+        for asset in ENDPOINT_CATALOG {
+            let path = storage.join("endpoint").join(asset.filename);
+            if !self.validator.validate_endpoint(asset, &path)? {
+                return Err(ServiceError::request_failed(
+                    "分段模型不完整，请在模型管理中补充下载。",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn devices(&self) -> Result<Vec<Device>> {
         #[cfg(windows)]
         return Ok(lc_capture::list_devices(&lc_capture_wasapi::WasapiHost)?);
@@ -229,8 +318,46 @@ impl Runtime for DesktopRuntime {
         recording: Option<Arc<dyn RecordingReceiver>>,
         progress: &StartupObserver<'_>,
     ) -> Result<Arc<SessionRunner>> {
+        self.runner_with_filter(selection, recording, progress, None)
+    }
+
+    fn runner_with_filter(
+        &self,
+        selection: InputSelection,
+        recording: Option<Arc<dyn RecordingReceiver>>,
+        progress: &StartupObserver<'_>,
+        filter: Option<Arc<lc_asr_pipeline::ContextFilter>>,
+    ) -> Result<Arc<SessionRunner>> {
+        self.runner_with_windows(selection, recording, progress, filter, None)
+    }
+
+    fn runner_with_windows(
+        &self,
+        selection: InputSelection,
+        recording: Option<Arc<dyn RecordingReceiver>>,
+        progress: &StartupObserver<'_>,
+        filter: Option<Arc<lc_asr_pipeline::ContextFilter>>,
+        contexts: Option<Arc<lc_asr_pipeline::WindowContexts>>,
+    ) -> Result<Arc<SessionRunner>> {
+        self.runner_with_plans(
+            selection,
+            recording,
+            progress,
+            filter,
+            contexts.map(lc_asr_pipeline::WindowPlan::unconditional),
+        )
+    }
+
+    fn runner_with_plans(
+        &self,
+        selection: InputSelection,
+        recording: Option<Arc<dyn RecordingReceiver>>,
+        progress: &StartupObserver<'_>,
+        filter: Option<Arc<lc_asr_pipeline::ContextFilter>>,
+        plans: Option<Arc<lc_asr_pipeline::WindowPlans>>,
+    ) -> Result<Arc<SessionRunner>> {
         StartupTimer::new(Some(progress)).phase("capture_import", || Ok::<_, ServiceError>(()))?;
-        let recognizer = self.recognizer(progress)?;
+        let recognizer = self.recognizer(progress)?.for_plans(filter, plans);
         let models = self.models.clone();
         let validator = self.validator.clone();
         let storage = models.lock().settings.storage(&self.root);
@@ -249,7 +376,28 @@ impl Runtime for DesktopRuntime {
     }
 
     fn transcribe_file(&self, session: FileSession<'_>) -> Result<Option<TranscriptionResult>> {
-        let recognizer = self.recognizer(session.progress)?;
+        self.transcribe_file_with_windows(session, None)
+    }
+
+    fn transcribe_file_with_windows(
+        &self,
+        session: FileSession<'_>,
+        contexts: Option<Arc<lc_asr_pipeline::WindowContexts>>,
+    ) -> Result<Option<TranscriptionResult>> {
+        self.transcribe_file_with_plans(
+            session,
+            contexts.map(lc_asr_pipeline::WindowPlan::unconditional),
+        )
+    }
+
+    fn transcribe_file_with_plans(
+        &self,
+        session: FileSession<'_>,
+        plans: Option<Arc<lc_asr_pipeline::WindowPlans>>,
+    ) -> Result<Option<TranscriptionResult>> {
+        let recognizer = self
+            .recognizer(session.progress)?
+            .for_plans(session.context_filter, plans);
         recognizer.prepare(Some(session.progress))?;
         if session.stop.is_set() {
             return Ok(None);
@@ -258,14 +406,15 @@ impl Runtime for DesktopRuntime {
         if session.stop.is_set() {
             return Ok(None);
         }
-        Ok(Some(recognizer.transcribe_file_from(
+        Ok(Some(recognizer.transcribe_file_turns(
             AudioSource::Reader(session.input),
             Some(session.language),
-            "",
+            session.context,
             Some(session.on_segment),
             Some(session.stop),
             None,
             session.cursor,
+            session.on_turn.as_deref(),
         )?))
     }
 
@@ -385,7 +534,7 @@ fn recording_capture(
     host: Arc<dyn AudioHost>,
     clock: Arc<dyn Clock>,
 ) -> lc_asr_core::Result<WasapiCapture> {
-    let spool: Arc<dyn Backlog> = Arc::new(PcmSpool::default());
+    let spool: Arc<dyn Backlog> = Arc::new(TrackSpool::default());
     let backlog = match recording {
         Some(recording) => Arc::new(RecordingBacklog::new(spool, recording)),
         None => spool,
@@ -416,6 +565,20 @@ struct WasapiCapture {
 
 #[cfg(windows)]
 impl Capture for WasapiCapture {
+    fn has_tracks(&self) -> bool {
+        true
+    }
+    fn track_window(&self, start: f64, end: f64) -> lc_asr_core::Result<[Vec<f32>; 2]> {
+        self.capture.track_window(start, end)
+    }
+    fn observe_sources(&self, timeline: Arc<lc_capture::SourceTimeline>) {
+        self.capture.observe_sources(timeline);
+    }
+
+    fn continuity(&self) -> [lc_capture::ContinuityStats; 2] {
+        self.capture.continuity()
+    }
+
     fn warnings(&self) -> Vec<String> {
         self.capture.warnings()
     }
@@ -974,6 +1137,13 @@ mod tests {
             capture.capture.flush_to(3.0).unwrap();
             clock.0.store(91_000, Ordering::SeqCst);
             capture.heartbeat();
+            let [mic, system] = capture.track_window(0., 0.1).unwrap();
+            assert_eq!((mic.len(), system.len()), (1600, 1600));
+            assert!(
+                mic.iter()
+                    .zip(&system)
+                    .all(|(a, b)| (*a + *b - 0.25).abs() < 0.001 && a * b == 0.)
+            );
             let backlog = capture.window(0.0, 0.1).unwrap();
             assert_eq!(backlog.samples().len(), 1_600);
             assert!(
@@ -983,6 +1153,45 @@ mod tests {
                     .all(|sample| (*sample - 0.25).abs() < 0.001)
             );
             capture.stop().unwrap();
+            capture.capture.close().unwrap();
+        }
+
+        #[test]
+        fn session_adapter_forwards_start_and_repeated_gap_counts() {
+            use lc_capture::ContinuityEvent::{Anomaly, StartDiscontinuity};
+            let _owner = CAPTURE_OWNER.lock();
+            let host = Arc::new(Host::default());
+            let capture = recording_capture(
+                &InputSelection::default(),
+                None,
+                host.clone(),
+                Arc::new(ManualClock::default()),
+            )
+            .unwrap();
+            let session: &dyn Capture = &capture;
+            session.start().unwrap();
+            let callback = host.callback.lock().clone().unwrap();
+            callback(InputEvent::Continuity(StartDiscontinuity));
+            assert!(session.warnings().is_empty());
+            assert_eq!(session.continuity()[1].starts, 1);
+            for _ in 0..2 {
+                callback(InputEvent::Continuity(Anomaly {
+                    missing_frames: Some(160),
+                    timestamp_error: false,
+                }));
+            }
+            session.stop().unwrap();
+            let [mic, system] = session.continuity();
+            assert_eq!(mic, Default::default());
+            assert_eq!(
+                (system.starts, system.anomalies, system.missing_frames),
+                (1, 2, 320)
+            );
+            assert_eq!(system.missing_seconds, 0.02);
+            let warnings = session.warnings();
+            assert_eq!(warnings.len(), 1);
+            assert!(warnings[0].contains("2 次"));
+            assert!(warnings[0].contains("20.00 毫秒"));
             capture.capture.close().unwrap();
         }
 

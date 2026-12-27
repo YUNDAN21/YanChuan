@@ -37,17 +37,24 @@ class AudioArchive:
     before closing. Sentence WAV clips are additional, bounded exports.
     """
 
-    def __init__(self, directory: Path, chunk_seconds: float = 30):
+    def __init__(self, directory: Path, chunk_seconds: float = 30, *, defer_sections=False):
         self.directory = directory
         directory.mkdir(parents=True, exist_ok=False)
         self.chunk_frames = round(chunk_seconds * RATE)
+        if self.chunk_frames <= 0:
+            raise ValueError("Archive chunk must contain at least one frame")
         self.frames = 0
         self.parts: list[dict] = []
         self.sections: list[dict] = []
         self.closed = False
+        self.pcm_closed = False
+        self._defer_sections = defer_sections
+        self._section_lock = threading.Lock()
         self._file = None
         self._lock = threading.RLock()
         self._manifest_frames = 0
+        self._checkpoint_parts = 0
+        self._checkpoint_sections = 0
         self._manifest()
 
     @property
@@ -57,7 +64,7 @@ class AudioArchive:
     def append(self, samples: np.ndarray):
         pcm = (np.clip(samples, -1, 1) * 32767).astype("<i2").tobytes()
         with self._lock:
-            if self.closed:
+            if self.pcm_closed:
                 raise OSError("Audio archive is closed")
             offset = 0
             while offset < len(pcm):
@@ -76,7 +83,7 @@ class AudioArchive:
                     self._file.close()
                     self._file = None
             if self.frames - self._manifest_frames >= RATE * 5:
-                self._manifest()
+                self._checkpoint()
 
     def samples(self, start: float, end: float) -> np.ndarray:
         begin, finish = round(start * RATE), round(end * RATE)
@@ -84,7 +91,9 @@ class AudioArchive:
             if begin < 0 or finish > self.frames:
                 raise ValueError("Archive range outside written audio")
             output = np.zeros(max(0, finish - begin), dtype=np.float32)
-            for part in self.parts:
+            for part in self.parts[
+                begin // self.chunk_frames : (finish + self.chunk_frames - 1) // self.chunk_frames
+            ]:
                 left = max(begin, part["start_frame"])
                 right = min(finish, part["start_frame"] + part["frames"])
                 if left < right:
@@ -96,8 +105,11 @@ class AudioArchive:
 
     def iter_pcm(self, begin=0, finish=None):
         with self._lock:
-            parts = [dict(part) for part in self.parts]
             finish = self.frames * 2 if finish is None else finish
+            size = self.chunk_frames * 2
+            parts = [
+                dict(p) for p in self.parts[max(0, begin // size) : (finish + size - 1) // size]
+            ]
         for part in parts:
             left = max(begin, part["start_frame"] * 2)
             right = min(finish, (part["start_frame"] + part["frames"]) * 2)
@@ -122,6 +134,12 @@ class AudioArchive:
             yield from self.iter_pcm(max(0, begin - len(header)), finish - len(header))
 
     def section(self, group: dict):
+        with self._section_lock:
+            if self.closed:
+                raise OSError("Audio archive is closed")
+            self._write_section(group)
+
+    def _write_section(self, group):
         begin = round(group["start_seconds"] * RATE)
         finish = min(self.frames, round(group["end_seconds"] * RATE))
         name = f"sentence-{group['id']:06d}.wav"
@@ -134,15 +152,66 @@ class AudioArchive:
             name = None
         with self._lock:
             self.sections.append({**group, "audio_file": name})
-            self._manifest()
+            self._checkpoint()
 
     def finish(self):
+        """Seal the device stream. Caption sessions can still drain their sentence queue."""
         with self._lock:
+            if not self.pcm_closed:
+                if self._file:
+                    self._file.close()
+                    self._file = None
+                self.pcm_closed = True
+                if self._defer_sections:
+                    self._checkpoint()
+        if not self._defer_sections:
+            self.finalize()
+
+    def finalize(self):
+        with self._section_lock, self._lock:
+            if self.closed:
+                return
             if self._file:
                 self._file.close()
                 self._file = None
+            self.pcm_closed = True
             self.closed = True
             self._manifest()
+
+    def _checkpoint(self):
+        # Only the previously active part can still change. Offsets make retries idempotent.
+        first = max(0, self._checkpoint_parts - 1)
+        record = {
+            "frames": self.frames,
+            "part_offset": first,
+            "parts": self.parts[first:],
+            "section_offset": self._checkpoint_sections,
+            "sections": self.sections[self._checkpoint_sections :],
+        }
+        line = (json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n").encode()
+        with (self.directory / "manifest.jsonl").open("ab") as journal:
+            journal.write(line)
+        self._checkpoint_parts = len(self.parts)
+        self._checkpoint_sections = len(self.sections)
+        self._manifest_frames = self.frames
+
+    @staticmethod
+    def read_manifest(directory: Path) -> dict:
+        """Replay complete checkpoints after interruption, ignoring only a torn final line."""
+        value = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
+        journal = directory / "manifest.jsonl"
+        if value["closed"] or not journal.exists():
+            return value
+        with journal.open("rb") as source:
+            for line in source:
+                if not line.endswith(b"\n"):
+                    break
+                record = json.loads(line)
+                value["source_parts"][record["part_offset"] :] = record["parts"]
+                value["semantic_sections"][record["section_offset"] :] = record["sections"]
+                value["frames"] = record["frames"]
+        value["duration_seconds"] = value["frames"] / RATE
+        return value
 
     def _manifest(self):
         value = {

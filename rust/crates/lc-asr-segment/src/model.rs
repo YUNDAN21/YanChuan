@@ -88,6 +88,8 @@ pub struct ModelSegmenter {
     last_endpoint_probability: Option<f64>,
     endpoint_calls: usize,
     checked_pause: bool,
+    turn_gap: Option<crate::TurnPause>,
+    change_history: crate::speaker::ChangeHistory,
     received: usize,
     processed: usize,
     pending: Vec<f32>,
@@ -136,6 +138,8 @@ impl ModelSegmenter {
             last_endpoint_probability: None,
             endpoint_calls: 0,
             checked_pause: false,
+            turn_gap: None,
+            change_history: Default::default(),
             received: 0,
             processed: 0,
             pending: Vec::with_capacity(frame_samples),
@@ -187,7 +191,35 @@ impl ModelSegmenter {
         self.processed += pcm.len();
         let end = self.processed as f64 / RATE;
         let voiced = probability(self.speech.probability(pcm)?)? >= self.options.speech_threshold;
-        if voiced {
+        // Recurrent VAD can stay active across a clean gap in a fast exchange.
+        let mut background_only = false;
+        if let Some(detector) = &mut self.turn_gap {
+            self.change_history.push(pcm);
+            // The VAD frame can straddle both sides of a short gap. Measure
+            // it on smaller intervals and retain the midpoint even if speech
+            // resumes before this VAD frame finishes.
+            let step = if pcm.len().is_multiple_of(128) {
+                128
+            } else {
+                pcm.len()
+            };
+            let mut gap_midpoint = None;
+            background_only = true;
+            for (i, part) in pcm.chunks(step).enumerate() {
+                background_only &= detector.observe(part);
+                if let Some(samples) = detector.gap() {
+                    gap_midpoint =
+                        Some(begin + ((i + 1) * step) as f64 / RATE - samples as f64 / (2. * RATE));
+                }
+            }
+            if let (Some(start), Some(stop)) = (self.start, gap_midpoint)
+                && self.last_voice - start >= 0.65
+                && stop > start
+            {
+                return Ok(Some(self.finish(start, stop, "speaker_pause")));
+            }
+        }
+        if voiced && !background_only {
             if self.start.is_none() {
                 let start = self
                     .confirmed_end
@@ -204,9 +236,37 @@ impl ModelSegmenter {
         if end - start >= self.options.max_segment_seconds - EPSILON {
             return Ok(Some(self.finish(start, end, "max_duration")));
         }
+        if self.turn_gap.is_some()
+            && self.processed.is_multiple_of(crate::CHANGE_HOP)
+            && self.history.len() >= crate::LONG_TURN
+        {
+            let length = self
+                .processed
+                .saturating_sub(round_half_even_i64(start * RATE) as usize);
+            if length >= crate::LONG_TURN && end - self.last_voice < 0.1 {
+                let n = if length < crate::LONG_TURN + crate::CHANGE_HOP {
+                    crate::LONG_TURN
+                } else {
+                    crate::CHANGE_WINDOW
+                };
+                let offset = self.history.len() - n;
+                if let Some(mid) = self.change_history.scan_cached(n, || {
+                    crate::first_change(&self.history.make_contiguous()[offset..])
+                }) {
+                    let stop = end - (n - mid) as f64 / RATE;
+                    let window = self.finish(start, stop, "speaker_change");
+                    self.start = Some(stop);
+                    self.last_update = stop;
+                    return Ok(Some(window));
+                }
+            }
+        }
         let quiet = end - self.last_voice;
         let stop = end.min(self.last_voice + self.options.post_roll_seconds);
         if quiet >= self.options.silence_seconds - EPSILON && !self.checked_pause {
+            if self.turn_gap.is_some() && quiet >= self.options.max_wait_seconds - EPSILON {
+                return Ok(Some(self.finish(start, stop, "silence_timeout")));
+            }
             let oldest = self.processed - self.history.len();
             let context_start = round_half_even_i64(start * RATE) as usize;
             let skip = context_start.saturating_sub(oldest);
@@ -227,6 +287,15 @@ impl ModelSegmenter {
 }
 
 impl WindowSegmenter for ModelSegmenter {
+    fn prefer_pauses(&mut self) {
+        self.options.silence_seconds = self
+            .options
+            .silence_seconds
+            .min(0.384_f64.max(self.options.post_roll_seconds));
+        self.options.max_wait_seconds = self.options.silence_seconds;
+        self.turn_gap = Some(Default::default());
+    }
+
     fn start(&self) -> Option<f64> {
         self.start
     }
@@ -270,12 +339,29 @@ impl WindowSegmenter for ModelSegmenter {
     }
 
     fn flush(&mut self, end: f64) -> Option<Window> {
+        self.try_flush(end).ok().flatten()
+    }
+
+    fn try_flush(&mut self, end: f64) -> Result<Option<Window>> {
+        if self.start.is_none() && self.pending.len() >= 1600 && !self.closed {
+            self.pending.resize(self.frame_samples, 0.);
+            let response = self.speech.probability(&self.pending).and_then(probability);
+            if response.is_err() {
+                self.close()?;
+            }
+            if response? >= self.options.speech_threshold {
+                self.start = Some(
+                    self.confirmed_end
+                        .max(self.processed as f64 / RATE - self.options.pre_roll_seconds),
+                );
+            }
+        }
         let window = self
             .start
             .filter(|&start| end > start)
             .map(|start| self.finish(start, end, "end"));
-        let _ = self.close();
-        window
+        self.close()?;
+        Ok(window)
     }
 
     fn lookback_seconds(&self) -> f64 {

@@ -110,7 +110,10 @@ impl SpeechDetector for SileroSpeechDetector {
             return Err(invalid_output());
         };
         let probability = *probability.first().ok_or_else(invalid_output)?;
-        if state.len() != self.state.len() {
+        if !(0.0..=1.0).contains(&probability)
+            || state.len() != self.state.len()
+            || !state.iter().all(|x| x.is_finite())
+        {
             return Err(invalid_output());
         }
         self.state.copy_from_slice(state);

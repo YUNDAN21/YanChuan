@@ -116,6 +116,7 @@ pub(crate) fn agent_settings(connection: &Value, executable: &Value) -> Result<L
 
 pub(crate) fn bind_note_call(action: &str, params: &Map<String, Value>) -> Result<()> {
     let (method, required, optional): (&str, &[&str], &[&str]) = match action {
+        "tree" => ("tree", &[], &[]),
         "groups" => ("groups", &[], &[]),
         "group.create" => ("create_group", &["title"], &[]),
         "group.rename" => ("rename_group", &["group_id", "title"], &[]),

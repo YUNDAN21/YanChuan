@@ -90,10 +90,18 @@ pub fn mix_samples<T: AsRef<CapturedBlock>>(
             );
             let first_sample = offset.saturating_neg().max(0) as usize;
             let start = offset.max(0) as usize;
+            // Resampling rounds each block up. On the capture timeline,
+            // adjacent blocks must share a single rounded sample boundary.
+            let end = if active_gain {
+                round_half_even_i64((block.end_seconds() - start_seconds) * f64::from(SAMPLE_RATE))
+                    .max(0) as usize
+            } else {
+                length
+            };
             let count = pcm
                 .len()
                 .saturating_sub(first_sample)
-                .min(length.saturating_sub(start));
+                .min(length.min(end).saturating_sub(start));
             if count == 0 {
                 continue;
             }

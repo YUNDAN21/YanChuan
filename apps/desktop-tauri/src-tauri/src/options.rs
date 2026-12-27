@@ -72,19 +72,6 @@ impl Options {
         let root =
             std::path::absolute(root).map_err(|error| format!("无法打开应用目录：{error}"))?;
         let marker = find_marker(&root);
-        let data = if let Some(path) = values.get("--data-root") {
-            PathBuf::from(path)
-        } else if marker.is_some() {
-            let local = local_app_data.ok_or("找不到本地应用数据目录，请指定 --data-root。")?;
-            let legacy = local.join("LiveCaptions");
-            if legacy.is_dir() {
-                legacy
-            } else {
-                local.join("YanChuan")
-            }
-        } else {
-            return Err("开发模式必须指定独立的 --data-root。".into());
-        };
 
         let runtime: Value = match marker.as_ref() {
             Some(path) => {
@@ -97,12 +84,32 @@ impl Options {
             }
             None => Value::Null,
         };
+        let portable = match runtime.get("portable_data") {
+            Some(Value::Bool(flag)) => *flag,
+            Some(_) => return Err("运行时配置项 portable_data 须为布尔值。".into()),
+            None => false,
+        };
+        let data = if let Some(path) = values.get("--data-root") {
+            PathBuf::from(path)
+        } else if portable {
+            root.join("local-data")
+        } else if marker.is_some() {
+            let local = local_app_data.ok_or("找不到本地应用数据目录，请指定 --data-root。")?;
+            let legacy = local.join("LiveCaptions");
+            if legacy.is_dir() {
+                legacy
+            } else {
+                local.join("YanChuan")
+            }
+        } else {
+            return Err("开发模式必须指定独立的 --data-root。".into());
+        };
         let runtime_value = |name| runtime[name].as_str().filter(|value| !value.is_empty());
         let (backend, is_python) = resolve_backend(
             &root,
             marker.is_some(),
             values.get("--backend").map(String::as_str),
-            environment_backend,
+            if portable { None } else { environment_backend },
             runtime_value("backend"),
             values.get("--backend-python").map(Path::new),
         )?;
@@ -297,6 +304,41 @@ mod tests {
             options.launch.data,
             local.join("LiveCaptions").canonicalize().unwrap()
         );
+    }
+
+    #[test]
+    fn portable_data_stays_beside_executable_unless_explicitly_redirected() {
+        let root = crate::test_data_dir();
+        let local = root.join("daily");
+        fs::create_dir_all(local.join("LiveCaptions")).unwrap();
+        let marker = root.join("yanchuan.runtime.json");
+        fs::write(&marker, r#"{"backend":"rust","portable_data":true}"#).unwrap();
+        let exe = root.join("YanChuan.exe");
+        let options = Options::parse(vec![], &exe, Some("python"), Some(&local)).unwrap();
+        assert_eq!(
+            options.launch.data,
+            root.join("local-data").canonicalize().unwrap()
+        );
+        assert_eq!(
+            options.launch.backend,
+            root.join("backend").join(RUST_BACKEND)
+        );
+        assert!(!options.launch.is_python);
+        let isolated = root.join("validation");
+        let redirected = Options::parse(
+            vec![
+                "--data-root".into(),
+                isolated.to_string_lossy().into_owned(),
+            ],
+            &exe,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(redirected.launch.data, isolated.canonicalize().unwrap());
+        fs::write(&marker, r#"{"portable_data":"true"}"#).unwrap();
+        assert!(Options::parse(vec![], &exe, None, Some(&local)).is_err());
+        assert!(!local.join("YanChuan").exists());
     }
 
     #[test]

@@ -13,6 +13,7 @@ pub mod meeting_agent;
 pub mod meeting_reference;
 pub mod model_catalog;
 pub mod notes;
+pub mod ownership;
 pub mod path;
 pub mod profiles;
 pub mod prompts;

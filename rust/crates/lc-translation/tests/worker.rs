@@ -384,3 +384,43 @@ fn ready_pending_and_confirmed_alternate_without_starvation() {
     assert_eq!(keys, ["fence", "p3", "c1", "p2", "c2", "p1", "c3"]);
     worker.close(true);
 }
+
+#[test]
+fn retire_only_stale_inflight_and_queued_cues() {
+    let (api, gate) = gated_translator("old");
+    let (worker, results) = observed(api, TranslationWorkerOptions::default());
+    worker.submit(unit("abc", "old", false));
+    receive(&gate.entered);
+    worker.submit(unit("def", "obsolete", false));
+    worker.submit(unit("keep", "unchanged", false));
+    worker.retire(&["abc".into(), "def".into()]);
+    worker.submit(unit("new", "replacement", false));
+    gate.release.send(()).unwrap();
+    assert_eq!(receive(&results).key, "keep");
+    assert_eq!(receive(&results).key, "new");
+    worker.close(true);
+    assert!(results.try_recv().is_err());
+}
+
+#[test]
+fn close_is_bounded_even_when_provider_ignores_cancellation() {
+    let (entered, wait) = mpsc::channel();
+    let (release, gate) = mpsc::channel();
+    let gate = Mutex::new(gate);
+    let (worker, rx) = observed(
+        translator(move |_, _, _| {
+            entered.send(()).unwrap();
+            gate.lock().unwrap().recv_timeout(TIMEOUT).unwrap();
+            Ok("late".into())
+        }),
+        Default::default(),
+    );
+    worker.submit(unit("x", "x", false));
+    receive(&wait);
+    let start = Instant::now();
+    worker.close(true);
+    assert!(start.elapsed() < Duration::from_secs(1));
+    release.send(()).unwrap();
+    worker.close(true);
+    assert!(rx.try_recv().is_err());
+}

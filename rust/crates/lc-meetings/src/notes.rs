@@ -52,6 +52,18 @@ pub struct Note {
     pub updated_at: String,
 }
 
+#[derive(Debug, Serialize)]
+pub struct NoteTitle {
+    pub id: String,
+    pub title: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct NoteBranch {
+    pub group: NoteTitle,
+    pub notes: Vec<NoteTitle>,
+}
+
 pub struct NoteStore {
     db: Mutex<Option<Connection>>,
 }
@@ -68,6 +80,38 @@ impl NoteStore {
         Ok(Self {
             db: Mutex::new(Some(db)),
         })
+    }
+
+    pub fn tree(&self) -> Result<Vec<NoteBranch>> {
+        let db = self.connection()?;
+        let mut statement = db
+            .prepare(
+                "SELECT g.id, g.title, n.id, n.title FROM note_group g
+             LEFT JOIN note n ON n.group_id=g.id
+             ORDER BY g.updated_at DESC, g.id, n.updated_at DESC, n.id",
+            )
+            .map_err(db_error)?;
+        let mut rows = statement.query([]).map_err(db_error)?;
+        let mut branches = Vec::<NoteBranch>::new();
+        while let Some(row) = rows.next().map_err(db_error)? {
+            let id: String = row.get(0).map_err(db_error)?;
+            if branches.last().is_none_or(|b| b.group.id != id) {
+                branches.push(NoteBranch {
+                    group: NoteTitle {
+                        id,
+                        title: row.get(1).map_err(db_error)?,
+                    },
+                    notes: Vec::new(),
+                });
+            }
+            if let Some(id) = row.get(2).map_err(db_error)? {
+                branches.last_mut().unwrap().notes.push(NoteTitle {
+                    id,
+                    title: row.get(3).map_err(db_error)?,
+                });
+            }
+        }
+        Ok(branches)
     }
 
     pub fn groups(&self) -> Result<Vec<NoteGroupCount>> {
