@@ -46,6 +46,7 @@ PAYLOAD_FILES = {
     "THIRD-PARTY-RUST.json",
     "THIRD-PARTY-RUST-NOTICES.txt",
     "THIRD-PARTY-UI-NOTICES.txt",
+    "LICENSE.txt",
     "使用说明.txt",
     "backend/ONNXRUNTIME-LICENSE",
     "backend/ONNXRUNTIME-ThirdPartyNotices.txt",
@@ -324,6 +325,7 @@ def assemble(package, frontend, backend, ort_dir, vc_redist, voice_dir=None):
     )
     write_rust_licenses(ROOT, package, tauri=True)
     write_ui_notices(package)
+    copy_file(ROOT / "LICENSE", package / "LICENSE.txt")
 
     version = read_json(TAURI / "src-tauri/tauri.conf.json")["version"]
     (package / MARKER).write_text(json.dumps(runtime_marker(version), indent=2) + "\n", "utf-8")
@@ -332,6 +334,9 @@ def assemble(package, frontend, backend, ort_dir, vc_redist, voice_dir=None):
 
 def usage_notes(version):
     return rf"""言川 {version} · Windows x64
+
+言川项目代码采用 GPL-3.0-only，许可全文见 LICENSE.txt。第三方组件和模型遵循各自的许可条款。
+源码与发布记录见 https://github.com/YUNDAN21/YanChuan 。
 
 启动言川需要 Microsoft Edge WebView2 Evergreen 运行时。
 首次使用时，在「模型管理」中下载语音识别模型，或选择已有的兼容模型。GPU 识别需要支持 Vulkan 的显卡驱动。

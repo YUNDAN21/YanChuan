@@ -3,6 +3,7 @@ name = "desktop-tauri"
 version = "0.6.2"
 description = "YanChuan desktop frontend"
 authors = ["YanChuan"]
+license = "GPL-3.0-only"
 edition = "2024"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html

@@ -24,6 +24,7 @@ members = [
 ]
 
 [workspace.package]
+license = "GPL-3.0-only"
 version = "0.6.2"
 edition = "2024"
 rust-version = "1.100"

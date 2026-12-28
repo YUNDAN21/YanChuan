@@ -13,6 +13,14 @@ def packager(monkeypatch):
     return importlib.import_module("package_desktop_tauri")
 
 
+def test_project_license_is_included_with_third_party_notices(packager):
+    assert {"LICENSE.txt", "THIRD-PARTY-UI-NOTICES.txt", "THIRD-PARTY-RUST-NOTICES.txt"} <= (
+        packager.PAYLOAD_FILES
+    )
+    assert "GPL-3.0-only" in packager.usage_notes("0.6.2")
+    assert "END OF TERMS AND CONDITIONS" in (packager.ROOT / "LICENSE").read_text("utf-8")
+
+
 def fixture_image():
     data = bytearray(17_411_072)
     data[:2] = b"MZ"

@@ -7,6 +7,7 @@
     <AssemblyName>YanChuan</AssemblyName>
     <Version>0.3.0</Version>
     <Product>言川</Product>
+    <PackageLicenseExpression>GPL-3.0-only</PackageLicenseExpression>
     <Title>言川</Title>
     <AssemblyTitle>言川</AssemblyTitle>
     <Description>言川 · 实时字幕与会议记录</Description>

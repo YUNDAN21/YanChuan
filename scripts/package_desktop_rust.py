@@ -143,6 +143,7 @@ def validate_release_paths(output, *, frontend=False):
                     MANIFEST,
                     "third-party-rust.json",
                     "third-party-rust-notices.txt",
+                    "license.txt",
                     "使用说明.txt",
                 }:
                     raise ValueError(f"WinUI publish contains a reserved release path: {label}")
@@ -180,6 +181,7 @@ def audited_release(output, project):
         "Assets/AppIcon.ico",
         "THIRD-PARTY-RUST.json",
         "THIRD-PARTY-RUST-NOTICES.txt",
+        "LICENSE.txt",
         "使用说明.txt",
     }
     if missing := required - files:
@@ -211,6 +213,7 @@ def assemble_release(args, root, output, marker, build, scratch):
     copy_vc_runtime(root, backend, vc_redist=args.vc_redist)
     copy_native_runtime(root, output)
     write_rust_licenses(root, output, cargo_home=cargo_home)
+    copy_file(root / "LICENSE", output / "LICENSE.txt")
     (output / "使用说明.txt").write_text(
         f"言川（YanChuan）{marker['version']} Windows x64 便携版\n\n"
         "解压全部文件后，双击 YanChuan.exe。\n"

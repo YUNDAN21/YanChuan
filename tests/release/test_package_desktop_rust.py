@@ -35,6 +35,7 @@ def release(tmp_path, monkeypatch):
         '<PublishReadyToRunExclude Include="Markdig.dll" /></ItemGroup></Project>',
         "utf-8",
     )
+    (root / "LICENSE").write_text("project license fixture", encoding="utf-8")
     (root / "rust").mkdir()
     native = root / "runtime/native/win-x64"
     native.mkdir(parents=True)
@@ -130,6 +131,7 @@ def test_builds_installable_rust_payload_with_path_and_size_only(release, monkey
     release.packager.main([*release.args, "--no-archive"])
 
     output = release.output
+    assert (output / "LICENSE.txt").read_text("utf-8") == "project license fixture"
     assert json.loads((output / release.packager.MARKER).read_text("utf-8")) == {
         "format": 1,
         "version": "1.2.3",
@@ -159,6 +161,7 @@ def test_builds_installable_rust_payload_with_path_and_size_only(release, monkey
         "backend/native/runtime-manifest.json",
         "THIRD-PARTY-RUST.json",
         "THIRD-PARTY-RUST-NOTICES.txt",
+        "LICENSE.txt",
         "使用说明.txt",
         "YanChuan.dll",
     } <= files.keys()

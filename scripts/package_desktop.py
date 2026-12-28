@@ -532,9 +532,11 @@ def main():
         ),
         "utf-8",
     )
+    copy_file(root / "LICENSE", output / "LICENSE.txt")
     (output / "使用说明.txt").write_text(
         f"言川（YanChuan）{version} Windows x64 便携版\n\n解压全部文件后，双击 YanChuan.exe。无需安装 Python、.NET 或 Visual Studio。\n"
         "首次打开：在左侧“模型管理”中下载 Qwen3-ASR Q8 GGUF，或选择已有兼容 GGUF。旧 safetensors 不用于本引擎。\n"
+        "言川项目代码采用 GPL-3.0-only，许可全文见 LICENSE.txt。第三方组件和模型遵循各自的许可条款。\n"
         "本包不含识别模型、分段模型、API 密钥、私人 API 地址、会议记录、录音或本地配置。\n"
         "使用云端总结/问答/翻译时，请在“API 配置”中自行添加服务。\n"
         "配置与会议保存在 %LOCALAPPDATA%\\YanChuan\\data（已有安装沿用原 LiveCaptions 数据目录），默认模型下载到其 models 目录。\n"

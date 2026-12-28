@@ -3,6 +3,8 @@ name = "livecaptions-asr"
 version = "0.1.0"
 description = "Composable local speech recognition and incremental segmentation API"
 readme = "README.md"
+license = "GPL-3.0-only"
+license-files = ["LICENSE"]
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "numpy>=2.5.2",
