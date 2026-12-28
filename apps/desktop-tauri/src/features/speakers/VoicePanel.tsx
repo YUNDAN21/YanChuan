@@ -3,6 +3,7 @@ import { backend_call, pick_folder } from '../../protocol/client';
 import { subscribeEvent } from '../../state/events';
 import { DownloadProgress, TaskProgress } from '../../ui/TaskProgress';
 import type { VoiceLibrary, VoiceProgress, MeetingData, ModelDownload } from '../../protocol/types';
+import { AddVoiceDialog } from './AddVoiceDialog';
 import { Modal } from '../../ui/Modal';
 import { InfoBar } from '../../ui/InfoBar';
 import { time } from '../../model';
@@ -24,6 +25,7 @@ export function VoicePanel({meeting, live, close, initialTab, progress}: {
   meeting?: MeetingData | null; live: boolean; close: () => void; initialTab?: VoiceTab;
 }) {
   const [tab, setTab] = useState<VoiceTab>(meeting ? initialTab ?? 'meeting' : 'library');
+  const [adding, setAdding] = useState(false);
   const [playingId, setPlayingId] = useState<number>();
   const [data,setData]=useState<VoiceLibrary>();
   const [names,setNames]=useState<Record<string,string>>({});
@@ -101,16 +103,16 @@ export function VoicePanel({meeting, live, close, initialTab, progress}: {
     setPlayingId(undefined);
     if (ctx && ctx.state !== 'closed') void ctx.close();
   }
-  async function listen(clip: number) {
+  async function listen(clip: number, load?: () => Promise<number[]>) {
     stop();
-    if (!id || playingId === clip) return;
+    if ((!id && !load) || playingId === clip) return;
     setError('');
     let ctx: AudioContext | undefined;
     try {
       const audio = ctx = new AudioContext();
       playing.current = audio;
       setPlayingId(clip);
-      const samples = await backend_call('voiceprints.clip', {meeting_id: id, generation, id: clip});
+      const samples = load ? await load() : await backend_call('voiceprints.clip', {meeting_id: id!, generation, id: clip});
       if (playing.current !== audio) return;
       const buffer = audio.createBuffer(1, samples.length, 16000);
       buffer.getChannelData(0).set(samples.map(sample => sample / 32768));
@@ -122,10 +124,14 @@ export function VoicePanel({meeting, live, close, initialTab, progress}: {
     } catch (e) {
       if (ctx && playing.current !== ctx) return;
       stop();
+      if (load) throw e;
       setError(e instanceof Error ? e.message : String(e));
     }
   }
   const locked=working||!!data?.busy;
+  const addDisabled = live || data?.busy ? '当前任务结束后可添加声纹。'
+    : !data?.enabled ? '请先启用本机声纹识别。'
+    : !data.ready ? '请先安装声纹识别模型和组件。' : '';
   const clips = data?.groups;
   const excerpts = useMemo(() => {
     const result = new Map<number, string>();
@@ -346,15 +352,15 @@ export function VoicePanel({meeting, live, close, initialTab, progress}: {
           <p>本场录制未正常结束，仅识别已转写的部分。中断标记会保留。</p>}
         {id && data.enabled && data.restore_meeting === id && !groupViews.length && !live && !analyzeBlocked &&
           <div className="voice-analyze">
-            <p className="voice-analyze-info">可以从原录音恢复上次推荐的片段，保留当前分组和姓名。</p>
+            <p className="voice-analyze-info">选择同一人的 2～3 段发言，确认后保存到本机声纹库。</p>
             <button type="button" className="ui-button" disabled={analyzeDisabled}
-              onClick={() => void run(() => backend_call('speakers.analyze', { meeting_id: id, restore: true }))}>恢复推荐片段</button>
+              onClick={() => void run(() => backend_call('speakers.analyze', { meeting_id: id, restore: true }))} title="从本场录音中加载发言片段，保留当前分组和姓名。">添加声纹</button>
           </div>}
         {groupViews.length > 0 && <section className="voice-enroll-section">
           <div className="voice-enroll-head">
             <strong>保存到本机声纹库</strong>
             {!meeting?.recording_path && !meeting?.metadata.file_progress &&
-              <p role="status">本场未保存录音。切换会议或退出后，未保存的推荐片段将无法恢复。</p>}
+              <p role="status">本场未保存录音。如需添加声纹，请在切换会议或退出前保存。</p>}
             <p>选择同一人的 2～3 段清晰发言，分数越高越适合保存。下次会议可自动匹配姓名。</p>
           </div>
           <div className="voice-enroll-list">
@@ -435,8 +441,16 @@ export function VoicePanel({meeting, live, close, initialTab, progress}: {
           <button type="button" className="ui-button" disabled={locked} onClick={() => void run(() => backend_call('voiceprints.undo', {revision}))}>撤销上次更新</button>
           <p>撤销不影响已保存的会议记录。</p>
         </div>}
-        <section><strong>已保存的声纹 · {data.people.length} 人</strong>
-          {!data.people.length&&<p>会后可点击「识别发言人」，选择发言并保存声纹。</p>}
+        <section>
+          <div className="voice-library-head">
+            <strong>已保存的声纹 · {data.people.length} 人</strong>
+            <button type="button" className="ui-button accent" disabled={locked || !!addDisabled}
+              aria-label="添加声纹" onClick={() => { stop(); setError(''); setSaved(''); setAdding(true); }}>
+              <span aria-hidden="true">＋ </span>添加声纹
+            </button>
+          </div>
+          {addDisabled ? <p>{addDisabled}</p> : !data.people.length &&
+            <p>可从历史会议中选择发言、导入录音或使用麦克风录制。</p>}
           {data.people.map(p=><details key={p.id} className="voice-box">
             <summary className="voice-summary">
               <span className="voice-summary-name">{p.name}</span>
@@ -457,6 +471,17 @@ export function VoicePanel({meeting, live, close, initialTab, progress}: {
         </section>
       </>)}
     </div>
+    {adding && data && <AddVoiceDialog library={data} playing={playingId} listen={listen} stop={stop}
+      close={() => {
+        stop();
+        setAdding(false);
+        void refresh().catch(e => setError(String(e)));
+      }}
+      saved={name => {
+        setAdding(false);
+        setSaved('已保存「' + name + '」的声纹。');
+        void refresh().catch(() => setError('声纹已保存，请重新打开声纹库查看。'));
+      }} />}
     {discard && <Modal role="alertdialog" title="放弃未保存的修改？"
       description="尚未保存的姓名和片段选择将丢失。已保存的声纹不受影响。"
       onClose={() => setDiscard(undefined)} footer={<>

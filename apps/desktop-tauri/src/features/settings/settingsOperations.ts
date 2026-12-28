@@ -11,7 +11,7 @@ export function recordingParams(mode: BackendParams<'recordings.preview'>['mode'
   return { mode, count };
 }
 
-export function configureRecording(params: ReturnType<typeof recordingParams> & { kbps?: number }, confirmation: string, call = backend_call) {
+export function configureRecording(params: Omit<BackendParams<'recordings.configure'>, 'confirmation'>, confirmation: string, call = backend_call) {
   return call('recordings.configure', { ...params, confirmation });
 }
 

@@ -1,7 +1,7 @@
 use std::sync::OnceLock;
 
 use lc_asr_core::SAMPLE_RATE;
-use lc_asr_dsp::to_16k;
+use lc_asr_dsp::{context_16k, to_16k};
 use lc_pycompat::round_half_even_i64;
 
 #[derive(Debug)]
@@ -10,6 +10,18 @@ pub struct CapturedBlock {
     sample_rate: u32,
     samples: Vec<f32>,
     pcm16k: OnceLock<Vec<f32>>,
+    packet: Option<Packet>,
+}
+
+// A device packet is a slice of a continuous signal. Zero padding every
+// packet instead of just the ends of the stream creates a 100 Hz buzz.
+#[derive(Debug, Default)]
+struct Packet {
+    left: Vec<f32>,
+    right: OnceLock<Vec<f32>>,
+    // A live window may reach the newest packet before its successor arrives.
+    // Never let that provisional boundary enter the completed recording.
+    provisional: OnceLock<Vec<f32>>,
 }
 
 impl CapturedBlock {
@@ -19,7 +31,42 @@ impl CapturedBlock {
             sample_rate,
             samples,
             pcm16k: OnceLock::new(),
+            packet: None,
         }
+    }
+
+    pub(crate) fn captured(
+        previous: Option<&Self>,
+        offset: f64,
+        rate: u32,
+        samples: Vec<f32>,
+    ) -> Self {
+        let mut block = Self::new(offset, rate, samples);
+        if rate == SAMPLE_RATE || rate == 0 {
+            return block;
+        }
+        let mut packet = Packet::default();
+        if let Some(prev) = previous
+            && prev.sample_rate == rate
+            && (prev.end_seconds() - offset).abs() * f64::from(rate) < 0.5
+            && let Some(context) = &prev.packet
+        {
+            let (guard, period) = context_16k(rate);
+            let next = &block.samples[..guard.min(block.samples.len())];
+            let _ = context.right.set(next.to_vec());
+            // Remove only whole filter periods, even for 44.1 kHz or packets
+            // of varying length. Keep enough past samples for the first tap.
+            let n = context.left.len() + prev.samples.len();
+            let skip = n.saturating_sub(guard) / period * period;
+            packet
+                .left
+                .extend_from_slice(&context.left[skip.min(context.left.len())..]);
+            packet
+                .left
+                .extend_from_slice(&prev.samples[skip.saturating_sub(context.left.len())..]);
+        }
+        block.packet = Some(packet);
+        block
     }
 
     pub fn offset_seconds(&self) -> f64 {
@@ -31,8 +78,25 @@ impl CapturedBlock {
     }
 
     pub fn pcm16k(&self) -> &[f32] {
-        self.pcm16k
-            .get_or_init(|| to_16k(&self.samples, self.sample_rate))
+        let Some(packet) = &self.packet else {
+            return self
+                .pcm16k
+                .get_or_init(|| to_16k(&self.samples, self.sample_rate));
+        };
+        let (cache, right): (_, &[f32]) = match packet.right.get() {
+            Some(next) => (&self.pcm16k, next),
+            None => (&packet.provisional, &[]),
+        };
+        cache.get_or_init(|| {
+            let padded = [packet.left.as_slice(), self.samples.as_slice(), right].concat();
+            let all = to_16k(&padded, self.sample_rate);
+            let frame = |t: f64| round_half_even_i64(t * f64::from(SAMPLE_RATE));
+            let origin =
+                self.offset_seconds - packet.left.len() as f64 / f64::from(self.sample_rate);
+            let start = (frame(self.offset_seconds) - frame(origin)).max(0) as usize;
+            let end = (frame(self.end_seconds()) - frame(origin)).max(0) as usize;
+            all[start.min(all.len())..end.min(all.len())].to_vec()
+        })
     }
 }
 
@@ -135,6 +199,53 @@ pub fn mix_samples<T: AsRef<CapturedBlock>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packet_edges_match_continuous_capture_across_windows() {
+        for (rate, size) in [
+            (48000, 480),
+            (44100, 441),
+            (44100, 1024),
+            (48000, 512),
+            (8000, 80),
+        ] {
+            let samples: Vec<_> = (0..rate)
+                .map(|i| {
+                    let t = (i as f32) / rate as f32;
+                    0.2 * (t * 1256.).sin() + 0.1 * (t * 7622.).cos()
+                })
+                .collect();
+            let mut track = Vec::new();
+            for (i, data) in samples.chunks(size).enumerate() {
+                let block = CapturedBlock::captured(
+                    track.last(),
+                    (i * size) as f64 / rate as f64,
+                    rate,
+                    data.to_vec(),
+                );
+                let _ = block.pcm16k();
+                track.push(block);
+            }
+            let output: Vec<_> = (0..10)
+                .flat_map(|i| mix_samples(std::slice::from_ref(&track), 0.1, i as f64 / 10., true))
+                .collect();
+            let reference = to_16k(&samples, rate);
+            assert_eq!(output.len(), reference.len());
+            for (i, (a, b)) in output.iter().zip(reference).enumerate() {
+                assert!((a - b).abs() < 1e-6, "{rate}/{size} at {i}: {a} vs {b}");
+            }
+        }
+    }
+
+    #[test]
+    fn discontinuity_does_not_carry_filter_history() {
+        let first = CapturedBlock::captured(None, 0., 48000, vec![0.5; 480]);
+        for (start, rate) in [(0.03, 48000), (0.01, 44100)] {
+            let next = CapturedBlock::captured(Some(&first), start, rate, vec![0.; 441]);
+            assert!(next.pcm16k().iter().all(|&x| x == 0.));
+            assert!(first.packet.as_ref().unwrap().right.get().is_none());
+        }
+    }
 
     #[test]
     fn mixing_resamples_only_intersecting_blocks_and_reuses_each_cache() {

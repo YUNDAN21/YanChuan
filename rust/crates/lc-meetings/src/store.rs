@@ -947,6 +947,34 @@ impl MeetingStore {
             .map_err(db_error)
     }
 
+    /// Read a consistent snapshot without opening a meeting for edits, export or recovery.
+    pub fn recorded_turns(
+        directory: &Path,
+    ) -> Result<(MeetingMetadata, Vec<TranscriptEntry>, Option<Speakers>)> {
+        let (meta, turns, speakers, _) = Self::recorded_voice_data(directory)?;
+        Ok((meta, turns, speakers))
+    }
+
+    /// Read speaker assignments and any saved clip times in the same snapshot.
+    pub fn recorded_voice_data(
+        directory: &Path,
+    ) -> Result<(
+        MeetingMetadata,
+        Vec<TranscriptEntry>,
+        Option<Speakers>,
+        Option<String>,
+    )> {
+        crate::deletion::reject_link(directory)?;
+        crate::deletion::reject_link(&directory.join(DATABASE))?;
+        let mut db = read_database(directory)?;
+        let tx = db.transaction().map_err(db_error)?;
+        let meta = metadata_locked(&tx)?;
+        let turns = entries_locked(&tx, 0, last_entry_locked(&tx)?)?;
+        let speakers = Speakers::read(&tx)?;
+        let index = Self::read_review_index(&tx)?;
+        Ok((meta, turns, speakers, index))
+    }
+
     pub fn entries(&self, after: i64, through: Option<i64>) -> Result<Vec<TranscriptEntry>> {
         let inner = self.inner.lock();
         let db = inner.db()?;

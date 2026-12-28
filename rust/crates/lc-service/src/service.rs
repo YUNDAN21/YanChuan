@@ -224,6 +224,8 @@ pub struct DesktopService {
 
 struct Shared {
     voices: Mutex<voices::Voices>,
+    voice_history: Mutex<Option<voices::library::History>>,
+    voice_indices: Mutex<std::collections::BTreeMap<String, voices::library::Cached>>,
     ort_library: PathBuf,
     data: PathBuf,
     meetings: PathBuf,
@@ -639,6 +641,8 @@ impl DesktopService {
         };
         let shared = Arc::new_cyclic(|shared: &Weak<Shared>| Shared {
             voices: Mutex::default(),
+            voice_history: Mutex::default(),
+            voice_indices: Mutex::default(),
             ort_library: options.ort_library,
             data,
             meetings,
@@ -2758,7 +2762,7 @@ impl ServiceFacade for DesktopService {
         confirmation: Option<&str>,
         kbps: Option<u32>,
     ) -> Result<Configuration> {
-        if kbps.is_some_and(|v| !matches!(v, 0 | 16 | 24 | 32)) {
+        if kbps.is_some_and(|v| !crate::config::supported_recording_kbps(v)) {
             return Err(ServiceError::request_failed("请选择录音音质。"));
         }
         if mode != "none" && kbps.is_some_and(|k| k != 0) && crate::media::ffmpeg().is_none() {

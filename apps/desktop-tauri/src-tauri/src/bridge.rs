@@ -26,7 +26,7 @@ pub fn timeout_for(method: &str) -> Duration {
         | "profiles.models"
         | "profiles.agent_version"
         | "profiles.agent_catalog" => 120,
-        "recordings.read" => 300,
+        "recordings.read" | "voiceprints.preview" | "voiceprints.add" => 300,
         _ => 60,
     })
 }

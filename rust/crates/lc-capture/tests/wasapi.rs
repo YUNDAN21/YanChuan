@@ -55,6 +55,40 @@ fn continuous_batches_do_not_overlap_or_insert_silence() {
 }
 
 #[test]
+fn system_recording_matches_whole_signal_across_device_and_archive_boundaries() {
+    let _serial = RECORDING_TEST.lock();
+    let host = FakeHost::new(vec![device(System, 48000, 2)]);
+    let dir = TempDir::new();
+    let spool = Arc::new(PcmSpool::new(Some(dir.path().into())));
+    let capture = host.recording(
+        "system",
+        RecordingOptions {
+            backlog: Some(spool.clone()),
+            ..Default::default()
+        },
+    );
+    capture.start().unwrap();
+    let stream = host.latest(System);
+    let wave: Vec<_> = (0..48000).map(|i| (i as f32 * 0.037).sin() * 0.4).collect();
+    for (i, chunk) in wave.chunks_exact(480).enumerate() {
+        host.time(100. + (i + 1) as f64 * 0.01);
+        let stereo: Vec<_> = chunk.iter().flat_map(|&x| [x, x]).collect();
+        assert_eq!(stream.pcm(&stereo, 0), CallbackControl::Continue);
+    }
+    capture.stop().unwrap();
+    let archived = spool.samples(0., 1.).unwrap();
+    let live = capture.window(0., 1.).unwrap();
+    let reference = lc_asr_dsp::to_16k(&wave, 48000);
+    assert_eq!(archived.len(), reference.len());
+    assert_eq!(live.samples().len(), reference.len());
+    for (i, &sample) in reference.iter().enumerate() {
+        assert!((sample - live.samples()[i]).abs() < 1e-6, "live at {i}");
+        assert!((sample - archived[i]).abs() < 0.00005, "archive at {i}");
+    }
+    capture.close().unwrap();
+}
+
+#[test]
 fn batches_at_48k_follow_samples_across_10ms_delivery_boundaries() {
     let _serial = RECORDING_TEST.lock();
     let host = FakeHost::new(vec![device(System, 48000, 1)]);

@@ -161,7 +161,7 @@ impl Shared {
             self.publish_export(store.directory(), store.export_error(), true)
         }
     }
-    fn model_path(&self, v: &Vault) -> PathBuf {
+    pub(super) fn model_path(&self, v: &Vault) -> PathBuf {
         v.models.clone().unwrap_or_else(|| {
             self.model_manager
                 .settings()
@@ -189,7 +189,7 @@ impl Shared {
                 return Ok(());
             }
             if restore {
-                return Err(err("请先启用声纹识别，再恢复推荐片段。"));
+                return Err(err("请先启用本机声纹识别，再添加声纹。"));
             }
         }
         if !exe.is_file() {
@@ -230,7 +230,7 @@ impl Shared {
         job.tx = live.then_some(tx);
         job.paths = (live && models(&model, true)).then(|| (exe.clone(), model.clone()));
         job.status = if restore {
-            "正在恢复推荐片段…"
+            "正在加载发言片段…"
         } else if live {
             "正在识别发言人…"
         } else {
@@ -298,7 +298,23 @@ impl DesktopService {
             validate_participants(std::slice::from_ref(&name))?;
             Ok::<String, ServiceError>(name)
         };
+        if method == "voiceprints.recommendations" {
+            return sh.recommendations(
+                text("token")?,
+                p.get("cancel").and_then(Value::as_bool) == Some(true),
+            );
+        }
+        if method == "voiceprints.release" {
+            sh.release_history(text("token")?);
+            return Ok(json!(true));
+        }
         let mut v = Vault::load(&sh.data)?;
+        if matches!(
+            method,
+            "voiceprints.recordings" | "voiceprints.excerpts" | "voiceprints.preview" | "voiceprints.add"
+        ) {
+            return sh.library_action(method, p, &mut v);
+        }
         if method == "voiceprints.list" {
             let folder = sh.model_path(&v);
             let runtime_ready = sh.voice_exe().is_file();
@@ -545,7 +561,7 @@ impl DesktopService {
             let n = name()?;
             let state = store.speakers()?.ok_or_else(invalid)?;
             if ids.len() != selected.len() {
-                return Err(err("推荐片段已更新，请重新选择。"));
+                return Err(err("发言片段已更新，请重新选择。"));
             }
             let entries = store.entries(0, None)?;
             for pick in &selected {
@@ -645,7 +661,7 @@ impl DesktopService {
             job.status = job.review_status();
             if !remaining.is_empty() && index.is_none() {
                 job.status
-                    .push_str(" 切换会议或退出后，未保存的推荐片段将无法恢复。");
+                    .push_str(" 如需添加声纹，请在切换会议或退出前保存。");
             }
             let event = job.event();
             drop(job);

@@ -45,11 +45,18 @@ fn test_defaults_legacy_and_settings_validation() {
             .configure_recording_quality("none", 10, None, Some(18))
             .is_err()
     );
-    for k in [16, 24, 32, 0] {
+    for (k, bytes) in [
+        (16, 14_400_000),
+        (24, 21_600_000),
+        (32, 28_800_000),
+        (64, 57_600_000),
+        (0, 230_400_044),
+    ] {
         let saved = service
             .configure_recording_quality("none", 10, None, Some(k))
             .unwrap();
         assert_eq!(saved.recording_kbps, k);
+        assert_eq!(saved.recording_bytes_per_hour, bytes);
         assert_eq!(
             MeetingSettings::load(&root.path().join("data/meeting-settings.json"))
                 .unwrap()

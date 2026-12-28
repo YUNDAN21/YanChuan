@@ -1,3 +1,5 @@
+import type { RecordingKbps } from './recording';
+
 export type Theme = 'light' | 'dark';
 export type AudioSource = 'system' | 'microphone' | 'both';
 export type Language = 'auto' | 'zh' | 'ja' | 'en';
@@ -38,6 +40,25 @@ export interface SpeakerEdit {
   display_names?: Record<string, string>;
 }
 export interface VoiceLabel {reference?:boolean;group_reference?:boolean;reviewed?:boolean;group:number;name:string;manual:boolean;suggestion:string}
+export interface VoiceRecording { id: string; title: string; started_at: string }
+/** Start and length are measured in mono 16 kHz frames. */
+export interface VoiceExcerpt {
+  id: number; start: number; length: number; text: string;
+  track: 'system' | 'microphone' | 'mix'; speaker: string; assigned: string; score?: number;
+}
+export interface VoiceSelection {
+  token: string; clips: VoiceExcerpt[]; analyzing?: boolean; unavailable?: string;
+}
+export interface VoiceRecommendation {
+  group: number; name: string; existing: string | null; clips: VoiceExcerpt[];
+}
+export type VoiceAnalysis =
+  | { state: 'running'; label: string; current?: number; total?: number; percent?: number }
+  | { state: 'ready'; groups: VoiceRecommendation[]; reused: boolean }
+  | { state: 'cancelled' };
+export type VoiceEnrollment = { revision: number; name: string } & (
+  { token: string; ids: number[] } | { clips: {start: number; pcm: number[]}[] }
+);
 export interface VoicePick {
   id: number; start: number; end: number; seconds: number; quality: number;
   score: number; agreement: number; margin: number; audio: boolean;
@@ -134,7 +155,7 @@ export interface Configuration {
   appearance: Theme; close_to_tray: boolean; captions: CaptionSettings;
   chat_api_profile: string | null; chat_context_tokens: number | null; chat_model: string | null;
   chat_reasoning_effort: string | null; recording_retention: 'none' | 'recent' | 'all';
-  recording_retention_count: number; recording_directory: string; recording_bytes_per_hour: number; recording_kbps?: 0 | 16 | 24 | 32;
+  recording_retention_count: number; recording_directory: string; recording_bytes_per_hour: number; recording_kbps?: RecordingKbps;
 }
 export interface AudioSourceState { source: AudioSource; requested_source?: AudioSource | null; switching?: boolean; error?: string }
 export interface Snapshot {

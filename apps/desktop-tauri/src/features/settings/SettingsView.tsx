@@ -181,7 +181,7 @@ export function SettingsView({
             aria-label="自动区分发言人" disabled={locked || active || !onIdentify || !onVoices}
             onClick={() => onIdentify?.(!identify)}><span aria-hidden="true" />{identify ? '开启' : '关闭'}</button>
         </SettingCard>
-        <SettingCard glyph="&#xE950;" title="声纹库与模型" description="下载发言人识别模型，管理本机声纹和姓名匹配。">
+        <SettingCard glyph="&#xE950;" title="声纹库与模型" description="添加或管理本机声纹，下载声纹识别模型。">
           <button className="ui-button" disabled={locked || !onVoices} onClick={onVoices}>声纹库与模型…</button>
         </SettingCard>
       </>}

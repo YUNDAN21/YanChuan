@@ -800,11 +800,13 @@ impl RecordingInner {
                 }
                 if trim < keep {
                     let start = offset + trim as f64 / f64::from(rate);
-                    state.tracks[index].push_back(Arc::new(CapturedBlock::new(
+                    let block = CapturedBlock::captured(
+                        state.tracks[index].back().map(Arc::as_ref),
                         start,
                         rate,
                         samples[trim..keep].to_vec(),
-                    )));
+                    );
+                    state.tracks[index].push_back(Arc::new(block));
                 }
                 // Stop discards the remainder of the driver's packet. Allow
                 // queued blocks and the final flush until we reach the cutoff.
@@ -821,7 +823,12 @@ impl RecordingInner {
                 let trim = round_half_even_i64((since - offset) * f64::from(rate)).max(0) as usize;
                 if trim < samples.len() {
                     let block_offset = (offset + trim as f64 / f64::from(rate)).max(since);
-                    let block = CapturedBlock::new(block_offset, rate, samples[trim..].to_vec());
+                    let block = CapturedBlock::captured(
+                        state.tracks[index].back().map(Arc::as_ref),
+                        block_offset,
+                        rate,
+                        samples[trim..].to_vec(),
+                    );
                     state.tracks[index].push_back(Arc::new(block));
                     self.prune(&mut state, block_offset);
                 }

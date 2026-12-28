@@ -1,5 +1,6 @@
 mod analysis;
 mod api;
+pub(super) mod library;
 mod restore;
 #[cfg(test)]
 mod tests;
@@ -124,6 +125,7 @@ impl Shared {
     // Commands serialize lifecycle changes. Never join while holding state or voices.
     // Task::commit checks cancellation while waiting for the command lock.
     pub(super) fn stop_voices(&self, clear: bool) {
+        self.voice_history.lock().take();
         let handle = {
             let mut job = self.voices.lock();
             if clear {
@@ -245,15 +247,79 @@ impl ReviewAudio {
     }
 }
 
+trait ReviewProgress: Cancellation {
+    fn message(&self, label: &'static str);
+    fn stage(&self, label: &'static str) -> impl FnMut(u32, u32) + '_;
+}
+impl ReviewProgress for Task {
+    fn message(&self, label: &'static str) {
+        Task::message(self, label)
+    }
+    fn stage(&self, label: &'static str) -> impl FnMut(u32, u32) + '_ {
+        Task::stage(self, label)
+    }
+}
+
+// The same boundaries, lane IDs and overlap exclusions apply in both entry points.
+fn review_samples(
+    w: &mut impl Extractor,
+    entries: &[TranscriptEntry],
+    pcm: &ReviewAudio,
+    ended: bool,
+    progress: &impl ReviewProgress,
+) -> Result<Vec<Sample>> {
+    let last = entries.iter().map(|e| e.end_seconds).fold(0., f64::max);
+    let mut all = vec![];
+    for channel in 0..=usize::from(pcm.system.is_some()) {
+        if pcm.system.is_some() && !entries.iter().any(|e| lane(e) == Some(channel)) {
+            continue;
+        }
+        let input = pcm.channel(channel);
+        let track = if ended { input } else { crop(input, 0., last) };
+        let label = match (pcm.system.is_some(), channel) {
+            (true, 0) => "正在分析麦克风录音",
+            (true, _) => "正在分析系统声音",
+            _ => "正在分析录音",
+        };
+        progress.message(label);
+        let ranges = w
+            .segments(track, &mut progress.stage(label))
+            .map_err(|_| model_error())?;
+        let ranges = respect_cuts(ranges, entries, pcm.system.as_ref().map(|_| channel));
+        let overlapping = overlaps(&ranges);
+        let mut report = progress.stage("正在提取声纹");
+        let total = ranges.len() as u32;
+        report(0, total);
+        for (i, &(a, b)) in ranges.iter().enumerate() {
+            if progress.is_set() {
+                return Err(err("已停止识别发言人"));
+            }
+            let chunk = crop(track, a, b);
+            // Stereo clip IDs keep their channel through the recommendation index.
+            let id = if pcm.system.is_some() {
+                2 * (i as i64 + 1) + channel as i64
+            } else {
+                i as i64 + 1
+            };
+            if chunk.len() >= 2800
+                && let Some(s) = sample(w, id, a, b, chunk, overlapping[i])?
+            {
+                all.push(s)
+            }
+            report(i as u32 + 1, total)
+        }
+    }
+    Ok(all)
+}
+
 fn audio(
     store: &MeetingStore,
     stop: &dyn Cancellation,
     entries: &[TranscriptEntry],
 ) -> Result<Option<(ReviewAudio, Option<(String, i64)>)>> {
-    use std::io::{Read, Seek, SeekFrom};
     let mut stereo = false;
     let _recording;
-    let (mut file, identity) = if let Some(path) = recording_path(store.directory())? {
+    let (file, identity) = if let Some(path) = recording_path(store.directory())? {
         _recording =
             lc_meetings::ownership::try_acquire(&store.directory().join(".lc-recording.lock"))?
                 .ok_or_else(|| err("录音仍在写入或使用中，请稍后重试。"))?;
@@ -271,6 +337,16 @@ fn audio(
     } else {
         return Ok(None);
     };
+    Ok(Some((read_pcm(file, stereo, stop, entries)?, identity)))
+}
+
+fn read_pcm(
+    mut file: fs::File,
+    stereo: bool,
+    stop: &dyn Cancellation,
+    entries: &[TranscriptEntry],
+) -> Result<ReviewAudio> {
+    use std::io::{Read, Seek, SeekFrom};
     let mut pcm = vec![];
     let mut system = None;
     if stereo && entries.iter().all(|e| lane(e).is_some()) {
@@ -319,7 +395,7 @@ fn audio(
     if entries.iter().any(|e| e.end_seconds > end + 0.020) {
         return Err(err("录音不完整，已保留原有标记，声纹库未更新。"));
     }
-    Ok(Some((ReviewAudio { mic: pcm, system }, identity)))
+    Ok(ReviewAudio { mic: pcm, system })
 }
 
 // Preserve the user's boundaries even when the acoustic model emits
@@ -781,47 +857,7 @@ impl Task {
         };
         if let Some((pcm, identity)) = pcm.as_ref() {
             let ended = self.store.metadata()?.status == "ended";
-            let last = entries.iter().map(|e| e.end_seconds).fold(0., f64::max);
-            let mut all = vec![];
-            for channel in 0..=usize::from(pcm.system.is_some()) {
-                if pcm.system.is_some() && !entries.iter().any(|e| lane(e) == Some(channel)) {
-                    continue;
-                }
-                let input = pcm.channel(channel);
-                let track = if ended { input } else { crop(input, 0., last) };
-                let label = match (pcm.system.is_some(), channel) {
-                    (true, 0) => "正在分析麦克风录音",
-                    (true, _) => "正在分析系统声音",
-                    _ => "正在分析录音",
-                };
-                self.message(label);
-                let ranges = w
-                    .segments(track, &mut self.stage(label))
-                    .map_err(|_| model_error())?;
-                let ranges = respect_cuts(ranges, &entries, pcm.system.as_ref().map(|_| channel));
-                let overlapping = overlaps(&ranges);
-                let mut report = self.stage("正在提取声纹");
-                let total = ranges.len() as u32;
-                report(0, total);
-                for (i, &(a, b)) in ranges.iter().enumerate() {
-                    if self.is_set() {
-                        return Ok(());
-                    }
-                    let chunk = crop(track, a, b);
-                    // Stereo clip IDs keep their channel through the recommendation index.
-                    let id = if pcm.system.is_some() {
-                        2 * (i as i64 + 1) + channel as i64
-                    } else {
-                        i as i64 + 1
-                    };
-                    if chunk.len() >= 2800
-                        && let Some(s) = sample(w, id, a, b, chunk, overlapping[i])?
-                    {
-                        all.push(s)
-                    }
-                    report(i as u32 + 1, total)
-                }
-            }
+            let all = review_samples(w, &entries, pcm, ended, self)?;
             self.analyze(w, &entries, all, Some(pcm), identity.as_ref())?
         } else {
             if samples.is_empty() {

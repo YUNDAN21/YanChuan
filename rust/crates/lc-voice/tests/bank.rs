@@ -246,3 +246,60 @@ fn low_grade_or_foreign_manual_samples_cannot_outvote_clear_evidence() {
     assert_eq!(b.people["k"].samples[3].support.len(), 1);
     assert!(!b.people["k"].samples[3].trusted());
 }
+
+#[test]
+fn short_deliberate_enrollment_is_one_source_and_does_not_change_auto_spacing() {
+    let a = sample(1, 0.);
+    let mut b = sample(2, 24.);
+    b.start = a.end;
+    b.end = b.start + 4.;
+    let clips = [a.clone(), b.clone()];
+    assert!(suggest(&[(1, clips.to_vec())].into()).is_empty());
+    let mut bank = Bank::default();
+    bank.enroll_selected("one".into(), "甲".into(), "recording", &clips)
+        .unwrap();
+    assert_eq!(bank.processed.len(), 1);
+    assert!(
+        bank.people["one"]
+            .samples
+            .iter()
+            .all(|s| s.core && s.support.is_empty())
+    );
+    assert!(
+        bank.enroll_selected("two".into(), "乙".into(), "other", &clips)
+            .is_err()
+    );
+    assert_eq!(bank.people.len(), 1);
+    for kind in 0..5 {
+        let mut b = b.clone();
+        match kind {
+            0 => b.start -= 0.1,
+            1 => b.vector = a.vector.clone(),
+            2 => b.vector = sample(3, 80.).vector,
+            3 => b.quality = 0.1,
+            _ => b.overlap = true,
+        }
+        let mut empty = Bank::default();
+        assert!(
+            empty
+                .enroll_selected("x".into(), "乙".into(), "one", &[a.clone(), b])
+                .is_err()
+        );
+        assert!(empty.people.is_empty() && empty.processed.is_empty());
+    }
+}
+
+#[test]
+fn library_prefers_independent_clips_and_checks_nearby_similarity() {
+    let first = sample(0, 0.);
+    let nearby = |angle| Sample { start: 4., end: 8., ..sample(4, angle) };
+    let short = [(1, vec![first.clone(), nearby(25.)])].into();
+    assert!(suggest(&short).is_empty());
+    assert_eq!(suggest_for_library(&short)[&1].len(), 2);
+    let weak = [(1, vec![first.clone(), nearby(56.)])].into();
+    assert!(suggest_for_library(&weak).is_empty());
+    let long = [(1, vec![first, nearby(25.), sample(2, 15.)])].into();
+    let preferred = suggest_for_library(&long);
+    assert_eq!(preferred[&1].len(), 2);
+    assert!(preferred[&1][0].clip.independent(&preferred[&1][1].clip));
+}

@@ -94,7 +94,7 @@ pub(crate) fn compress(path: &Path, kbps: u32, stop: &dyn Cancellation) -> Resul
     if !stereo_recording(&mut file).map_err(|_| invalid())? {
         return Ok(());
     }
-    if !matches!(kbps, 16 | 24 | 32) {
+    if !crate::config::supported_recording_kbps(kbps) {
         return Err(invalid());
     }
     let size = file.metadata().map_err(|_| invalid())?.len();
@@ -211,9 +211,13 @@ pub(crate) fn range(
 pub(crate) struct Playback(Option<((String, i64), File)>);
 impl Playback {
     pub fn open(&mut self, input: &File) -> Result<File> {
+        self.open_with(input, &lc_capture::StopSignal::default())
+    }
+
+    pub fn open_with(&mut self, input: &File, stop: &dyn Cancellation) -> Result<File> {
         let key = crate::file_input::identity(input).ok_or_else(invalid)?;
         if !self.0.as_ref().is_some_and(|(k, _)| *k == key) {
-            self.0 = Some((key, decode(input, &lc_capture::StopSignal::default())?));
+            self.0 = Some((key, decode(input, stop)?));
         }
         self.0
             .as_ref()
@@ -289,7 +293,7 @@ mod tests {
             assert!(compress(path, 16, &cancelled).is_err());
             assert_eq!(&fs::read(path).unwrap()[44..], raw);
             assert!(!dir.join(OPUS_FILENAME).exists());
-            for kbps in [16, 24, 32] {
+            for kbps in [16, 24, 32, 64] {
                 if !path.exists() {
                     fs::write(
                         path,

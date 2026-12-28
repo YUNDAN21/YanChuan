@@ -2,6 +2,7 @@ import type { BrowserMockSource, EmitMockEvent, RegisterMock } from '../../dev/m
 import { initial } from '../../model';
 import { backend_call, type LexiconBook } from '../../protocol/client';
 import type { Configuration, ModelDownload, ModelInventory, PromptTemplate } from '../../protocol/types';
+import { recordingBytesPerHour } from '../../protocol/recording';
 import { usesLocalAgent } from '../../protocol/profileCatalog';
 
 const defaultTemplates: PromptTemplate[] = [
@@ -78,11 +79,14 @@ export function registerMocks(register: RegisterMock, loadConfiguration = readBa
   register('window.configure', async ({ close_to_tray }, emit) => { await configure({ close_to_tray }, emit); return true; });
   register('appearance.set', async ({ mode }, emit) => { await configure({ appearance: mode }, emit); return true; });
   register('recordings.preview', ({ mode, count = 10 }) => preview(mode, count));
-  register('recordings.configure', async ({ mode, count = 10, confirmation }, emit) => {
+  register('recordings.configure', async ({ mode, count = 10, confirmation, kbps }, emit) => {
     const planned = preview(mode, count);
     if (planned.deletion_count > 0 && planned.token !== confirmation) throw new Error('待清理录音已变化，请重新预览后确认。');
     recordings -= planned.deletion_count;
-    return configure({ recording_retention: mode, recording_retention_count: count }, emit);
+    return configure({
+      recording_retention: mode, recording_retention_count: count,
+      ...(kbps !== undefined && { recording_kbps: kbps, recording_bytes_per_hour: recordingBytesPerHour(kbps) }),
+    }, emit);
   });
   register('profiles.save', async ({ profiles, selected_id }, emit) => {
     if (!profiles.length) throw new Error('至少保留一个 API 配置');

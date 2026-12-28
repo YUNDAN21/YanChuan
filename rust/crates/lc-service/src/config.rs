@@ -17,6 +17,11 @@ use crate::{AppearanceSettings, CaptionSettings, ConfigureChat, Result, ServiceE
 const INVALID_SETTINGS: &str = "设置文件格式无效";
 pub const RECORDING_BYTES_PER_HOUR: u64 = 16_000 * 4 * 3600 + 44;
 
+/// Zero keeps the original WAV. Other values are Opus targets per input track.
+pub const fn supported_recording_kbps(kbps: u32) -> bool {
+    matches!(kbps, 0 | 16 | 24 | 32 | 64)
+}
+
 pub(crate) fn read_settings(path: &Path) -> Result<Option<Map<String, Value>>> {
     match fs::read(path) {
         Ok(bytes) => serde_json::from_slice(&bytes)
@@ -182,7 +187,7 @@ impl MeetingSettings {
             }
         }
         let mut settings: Self = deserialize_settings(Value::Object(defaults))?;
-        if !matches!(settings.recording_kbps, 0 | 16 | 24 | 32) {
+        if !supported_recording_kbps(settings.recording_kbps) {
             settings.recording_kbps = 0;
         }
         validate_retention(

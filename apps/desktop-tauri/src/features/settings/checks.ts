@@ -8,6 +8,7 @@ import type { backend_call } from '../../protocol/client';
 import type { BackendPayloads } from '../../protocol/events';
 import type { ApiProfile, Configuration, ModelDownload } from '../../protocol/types';
 import { CaptionTranslationSettings, ProfilesView, SettingsView } from './index';
+import { RecordingRetention } from './RecordingRetention';
 import { diagnosticsConnectionState } from './SettingsView';
 import { captionDraft, configureRecording, defaultTemplateBody, downloadProgress, recordingParams } from './settingsOperations';
 import { checkTerms, parseTerms, readTermsFile, serializeTerms } from './lexicon';
@@ -125,13 +126,17 @@ export async function runChecks() {
   const afterCancel = await mocks.call('recordings.preview', retain);
   check(afterCancel.token === preview.token && config.recording_retention === 'none', '仅预览时改变了录音或保留设置');
   await expectError(() => configureRecording(retain, 'expired', call), '重新预览');
-  const retained = await configureRecording(retain, preview.token, call);
+  const retained = await configureRecording({ ...retain, kbps: 64 }, preview.token, call);
+  check(retained.recording_kbps === 64 && retained.recording_bytes_per_hour === 57_600_000, '每路 64 kbps 录音设置未保存');
+  const quality = renderToStaticMarkup(createElement(RecordingRetention, { configuration: retained, connected: true, busy: false }));
+  check(quality.includes('每路 64 kbps · Opus') && quality.includes('128 kbps') && quality.includes('57.6 MB'), '双路码率或容量估算错误');
   check(retained.recording_retention === 'recent' && retained.close_to_tray, '确认录音设置未保留其他配置');
   check((await mocks.call('recordings.preview', retain)).deletion_count === 0, '确认后未落实预览范围');
   const keepAll = recordingParams('all', '999');
   const noDeletion = await mocks.call('recordings.preview', keepAll);
   check(noDeletion.deletion_count === 0, '全部保留不应删除录音');
-  await configureRecording(keepAll, noDeletion.token, call);
+  const all = await configureRecording(keepAll, noDeletion.token, call);
+  check(all.recording_kbps === 64, '仅修改保留方式不应重置录音音质');
 
   const draft = createProfileDraft(providers[0]);
   const synthetic = 'fixture-' + draft.id;

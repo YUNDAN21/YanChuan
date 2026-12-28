@@ -7,6 +7,43 @@ use lc_service::{
 use serde_json::{Map, Value, json};
 
 #[test]
+fn recording_quality_preserves_per_track_rate_and_rejects_out_of_range_values() {
+    struct RecordingRoutes;
+    impl ServiceFacade for RecordingRoutes {
+        fn redact(&self, text: &str) -> String {
+            text.to_owned()
+        }
+        fn configure_recording_quality(
+            &self,
+            _: &str,
+            _: i64,
+            _: Option<&str>,
+            kbps: Option<u32>,
+        ) -> Result<lc_service::Configuration> {
+            let settings = lc_service::MeetingSettings {
+                recording_kbps: kbps.unwrap_or_default(),
+                ..Default::default()
+            };
+            Ok(settings.configuration(&Default::default(), &Default::default(), Default::default()))
+        }
+    }
+    let router = Router::new(&RecordingRoutes);
+    let configure = |kbps: u64| {
+        let params = json!({"mode":"all","kbps":kbps});
+        router.dispatch("recordings.configure", params.as_object().unwrap())
+    };
+    let saved = configure(64).unwrap();
+    assert_eq!(saved["recording_kbps"], 64);
+    assert_eq!(saved["recording_bytes_per_hour"], 57_600_000);
+    for kbps in [65, 4_294_967_360] {
+        assert_eq!(
+            configure(kbps).unwrap_err(),
+            ServiceError::request_failed("请选择录音音质。")
+        );
+    }
+}
+
+#[test]
 fn speaker_routes_preserve_request_and_operation() {
     struct VoiceRoutes;
     impl ServiceFacade for VoiceRoutes {
@@ -25,6 +62,12 @@ fn speaker_routes_preserve_request_and_operation() {
         "voiceprints.clip",
         "voiceprints.configure",
         "voiceprints.download",
+        "voiceprints.recordings",
+        "voiceprints.excerpts",
+        "voiceprints.recommendations",
+        "voiceprints.preview",
+        "voiceprints.release",
+        "voiceprints.add",
         "voiceprints.enroll",
         "voiceprints.undo",
         "voiceprints.rename",

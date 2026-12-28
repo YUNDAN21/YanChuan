@@ -94,6 +94,69 @@ fn stale() -> ServiceError {
     err("原录音或会议已变化，请重新识别发言人。")
 }
 
+pub(super) struct Restored {
+    pub picks: BTreeMap<u32, Vec<Pick>>,
+    pub links: BTreeMap<i64, i64>,
+    reviewed: BTreeMap<i64, u32>,
+}
+
+pub(super) fn rebuild(
+    data: &str,
+    entries: &[TranscriptEntry],
+    source: &(String, i64),
+    pcm: &ReviewAudio,
+    worker: &mut impl Extractor,
+    progress: &impl ReviewProgress,
+) -> Result<Restored> {
+    let index: Index = serde_json::from_str(data).map_err(|_| stale())?;
+    if index.version != 1
+        || &index.source != source
+        || index.model != lc_voice::MODEL
+        || index.groups.len() > 64
+        || index.last != (entries.len(), entries.last().ok_or_else(stale)?.id)
+    {
+        return Err(stale());
+    }
+    let mut picks = BTreeMap::new();
+    let mut seen = BTreeSet::new();
+    let mut report = progress.stage("正在加载发言片段");
+    let total = index.groups.len() as u32;
+    for (i, (group, ranges)) in index.groups.into_iter().enumerate() {
+        if group == 0 || !(2..=3).contains(&ranges.len()) {
+            return Err(stale());
+        }
+        let mut items = Vec::new();
+        for r in ranges {
+            if progress.is_set() {
+                return Err(err("已停止加载发言片段"));
+            }
+            if r.start < 0.
+                || r.end <= r.start
+                || r.end - r.start > 5.001
+                || r.end > pcm.len() as f64 / 16000. + 0.02
+                || !seen.insert(r.id)
+            {
+                return Err(stale());
+            }
+            let raw = crop(pcm.for_clip(r.id), r.start, r.end);
+            let clip = sample(worker, r.id, r.start, r.end, raw, false)?.ok_or_else(stale)?;
+            items.push(Pick {
+                clip,
+                score: r.score,
+                agreement: r.agreement,
+                margin: r.margin,
+            });
+        }
+        picks.insert(group, items);
+        report(i as u32 + 1, total);
+    }
+    Ok(Restored {
+        picks,
+        links: index.links,
+        reviewed: index.reviewed,
+    })
+}
+
 impl Task {
     pub(super) fn restore(&self) -> Result<()> {
         let mut worker =
@@ -103,58 +166,33 @@ impl Task {
 
     pub(super) fn restore_with(&self, worker: &mut impl Extractor) -> Result<()> {
         let data = self.store.review_index()?.ok_or_else(stale)?;
-        let index: Index = serde_json::from_str(&data).map_err(|_| stale())?;
         let entries = self.store.entries(0, None)?;
-        if index.version != 1
-            || index.model != lc_voice::MODEL
-            || index.groups.len() > 64
-            || index.last != (entries.len(), entries.last().ok_or_else(stale)?.id)
-        {
-            return Err(stale());
-        }
         self.message("正在读取原录音…");
         let (pcm, identity) = audio(&self.store, self, &entries)?.ok_or_else(stale)?;
-        if identity.as_ref() != Some(&index.source) {
-            return Err(stale());
-        }
-        let mut picks = BTreeMap::new();
-        let mut clips = BTreeMap::new();
-        let mut progress = self.stage("正在恢复推荐片段");
-        let total = index.groups.len() as u32;
-        for (i, (group, ranges)) in index.groups.into_iter().enumerate() {
-            if group == 0 || !(2..=3).contains(&ranges.len()) {
-                return Err(stale());
-            }
-            let mut items = Vec::new();
-            for r in ranges {
-                if self.is_set() {
-                    return Err(err("已停止恢复推荐片段"));
-                }
-                if r.start < 0.
-                    || r.end <= r.start
-                    || r.end - r.start > 5.001
-                    || r.end > pcm.len() as f64 / 16000. + 0.02
-                    || clips.contains_key(&r.id)
-                {
-                    return Err(stale());
-                }
-                let raw = crop(pcm.for_clip(r.id), r.start, r.end);
-                let clip = sample(worker, r.id, r.start, r.end, raw, false)?.ok_or_else(stale)?;
-                clips.insert(r.id, as_pcm(raw));
-                items.push(Pick {
-                    clip,
-                    score: r.score,
-                    agreement: r.agreement,
-                    margin: r.margin,
-                });
-            }
-            if self.bank.enrollment_conflict(&items).is_none() {
-                picks.insert(group, items);
-            }
-            progress(i as u32 + 1, total);
-        }
-        let ids: BTreeSet<_> = picks.values().flatten().map(|p| p.clip.id).collect();
-        clips.retain(|id, _| ids.contains(id));
+        let Restored {
+            mut picks,
+            links,
+            reviewed,
+        } = rebuild(
+            &data,
+            &entries,
+            &identity.ok_or_else(stale)?,
+            &pcm,
+            worker,
+            self,
+        )?;
+        picks.retain(|_, items| self.bank.enrollment_conflict(items).is_none());
+        let clips = picks
+            .values()
+            .flatten()
+            .map(|p| {
+                let clip = &p.clip;
+                (
+                    clip.id,
+                    as_pcm(crop(pcm.for_clip(clip.id), clip.start, clip.end)),
+                )
+            })
+            .collect();
         self.commit(false, |_| {
             if self.store.review_index()?.as_deref() != Some(data.as_str()) {
                 return Err(stale());
@@ -163,13 +201,13 @@ impl Task {
                 job.picks = picks;
                 job.clips = clips;
                 job.split = pcm.system.is_some();
-                job.reviewed = index.reviewed;
-                job.restored_links = index.links;
+                job.reviewed = reviewed;
+                job.restored_links = links;
                 // A cropped preview is not an observation of a full utterance.
                 job.by_entry.clear();
                 job.status = match job.picks.len() {
-                    0 => "没有待保存的推荐片段".into(),
-                    n => format!("已恢复 {n} 组推荐片段"),
+                    0 => "本场暂无可用于添加声纹的发言片段。".into(),
+                    n => format!("已加载 {n} 组发言片段。"),
                 };
             });
             Ok(())

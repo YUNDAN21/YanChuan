@@ -104,14 +104,40 @@ pub struct Pick {
     pub agreement: f32,
     pub margin: f32,
 }
+fn seed_score(s: &Sample, agreement: f32, margin: f32) -> f32 {
+    45. * agreement
+        + 20. * (margin / 0.32).min(1.)
+        + 25. * s.quality
+        + 10. * (s.seconds / 4.).min(1.)
+}
+
 pub fn suggest(groups: &BTreeMap<u32, Vec<Sample>>) -> BTreeMap<u32, Vec<Pick>> {
+    rank_seeds(groups, false)
+}
+
+/// Prefer well separated samples. Short turns may be used only for explicit
+/// enrollment, with the stronger similarity required by enroll_selected.
+pub fn suggest_for_library(groups: &BTreeMap<u32, Vec<Sample>>) -> BTreeMap<u32, Vec<Pick>> {
+    let mut picks = suggest(groups);
+    if picks.len() < groups.len() {
+        for (group, choices) in rank_seeds(groups, true) {
+            picks.entry(group).or_insert(choices);
+        }
+    }
+    picks
+}
+
+fn rank_seeds(groups: &BTreeMap<u32, Vec<Sample>>, nearby: bool) -> BTreeMap<u32, Vec<Pick>> {
+    let compatible = |s: &Sample, x: &Sample| {
+        s.independent(x) || (nearby && s.id != x.id && (s.end <= x.start || x.end <= s.start))
+    };
     let mut ranked = BTreeMap::new();
     for (&g, pool) in groups {
         let mut items = vec![];
         for s in pool.iter().filter(|s| s.seed()) {
             let mut scores: Vec<_> = pool
                 .iter()
-                .filter(|x| x.seed() && s.independent(x))
+                .filter(|x| x.seed() && compatible(s, x))
                 .map(|x| s.similarity(x))
                 .filter(|&t| t < 0.995)
                 .collect();
@@ -148,10 +174,7 @@ pub fn suggest(groups: &BTreeMap<u32, Vec<Sample>>) -> BTreeMap<u32, Vec<Pick>> 
             if margin < 0.08 {
                 continue;
             }
-            let score = 45. * agreement
-                + 20. * (margin / 0.32).min(1.)
-                + 25. * s.quality
-                + 10. * (s.seconds / 4.).min(1.);
+            let score = seed_score(s, agreement, margin);
             choices.push(Pick {
                 clip: s.clone(),
                 score,
@@ -167,7 +190,12 @@ pub fn suggest(groups: &BTreeMap<u32, Vec<Sample>>) -> BTreeMap<u32, Vec<Pick>> 
         let mut picked: Vec<Pick> = vec![];
         for p in choices {
             if picked.iter().all(|q| {
-                p.clip.independent(&q.clip) && (0.5..0.995).contains(&p.clip.similarity(&q.clip))
+                let min = if p.clip.independent(&q.clip) {
+                    0.50
+                } else {
+                    0.60
+                };
+                compatible(&p.clip, &q.clip) && (min..0.995).contains(&p.clip.similarity(&q.clip))
             }) {
                 picked.push(p);
                 if picked.len() == 3 {
@@ -284,6 +312,66 @@ impl Bank {
     }
 
     pub fn enroll(&mut self, id: String, name: String, meeting: &str, picks: &[Pick]) -> bool {
+        self.insert_core(id, name, meeting, picks, true)
+    }
+
+    /// Deliberately selected excerpts can be adjacent (e.g. a short microphone
+    /// recording). They are a single source, never independent support votes.
+    pub fn enroll_selected(
+        &mut self,
+        id: String,
+        name: String,
+        source: &str,
+        samples: &[Sample],
+    ) -> Result<(), &'static str> {
+        if !(2..=3).contains(&samples.len()) || samples.iter().any(|s| !s.seed()) {
+            return Err("请选择 2～3 段清晰的发言，每段至少包含 2 秒人声。");
+        }
+        let mut picks = Vec::new();
+        for (i, s) in samples.iter().enumerate() {
+            let mut agreement = 1_f32;
+            for (j, other) in samples.iter().enumerate() {
+                if i == j {
+                    continue;
+                }
+                let similarity = s.similarity(other);
+                if s.id == other.id
+                    || (s.start < other.end && other.start < s.end)
+                    || similarity >= 0.995
+                {
+                    return Err("片段重复或时间重叠，请选择不同的发言。");
+                }
+                let minimum = if s.independent(other) { 0.50 } else { 0.60 };
+                if similarity < minimum {
+                    return Err("所选片段的声音差异较大，请试听并选择同一人的发言。");
+                }
+                agreement = agreement.min(similarity);
+            }
+            let margin = agreement - self.identify(s).similarity.max(0.);
+            picks.push(Pick {
+                clip: s.clone(),
+                score: seed_score(s, agreement, margin),
+                agreement,
+                margin,
+            });
+        }
+        if self.enrollment_conflict(&picks).is_some() || picks.iter().any(|p| p.margin < 0.08) {
+            return Err("所选声音与已有声纹相似，请核对声纹库中的姓名或更换片段。");
+        }
+        if !self.insert_core(id, name, source, &picks, false) {
+            return Err("声纹库中已有同名记录，请使用其他姓名。");
+        }
+        Ok(())
+    }
+
+    fn insert_core(
+        &mut self,
+        id: String,
+        name: String,
+        meeting: &str,
+        picks: &[Pick],
+        require_spacing: bool,
+    ) -> bool {
         if name.trim().is_empty()
             || self.people.contains_key(&id)
             || self
@@ -300,7 +388,7 @@ impl Bank {
                 || p.margin < 0.08
                 || p.agreement < 0.5
                 || picks[..i].iter().any(|q| {
-                    !p.clip.independent(&q.clip)
+                    (require_spacing && !p.clip.independent(&q.clip))
                         || !(0.5..0.995).contains(&p.clip.similarity(&q.clip))
                 })
             {

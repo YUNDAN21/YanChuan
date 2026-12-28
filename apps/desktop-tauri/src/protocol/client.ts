@@ -1,6 +1,7 @@
 import { invoke } from '../bridge';
 import type { BackendSubscription } from './events';
 import type {
+  VoiceRecording, VoiceSelection, VoiceEnrollment, VoiceAnalysis,
   ApiProfile, AudioSource, AudioSourceState, CaptionPresentation, CaptionSettings, CaptionState, CaptionVisibility,
   ChatContextState, ChatContextUsage, ChatConversation, Configuration, DeletedMeeting, DeviceInfo,
   ExportStatus, Hello, InputSelection, MeetingContent, MeetingData, MeetingItem, MeetingMetadata,
@@ -63,7 +64,7 @@ export interface BackendMethods {
   'profiles.agent_catalog': Method<{ connection: string; executable?: string; include_models?: boolean }, ProfileModelCatalog>;
   'profiles.models': Method<{ base_url: string; api_key?: string; protocol?: string }, string[]>;
   'profiles.save': Method<{ profiles: ApiProfile[]; selected_id: string }, boolean>;
-  'recordings.configure': Method<Retention & { confirmation?: string | null; kbps?: number }, Configuration>;
+  'recordings.configure': Method<Retention & { confirmation?: string | null; kbps?: Configuration['recording_kbps'] }, Configuration>;
   'recordings.preview': Method<Retention, RecordingRetentionPreview>;
   'schedule.set': Method<{ minutes: number; automatic: boolean }, boolean>;
   'session.source': Method<{ source: AudioSource; session_id: string | null }, AudioSourceState>;
@@ -77,6 +78,12 @@ export interface BackendMethods {
   'voiceprints.forget': Method<{revision:number;person:string},boolean>;
   'voiceprints.undo': Method<{revision:number},boolean>;
   'voiceprints.clip': Method<{meeting_id:string;generation:number;id:number},number[]>;
+  'voiceprints.recordings': Method<NoParams, VoiceRecording[]>;
+  'voiceprints.excerpts': Method<{meeting_id: string; auto?: boolean; refresh?: boolean}, VoiceSelection>;
+  'voiceprints.recommendations': Method<{token: string; cancel?: boolean}, VoiceAnalysis>;
+  'voiceprints.preview': Method<{token: string; id: number}, number[]>;
+  'voiceprints.release': Method<{token: string}, boolean>;
+  'voiceprints.add': Method<VoiceEnrollment, boolean>;
   'voiceprints.enroll': Method<{meeting_id:string;generation:number;revision:number;group:number;ids:number[];name:string},boolean>;
   'speakers.correct': Method<{meeting_id:string;revision:number;entry_id:number;scope:'entry'|'reset'|'group'|'undo_group'|'rename'|'move'|'merge';name:string;identity?:string;target_group?:number;anchor?:number},Speakers>;
   'speakers.analyze': Method<{meeting_id:string;restore?:boolean},boolean>;

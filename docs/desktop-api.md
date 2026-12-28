@@ -38,6 +38,9 @@ Tauri 启动时连接后台并读取会议列表，音频设备按需在设置�
 | `voiceprints.list` | 返回启用状态、模型目录、下载进度、库版本、当前任务和样本元数据 |
 | `voiceprints.configure`、`voiceprints.download` | 库 `revision`，配置时还需要 `enabled` 和绝对目录 `models` |
 | `voiceprints.clip`、`voiceprints.enroll` | 当前会议和任务编号，试听按片段 ID，建档需提交选样及姓名 |
+| `voiceprints.recordings`、`voiceprints.excerpts` | 列出可用的历史录音，按 `meeting_id` 获取片段和临时 `token`。可选 `auto` 请求推荐，`refresh` 请求重新分析 |
+| `voiceprints.recommendations`、`voiceprints.preview`、`voiceprints.release` | 按 `token` 查询推荐进度或取消分析（`cancel`），试听另传片段 `id`，结束选段时释放临时数据 |
+| `voiceprints.add` | 传库版本 `revision` 和姓名 `name`。历史会议传 `token` 和选中的 `ids`，导入录音和麦克风录音传 `clips`（每段含 `start` 和 `pcm`）。不改动原会议 |
 | `voiceprints.rename`、`voiceprints.forget`、`voiceprints.undo` | 库 `revision`，前两项传档案编号 `person`，改名另传 `name` |
 | `transcript.review`、`transcript.edit` | 当前会议与发言 ID，更正时附带修订号与操作 |
 | `transcript.segments` | Rust 接收 `meeting_id`，查询分段修订号、可撤销操作与涉及的发言。可选 `entry_id` 获取该句每 20 ms 的录音能量，或传 `edit` 执行 `split`、`merge`、`undo`。操作成功后推送 `meeting.resegmented`，更新本场会议快照并保留问答。拆分位置按 UTF-16 偏移，时间按录音起点计算秒数。 |
@@ -63,7 +66,7 @@ Tauri 启动时连接后台并读取会议列表，音频设备按需在设置�
 | `configuration.get` | 本地配置，含 API 密钥，勿记录 |
 | `recordings.preview` | `mode`: none / recent / all，整数 `count`（1–999，默认 10）；返回 `token`、`deletion_count`、`total_bytes`，不保存、不删除 |
 | `recordings.read` | Rust 桌面端在 `hello.playback` 为 true 时可读取当前会议录音。传入 `meeting_id`、字节偏移 `offset` 和长度 `length`（0 至 131072），返回文件总字节数 `size`、媒体类型 `mime` 和字节数组 `bytes`。长度为 0 时只读文件信息。录制及转写期间不可用，导入文件需与原文件记录相符 |
-| `recordings.configure` | 同一 `mode`、`count` 与预览的 `confirmation` token；存在待删除录音时必须确认且清理范围未变化，成功后保存设置并清理 |
+| `recordings.configure` | 沿用预览的 `mode`、`count` 和 `confirmation` token。Rust 桌面端可另传每路码率 `kbps`，省略时保留原音质。有待删除录音时须确认且清理范围未变化，成功后保存设置并清理 |
 | `profiles.save` | `profiles` 列表和 `selected_id`，先校验再原子保存 |
 | `profiles.select` | 配置 `id`；当前总结任务保持旧客户端快照 |
 | `profiles.models` | `base_url`、`api_key`、`protocol`；返回去重排序的模型 ID 列表，允许使用未保存草稿，不需要填写 model |
@@ -322,7 +325,9 @@ WinUI 的“API 配置”中点击“获取模型列表”，随后在模型框�
 
 会议设置 `recording_retention` 支持 `none`（默认不保存）、`recent` 和 `all`；`recording_retention_count` 为 1–999 的整数，默认 10，选择 recent 时使用。旧配置缺少字段时按 none / 10 处理。它们随现有会议设置持久化，不是密钥字段。`configuration` 还提供 `recording_directory` 和 `recording_bytes_per_hour`，供界面呈现位置与大小。
 
-只保存实时会议实际接收的混合单声道 16 kHz 音频，包括切换音源后的内容。文件固定为该会议目录下的 `recording.wav`，16-bit PCM WAV，与 PcmSpool 使用相同量化和时间线。实测十分钟为 19,200,044 字节，每小时约 115.2 MB（109.9 MiB）。字幕模式和文件导入不保存、不复制、不占保留数量。录音不进入 Markdown / JSON 内容导出，也不进入安装包或公开源码。
+Rust 桌面端将麦克风和系统声音分轨保存在同一份 16 kHz 双声道录音中。`recordings.configure` 的整数参数 `kbps` 对应配置字段 `recording_kbps`。0（默认）保留 PCM16 格式的 `recording.wav`，每小时约 230.4 MB。16、24、32、64 分别指定每路 Opus 的目标码率，单位为 kbps。双路估算大小分别为每小时 14.4、21.6、28.8、57.6 MB，实际大小随内容变化。新设置从下一场录制起生效。会后由本机 FFmpeg 压缩到 `recording.opus`，压缩失败时保留 WAV。
+
+旧版 Python 服务只保存实时会议实际接收的混合单声道 16 kHz 音频，包括切换音源后的内容。文件固定为该会议目录下的 `recording.wav`，16-bit PCM WAV，与 PcmSpool 使用相同量化和时间线。实测十分钟为 19,200,044 字节，每小时约 115.2 MB（109.9 MiB）。字幕模式和文件导入不保存、不复制、不占保留数量。录音不进入 Markdown / JSON 内容导出，也不进入安装包或公开源码。
 
 `livecaptions_meetings.MeetingRecording(directory, on_error)` 流式接收 PCM16 字节，增量更新 WAV 长度，不积累整场音频。采集包 `RecordingBacklog` 将混合 PCM 同时交给临时 PcmSpool 和可注入录音写入器；关闭前仍可从 spool 补读，关闭后释放临时文件。录音写入失败只报告一条 error，转写继续，已写出的部分保留。下次服务启动调用 `repair_recording`，按实际文件长度修复未完成的 WAV 头；不保证断电或物理介质损坏后的数据恢复。WAV 采用 RIFF 格式，单文件上限约 4 GiB（约 37 小时），达到上限时按写入失败处理并保留已有录音。
 

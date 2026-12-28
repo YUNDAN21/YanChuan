@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { OPUS_TRACK_KBPS, recordingBytesPerHour, type RecordingKbps } from '../../protocol/recording';
 import { backend_call } from '../../protocol/client';
 import type { Configuration, RecordingRetentionPreview } from '../../protocol/types';
 import { InfoBar } from '../../ui/InfoBar';
@@ -13,7 +14,7 @@ export function RecordingRetention({ configuration, connected, busy }: {
 }) {
   const { recording_retention: savedMode, recording_retention_count: savedCount } = configuration;
   const savedQuality = configuration.recording_kbps ?? 0;
-  const [quality, setQuality] = useState<number>(savedQuality);
+  const [quality, setQuality] = useState<RecordingKbps>(savedQuality);
   useEffect(() => setQuality(savedQuality), [savedQuality]);
   const [mode, setMode] = useState(savedMode);
   const [count, setCount] = useState(String(savedCount));
@@ -75,14 +76,17 @@ export function RecordingRetention({ configuration, connected, busy }: {
         {mode === 'recent' && <><input className="ui-input" aria-label="保留最近多少场录音" type="number" min={1} max={999} step={1}
           value={count} disabled={locked} onChange={event => setCount(event.currentTarget.value)} /><span>场</span></>}
         {mode !== 'none' && <label>录音音质　<select className="ui-select" aria-label="录音音质" value={quality}
-          disabled={locked} onChange={e => setQuality(Number(e.currentTarget.value))}>
+          disabled={locked} onChange={e => {
+            const selected = Number(e.currentTarget.value);
+            setQuality(OPUS_TRACK_KBPS.find(k => k === selected) ?? 0);
+          }}>
           <option value={0}>原音 · WAV</option>
-          {[32, 24, 16].map(k => <option key={k} value={k}>每路 {k} kbps · Opus</option>)}
+          {OPUS_TRACK_KBPS.map(k => <option key={k} value={k}>每路 {k} kbps · Opus</option>)}
         </select></label>}
         <button className="ui-button" type="submit" disabled={locked}>保存</button>
       </div>
       <p>仅适用于实时录制。{mode !== 'none' && <>麦克风与系统声音分轨保存，回听时可切换音源。<br />
-        双路每小时约 {(quality === 0 ? 230.4 : quality * 0.9).toFixed(1)} MB。{quality !== 0 &&
+        双路{quality !== 0 && `合计 ${quality * 2} kbps，`}每小时约 {(recordingBytesPerHour(quality) / 1_000_000).toFixed(1)} MB。{quality !== 0 &&
           '会后使用本机 FFmpeg 压缩，实际大小随内容变化。较低码率可能影响会后发言人识别。'}<br /></>}
         录音按会议保存在 {configuration.recording_directory}。清理录音不影响会议记录。<br />
         新设置从下次录制起生效。选择「不保存」仍会保留当前录音。</p>

@@ -123,6 +123,12 @@ impl<'a> Router<'a> {
             | "voiceprints.list"
             | "voiceprints.configure"
             | "voiceprints.download"
+            | "voiceprints.recordings"
+            | "voiceprints.excerpts"
+            | "voiceprints.recommendations"
+            | "voiceprints.preview"
+            | "voiceprints.release"
+            | "voiceprints.add"
             | "voiceprints.enroll"
             | "voiceprints.forget"
             | "voiceprints.rename"
@@ -193,9 +199,9 @@ impl<'a> Router<'a> {
                         .get("kbps")
                         .map(|v| {
                             v.as_u64()
-                                .filter(|v| matches!(v, 0 | 16 | 24 | 32))
+                                .and_then(|v| u32::try_from(v).ok())
+                                .filter(|v| lc_service::config::supported_recording_kbps(*v))
                                 .ok_or_else(|| ServiceError::request_failed("请选择录音音质。"))
-                                .map(|v| v as u32)
                         })
                         .transpose()?;
                     encode(service.configure_recording_quality(

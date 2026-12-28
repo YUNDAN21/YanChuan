@@ -1,3 +1,4 @@
+import { recordingBytesPerHour } from './protocol/recording';
 import type { BackendEventEnvelope } from './protocol/events';
 import type {
   AudioSourceState, ChatContextState, ChatConversation, ChatMessage, ChatPreview, Configuration, DeviceInfo, Hello,
@@ -52,7 +53,7 @@ export const initial: DesktopSnapshot = {
     automatic_summary: true, interval_minutes: 5, api_profiles: [], selected_api_profile: 'default',
     prompt_templates: [], selected_prompt_template: 'general', close_to_tray: false, chat_api_profile: null,
     chat_context_tokens: 272000, chat_model: '', chat_reasoning_effort: 'default', recording_retention: 'none',
-    recording_retention_count: 10, recording_directory: '', recording_bytes_per_hour: 115200044,
+    recording_retention_count: 10, recording_directory: '', recording_bytes_per_hour: recordingBytesPerHour(0), recording_kbps: 0,
   },
   chat: [], chat_activity: '', chat_context: emptyChatContext, chat_preview: null,
 };

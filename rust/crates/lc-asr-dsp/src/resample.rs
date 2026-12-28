@@ -204,6 +204,16 @@ fn dot(left: &[f64], right: impl Iterator<Item = f64>) -> f64 {
         .fold(0.0, |sum, (left, right)| sum + left * right)
 }
 
+/// Input frames needed on either side of a packet, and the alignment
+/// period that preserves the phase of the 16 kHz polyphase filter.
+pub fn context_16k(rate: u32) -> (usize, usize) {
+    let input = rate as usize;
+    let period = input / gcd(16_000, input);
+    // The kernel in design() spans 10 samples on either side in the
+    // slower clock. Include one more for rounded packet positions.
+    ((11 * input.max(16_000)).div_ceil(16_000), period)
+}
+
 pub fn to_16k<T: ResampleSample>(samples: &[T], rate: u32) -> Vec<T> {
     resample_poly(samples, 16_000, rate as usize)
 }

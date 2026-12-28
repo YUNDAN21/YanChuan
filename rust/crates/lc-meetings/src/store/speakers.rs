@@ -552,8 +552,10 @@ impl MeetingStore {
 
     /// A versioned index into the original audio, never audio or voice vectors.
     pub fn review_index(&self) -> Result<Option<String>> {
-        let inner = self.inner.lock();
-        let db = inner.db()?;
+        Self::read_review_index(self.inner.lock().db()?)
+    }
+
+    pub(super) fn read_review_index(db: &Connection) -> Result<Option<String>> {
         if !has_review_table(db)? {
             return Ok(None);
         }

@@ -1,11 +1,11 @@
 use super::*;
 // Sort once. The prefix maximum excludes expired intervals even for nested speech.
-struct Intervals {
+pub(super) struct Intervals {
     order: Vec<usize>,
     ends: Vec<f64>,
 }
 impl Intervals {
-    fn new(rows: &[Sample]) -> Self {
+    pub(super) fn new(rows: &[Sample]) -> Self {
         let mut order: Vec<_> = (0..rows.len()).collect();
         order.sort_by(|&i, &j| rows[i].start.total_cmp(&rows[j].start));
         let mut end = f64::NEG_INFINITY;
@@ -17,6 +17,24 @@ impl Intervals {
             })
             .collect();
         Self { order, ends }
+    }
+    pub(super) fn mixed(
+        &self,
+        entries: &[TranscriptEntry],
+        rows: &[Sample],
+        original: &Speakers,
+        stop: &dyn Cancellation,
+    ) -> Result<BTreeSet<usize>> {
+        let mut mixed = BTreeSet::new();
+        for e in entries {
+            if original.sources.get(&e.id) == Some(&TurnSource::Mixed) {
+                if stop.is_set() {
+                    return Err(err("已停止识别发言人"));
+                }
+                mixed.extend(self.intersect(rows, e));
+            }
+        }
+        Ok(mixed)
     }
     fn intersect<'a>(
         &'a self,
@@ -83,6 +101,96 @@ fn align(
     }
     Ok(result)
 }
+pub(super) fn group_rows(
+    entries: &[TranscriptEntry],
+    rows: &[Sample],
+    pcm: Option<&ReviewAudio>,
+    stop: &dyn Cancellation,
+) -> Result<Vec<u32>> {
+    let split = pcm.is_some_and(|p| p.system.is_some());
+    let cached: BTreeMap<_, _> = entries
+        .iter()
+        .filter_map(|e| Some((e.id, lane(e)?)))
+        .collect();
+    let mut groups = vec![0; rows.len()];
+    let mut offset = 0;
+    for channel in 0..2 {
+        let selected: Vec<_> = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| {
+                let route = if split {
+                    (r.id & 1) as usize
+                } else if pcm.is_none() {
+                    cached.get(&r.id).copied().unwrap_or(0)
+                } else {
+                    0
+                };
+                route == channel
+            })
+            .collect();
+        if selected.is_empty() {
+            continue;
+        }
+        let vectors = selected
+            .iter()
+            .map(|(_, r)| r.vector.as_slice())
+            .collect::<Vec<_>>();
+        let ids = cluster(&vectors, &|| stop.is_set())
+            .ok_or_else(|| err("无法区分这场会议的发言人。"))?;
+        for ((i, _), id) in selected.into_iter().zip(ids) {
+            groups[i] = id + offset
+        }
+        offset = groups.iter().copied().max().unwrap_or(0);
+    }
+    Ok(groups)
+}
+
+pub(super) fn candidates(
+    w: &mut impl Extractor,
+    rows: &[Sample],
+    groups: &[u32],
+    pcm: Option<&ReviewAudio>,
+    mixed: &BTreeSet<usize>,
+    stop: &dyn Cancellation,
+) -> Result<BTreeMap<u32, Vec<Sample>>> {
+    let mut pools = BTreeMap::<u32, Vec<usize>>::new();
+    for (i, (r, &g)) in rows.iter().zip(groups).enumerate() {
+        if !r.overlap && !mixed.contains(&i) && r.end - r.start >= 3. {
+            pools.entry(g).or_default().push(i)
+        }
+    }
+    let mut crops = BTreeMap::new();
+    for (g, indices) in pools {
+        let count = indices.len().min(24);
+        let mut clips = vec![];
+        for j in 0..count {
+            if stop.is_set() {
+                return Err(err("已停止识别发言人"));
+            }
+            let r = &rows[indices[j * (indices.len() - 1) / (count - 1).max(1)]];
+            if let Some(pcm) = pcm {
+                let center = (r.start + r.end) * 0.5;
+                let len = (r.end - r.start - 0.2).min(5.) * 0.5;
+                if let Some(s) = sample(
+                    w,
+                    r.id,
+                    center - len,
+                    center + len,
+                    crop(pcm.for_clip(r.id), center - len, center + len),
+                    false,
+                )? {
+                    clips.push(s);
+                }
+            } else {
+                clips.push(r.clone())
+            }
+        }
+        crops.insert(g, clips);
+    }
+    Ok(crops)
+}
+
 impl Task {
     pub(super) fn analyze(
         &self,
@@ -97,41 +205,7 @@ impl Task {
         }
         self.message("正在按声音分组…");
         let split = pcm.is_some_and(|p| p.system.is_some());
-        let cached: BTreeMap<_, _> = entries
-            .iter()
-            .filter_map(|e| Some((e.id, lane(e)?)))
-            .collect();
-        let mut groups = vec![0; rows.len()];
-        let mut offset = 0;
-        for channel in 0..2 {
-            let selected: Vec<_> = rows
-                .iter()
-                .enumerate()
-                .filter(|(_, r)| {
-                    let route = if split {
-                        (r.id & 1) as usize
-                    } else if pcm.is_none() {
-                        cached.get(&r.id).copied().unwrap_or(0)
-                    } else {
-                        0
-                    };
-                    route == channel
-                })
-                .collect();
-            if selected.is_empty() {
-                continue;
-            }
-            let vectors = selected
-                .iter()
-                .map(|(_, r)| r.vector.as_slice())
-                .collect::<Vec<_>>();
-            let ids = cluster(&vectors, &|| self.is_set())
-                .ok_or_else(|| err("无法区分这场会议的发言人。"))?;
-            for ((i, _), id) in selected.into_iter().zip(ids) {
-                groups[i] = id + offset
-            }
-            offset = groups.iter().copied().max().unwrap_or(0);
-        }
+        let groups = group_rows(entries, &rows, pcm, self)?;
         let intervals = Intervals::new(&rows);
         let mut conflicts = BTreeSet::new();
         let map = if pcm.is_some() {
@@ -154,50 +228,11 @@ impl Task {
                 .collect()
         };
         let original = self.store.speakers()?.unwrap_or_default();
-        let mut pools = BTreeMap::<u32, Vec<usize>>::new();
-        let mut mixed = BTreeSet::new();
-        for e in entries {
-            if original.sources.get(&e.id) == Some(&TurnSource::Mixed) {
-                if self.is_set() {
-                    return Err(err("已停止识别发言人"));
-                }
-                mixed.extend(intervals.intersect(&rows, e));
-            }
-        }
-        for (i, (r, &g)) in rows.iter().zip(&groups).enumerate() {
-            if !self.anonymous && !r.overlap && !mixed.contains(&i) && r.end - r.start >= 3. {
-                pools.entry(g).or_default().push(i)
-            }
-        }
-        let mut crops = BTreeMap::new();
-        for (g, indices) in pools {
-            let count = indices.len().min(24);
-            let mut clips = vec![];
-            for j in 0..count {
-                let r = &rows[indices[j * (indices.len() - 1) / (count - 1).max(1)]];
-                if let Some(pcm) = pcm {
-                    let center = (r.start + r.end) * 0.5;
-                    let len = (r.end - r.start - 0.2).min(5.) * 0.5;
-                    if let Some(s) = sample(
-                        w,
-                        r.id,
-                        center - len,
-                        center + len,
-                        crop(pcm.for_clip(r.id), center - len, center + len),
-                        false,
-                    )? {
-                        clips.push(s);
-                    }
-                } else {
-                    clips.push(r.clone())
-                }
-            }
-            crops.insert(g, clips);
-        }
+        let mixed = intervals.mixed(entries, &rows, &original, self)?;
         let mut picks = if self.anonymous {
             BTreeMap::new()
         } else {
-            suggest(&crops)
+            suggest(&candidates(w, &rows, &groups, pcm, &mixed, self)?)
         };
         let meta = self.store.metadata()?;
         let s = original;
@@ -438,7 +473,7 @@ impl Task {
                     };
                     if !job.picks.is_empty() && index.is_none() {
                         job.status
-                            .push_str(" 切换会议或退出后，未保存的推荐片段将无法恢复。");
+                            .push_str(" 如需添加声纹，请在切换会议或退出前保存。");
                     }
                 });
                 Ok(())
