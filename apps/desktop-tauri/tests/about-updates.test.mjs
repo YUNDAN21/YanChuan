@@ -80,4 +80,7 @@ test('offline documents include the full license and only the installed version 
   assert.equal(currentNotes(versions, '1.2.10'), '- New');
   assert.equal(currentNotes(versions, '1.2.0'), '');
   assert.match(currentNotes(read('../../../CHANGELOG.md'), '0.6.2'), /添加声纹/);
+  const version = JSON.parse(read('../package.json')).version;
+  assert.ok(currentNotes(read('../../../CHANGELOG.md'), version), 'missing notes for the installed version');
+  assert.match(currentNotes(read('../../../CHANGELOG.md'), '0.6.3'), /关于与更新/);
 });
