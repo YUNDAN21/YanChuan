@@ -1,4 +1,5 @@
 // Synthetic presentation fixtures. This module is dynamically imported only in browser development.
+import { version } from '../../package.json';
 import { initial } from '../model';
 import type { BackendMethod, BackendResult } from '../protocol/client';
 import type { BackendEventEnvelope, BackendEventName, BackendPayloads } from '../protocol/events';
@@ -181,7 +182,7 @@ export function createBrowserMock(query: URLSearchParams, channel: Pick<Broadcas
     if (profiling && command !== 'backend_call') commands.set(command, (commands.get(command) ?? 0) + 1);
     let result: unknown = null;
     switch (command) {
-      case 'startup_info': result = { theme: configuration.appearance, verify_startup: query.has('verify-startup'), verify_exit: query.has('verify-exit'), verify_pcm: null, version: '0.1.0' }; break;
+      case 'startup_info': result = { theme: configuration.appearance, verify_startup: query.has('verify-startup'), verify_exit: query.has('verify-exit'), verify_pcm: null, version }; break;
       case 'backend_subscribe': result = { hello: hello(), connected: true, events: [] }; break;
       case 'backend_connect': result = hello(); emit('backend-event', { seq: ++seq, type: 'connected', hello: result }); break;
       case 'backend_call':

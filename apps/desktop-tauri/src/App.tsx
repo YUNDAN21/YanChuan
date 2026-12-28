@@ -18,6 +18,8 @@ import { listenForCaptionClose } from './state/captionClose';
 import { computeMenuPosition, createViewState, describeView, type MainView, type MenuAnchorRect } from './state/view';
 import { captionTail, latestPublisher, displayDate, duration, fileSummary, meetingGroups } from './state/projections';
 import { RecordingRetention } from './features/settings/RecordingRetention';
+import { AboutDialog, UpdateNotice } from './features/settings/AboutPage';
+import { useAppUpdates } from './features/settings/useAppUpdates';
 import { SettingsView, ProfilesView } from './features/settings';
 import { ChatView } from './features/chat';
 import { SummarySchedule, MeetingToolbarActions, HistoryMeetingActions, TranscriptActions, SummaryActions, ExportWarning, NotesSidebar } from './features/notes-export';
@@ -279,6 +281,8 @@ export function Main({ startup, desktop, initialView = 'meeting' }: {
     }
   }, [source, language, model.active, model.mode, model.state, model.audio_source.switching]);
   const [navigation] = useState(() => createViewState(initialView));
+  const updates = useAppUpdates(startup.version,
+    !(startup.verify_startup || startup.verify_exit || startup.verify_pcm || startup.scene));
   const [participants, setParticipants] = useState<string[] | undefined>(() => preferences.identify ? [] : undefined);
   const [voicePanel, setVoicePanel] = useState<'meeting' | 'library' | null>(null);
   const [drawer, setDrawer] = useState(false);
@@ -890,6 +894,8 @@ export function Main({ startup, desktop, initialView = 'meeting' }: {
       </div>
       {view === 'meeting' && !reviewing && <div className="toolbar" data-live={recording}>{recordingOptions()}
         <span className="source-hint">{model.audio_source.switching ? '正在切换音源…' : model.active && model.mode === 'meeting' && model.state === 'recording' ? '录制时可切换音源' : ''}</span><MeetingToolbarActions {...commonActions} /></div>}
+      {updates.announce && view !== 'settings' && !model.active &&
+        <UpdateNotice version={updates.announce} onDismiss={updates.dismiss} />}
       {view === 'meeting' && partialFile && <InfoBar severity="warning" action={hasCheckpoint && startup.supports_file_resume !== false &&
           <button className="ui-button accent" disabled={!model.connected || busy} onClick={() => void resumeFile()}>继续转写</button>}>
           {!hasCheckpoint ? '无法定位上次转写进度，已保留原记录。' : startup.supports_file_resume === false ? '当前版本不支持从上次进度恢复，请切换到新版识别服务。' : '请选择未改动的原文件，从已保存位置继续。'}重新导入会从头转写，另存为新会议。
@@ -917,7 +923,7 @@ export function Main({ startup, desktop, initialView = 'meeting' }: {
         </InfoBar>}
       {model.captureWarnings?.some(message => message !== error) && <InfoBar severity="warning" onDismiss={() => state.patch({ captureWarnings: [] })}>{model.captureWarnings.filter(message => message !== error).join(' ')}</InfoBar>}
       {view === 'meeting' && <ExportWarning meetingId={meeting?.metadata.id} error={meeting?.export_error ?? ''} connected={model.connected} busy={busy} />}
-      {view === 'settings' && <SettingsView identify={participants !== undefined}
+      {view === 'settings' && <SettingsView updates={updates} identify={participants !== undefined}
           onIdentify={identify => { saveRecordingPreferences({ identify }); setParticipants(identify ? [] : undefined); }}
           needsRefresh={model.needsRefresh} openModelsRequest={modelsRequest} onVoices={model.speakersAvailable ? ()=>setVoicePanel('library') : undefined} meetingId={meeting?.metadata.id} configuration={model.configuration} connected={model.connected} active={model.active} version={startup.version}
         busy={busy} devices={model.devices} selectedDevices={model.selectedDevices}
@@ -1071,6 +1077,8 @@ export function Main({ startup, desktop, initialView = 'meeting' }: {
     {setupSpeakers && !model.active && <SpeakerSetup saveAudio={model.configuration.recording_retention !== 'none'}
       previous={meeting?.speakers?.settings.participants} recordingSettings={() => setRecordingSettings(true)} manage={() => setVoicePanel('library')} participants={participants} refresh={!voicePanel} close={() => setSetupSpeakers(false)}
       apply={names => { setParticipants(names); setSetupSpeakers(false); }} />}
+    {updates.showHighlights && !model.active && !exitPrompt && exitStatus === null &&
+      <AboutDialog panel="changes" version={startup.version} onClose={updates.closeHighlights} />}
     {recordingSettings && <Modal title="录音设置" className="speaker-modal" onClose={() => setRecordingSettings(false)}
       footer={<button className="ui-button" data-modal-close onClick={() => setRecordingSettings(false)}>关闭</button>}>
       <div className="speaker-body"><RecordingRetention configuration={model.configuration} connected={model.connected} busy={busy} /></div>

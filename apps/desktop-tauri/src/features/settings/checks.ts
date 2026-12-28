@@ -9,6 +9,9 @@ import type { BackendPayloads } from '../../protocol/events';
 import type { ApiProfile, Configuration, ModelDownload } from '../../protocol/types';
 import { CaptionTranslationSettings, ProfilesView, SettingsView } from './index';
 import { RecordingRetention } from './RecordingRetention';
+import { useAppUpdates } from './useAppUpdates';
+import { AboutPage } from './AboutPage';
+import type { SettingsViewProps } from './SettingsView';
 import { diagnosticsConnectionState } from './SettingsView';
 import { captionDraft, configureRecording, defaultTemplateBody, downloadProgress, recordingParams } from './settingsOperations';
 import { checkTerms, parseTerms, readTermsFile, serializeTerms } from './lexicon';
@@ -25,6 +28,15 @@ async function expectError(action: () => unknown, message: string) {
     return;
   }
   throw new Error('设置请求应被拒绝');
+}
+
+function SettingsFixture(props: Omit<SettingsViewProps, 'updates'>) {
+  return createElement(SettingsView, { ...props, updates: useAppUpdates(props.version, false) });
+}
+
+function AboutFixture() {
+  const updates = useAppUpdates('0.6.2', false);
+  return createElement(AboutPage, { version: '0.6.2', updates: { ...updates, available: '0.7.0' } });
 }
 
 export async function runChecks() {
@@ -45,12 +57,15 @@ export async function runChecks() {
   const noOp = () => {};
   const configuration = structuredClone(initial.configuration);
 
-  const settings = renderToStaticMarkup(createElement(SettingsView, {
+  const about = renderToStaticMarkup(createElement(AboutFixture));
+  check(about.includes('GPL 3.0 许可证') && about.includes('每日自动检查') &&
+    about.includes('发现新版本 0.7.0') && about.includes('/releases/tag/v0.7.0'), '关于页缺少软件许可或新版下载入口');
+  const settings = renderToStaticMarkup(createElement(SettingsFixture, {
     configuration, active: false, connected: false, busy: false, version: '0.1.0', devices: [],
     selectedDevices: { microphone_id: null, system_id: null }, onSelectDevice: noOp, onRefreshDevices: noOp,
     onReconnect: noOp, onManageProfiles: noOp,
   }));
-  const categories = ['外观与窗口', '音频设备', '识别模型', 'AI 连接', '提示词模板', '诊断'];
+  const categories = ['外观与窗口', '音频设备', '发言人识别', '识别模型', 'AI 连接', '提示词模板', '诊断', '关于与更新'];
   check(categories.every((category, index) => settings.indexOf(category) > (index > 0 ? settings.indexOf(categories[index - 1]) : -1)),
     '设置分类缺失或顺序错误');
   check(/aria-label="深色主题"[^>]*disabled/.test(settings) && /role="switch"[^>]*disabled/.test(settings), '断线时主题或托盘控件仍可写');
@@ -60,7 +75,7 @@ export async function runChecks() {
   check(!connectedState.canReconnect && connectedState.description === '已连接', '正常连接状态诊断结果错误');
   check(timeoutState.canReconnect && timeoutState.description.includes('响应超时'), '响应超时未允许重新连接或状态文案错误');
   check(disconnectedState.canReconnect && disconnectedState.description.includes('已断开'), '断线诊断状态错误');
-  const timeoutSettings = renderToStaticMarkup(createElement(SettingsView, {
+  const timeoutSettings = renderToStaticMarkup(createElement(SettingsFixture, {
     configuration, active: false, connected: true, needsRefresh: true, openModelsRequest: 0, busy: false, version: '0.1.0', devices: [],
     selectedDevices: { microphone_id: null, system_id: null }, onSelectDevice: noOp, onRefreshDevices: noOp,
     onReconnect: noOp, onManageProfiles: noOp,
@@ -224,7 +239,7 @@ export async function runChecks() {
 
   return [
     '自定义词库导入、导出、重复、冲突与独立保存',
-    '设置六类、外观与托盘独立保存、音频设备回退和断线禁用',
+    '设置八类、外观与托盘独立保存、音频设备回退和断线禁用',
     '录音预览、取消、零删除、确认 token 与过期拒绝',
     'API 预设、草稿密钥、增删改、保存失败与 HTTP / Agent 候选',
     '模型配置、下载进度、取消、完成及资产就绪',

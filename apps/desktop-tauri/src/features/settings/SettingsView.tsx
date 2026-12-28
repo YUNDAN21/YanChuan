@@ -3,6 +3,8 @@ import type { Configuration, DeviceInfo } from '../../protocol/types';
 import { backend_call, open_backend_log } from '../../protocol/client';
 import type { DesktopSnapshot } from '../../model';
 import { run } from '../../state/actions';
+import { AboutPage } from './AboutPage';
+import type { AppUpdates } from './useAppUpdates';
 import { ModelManagement } from './ModelManagement';
 import { RecordingRetention } from './RecordingRetention';
 import { LexiconEditor } from './LexiconEditor';
@@ -18,6 +20,7 @@ export interface SettingsViewProps {
   active: boolean;
   busy: boolean;
   version: string;
+  updates: AppUpdates;
   devices: DeviceInfo[];
   selectedDevices: DesktopSnapshot['selectedDevices'];
   onSelectDevice: (kind: 'microphone' | 'system', id: string | null) => void;
@@ -47,6 +50,7 @@ const categories = [
   ['ai', 'AI 连接', '\uE774'],
   ['templates', '提示词模板', '\uE8A5'],
   ['diagnostics', '诊断', '\uE9D9'],
+  ['about', '关于与更新', '\uE946'],
 ] as const;
 type Category = typeof categories[number][0];
 let lastCategory: Category = 'appearance';
@@ -67,7 +71,7 @@ function SettingCard({ glyph, title, description, children }: {
 }
 
 export function SettingsView({
-  configuration, connected, needsRefresh, openModelsRequest, active, busy, version, devices, selectedDevices, meetingId,
+  configuration, connected, needsRefresh, openModelsRequest, active, busy, version, updates, devices, selectedDevices, meetingId,
   onSelectDevice, onRefreshDevices, onReconnect, onManageProfiles, onVoices, identify, onIdentify,
 }: SettingsViewProps) {
   const initialOpenModels = Boolean(openModelsRequest && openModelsRequest > 0);
@@ -211,6 +215,7 @@ export function SettingsView({
           <button className="ui-button" disabled={locked} onClick={() => setDialog('templates')}>编辑模板…</button>
         </SettingCard>
       </>}
+      {category === 'about' && <AboutPage version={version} updates={updates} />}
       {category === 'diagnostics' && <>
         <h2>诊断</h2>
         <SettingCard glyph="&#xE946;" title={version ? '言川 ' + version : '言川'} description="本地识别 · 遇到问题时可打开诊断日志">
