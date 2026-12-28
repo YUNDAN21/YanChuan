@@ -34,4 +34,6 @@ class NativeQwenOptions:
             or type(self.max_new_tokens) is not int
             or not 1 <= self.max_new_tokens <= 4096
         ):
-            raise ASRError("invalid_options", "线程数须为 1–2147483647 的整数，生成上限须为 1–4096。")
+            raise ASRError(
+                "invalid_options", "线程数须为 1–2147483647 的整数，生成上限须为 1–4096。"
+            )

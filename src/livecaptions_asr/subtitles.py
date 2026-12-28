@@ -92,7 +92,11 @@ class SubtitleSplitter:
                 decimal = (
                     end < len(text) and text[end - 2 : end - 1].isdigit() and text[end].isdigit()
                 )
-                inside = end + 2 <= len(text) and text[end + 1] == "." and _ABBREVIATION.search(text[:end + 2])
+                inside = (
+                    end + 2 <= len(text)
+                    and text[end + 1] == "."
+                    and _ABBREVIATION.search(text[: end + 2])
+                )
                 terminal = not decimal and not inside and not _ABBREVIATION.search(text[:end])
             reason = "sentence" if terminal else "clause" if char in _CLAUSE else None
             if reason:

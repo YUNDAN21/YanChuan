@@ -140,7 +140,9 @@ class EnrollmentTests(TestCase):
         self.assertEqual(result.matches[0].reason, "duplicate")
         self.assertFalse(result.changes)
         confirmed = result.bank.confirm("a", "m4", clip("manual", 35))
-        self.assertEqual([e.sample.id for e in confirmed.entries if e.tier == "core"], ["root", "manual"])
+        self.assertEqual(
+            [e.sample.id for e in confirmed.entries if e.tier == "core"], ["root", "manual"]
+        )
         with self.assertRaisesRegex(ValueError, "core capacity"):
             confirmed.confirm("a", "m5", clip("extra", 42))
 
@@ -186,8 +188,10 @@ class EnrollmentTests(TestCase):
             e = next(e for e in b.entries if e.sample.id == "1")
             self.assertEqual(len(e.support), [0, 0, 0, 1, 1, 2][i - 1])
         self.assertEqual(e.tier, "stable")
-        for invalid in (replace(e, support=list(e.support)),
-                        replace(e, score=replace(e.score, history=5))):
+        for invalid in (
+            replace(e, support=list(e.support)),
+            replace(e, score=replace(e.score, history=5)),
+        ):
             with self.assertRaisesRegex(ValueError, "supporting meetings"):
                 replace(b, entries=tuple(invalid if x == e else x for x in b.entries))
 
@@ -204,10 +208,12 @@ class EnrollmentTests(TestCase):
 
     def test_two_consistent_weak_core_hits_also_block_an_alias(self):
         bank = start()
-        picks = suggest_cores([
-            turn("p", 54, 0, quality=0.65, seconds=2),
-            turn("q", 60, 50, quality=0.65, seconds=2),
-        ])["a"]
+        picks = suggest_cores(
+            [
+                turn("p", 54, 0, quality=0.65, seconds=2),
+                turn("q", 60, 50, quality=0.65, seconds=2),
+            ]
+        )["a"]
         self.assertEqual(len(picks), 2)
         self.assertEqual([bank.match(p.turn.sample).reason for p in picks], ["weak", "weak"])
         with self.assertRaisesRegex(ValueError, "conflict"):

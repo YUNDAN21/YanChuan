@@ -25,7 +25,9 @@ def test_backend_identity_matches_the_desktop_release_version(desktop_version):
 
 def test_tauri_and_rust_release_versions():
     app = ROOT / "apps/desktop-tauri"
-    version = tomllib.loads((RUST / "Cargo.toml").read_text("utf-8"))["workspace"]["package"]["version"]
+    version = tomllib.loads((RUST / "Cargo.toml").read_text("utf-8"))["workspace"]["package"][
+        "version"
+    ]
     for manifest in ("package.json", "package-lock.json", "src-tauri/tauri.conf.json"):
         assert json.loads((app / manifest).read_text("utf-8"))["version"] == version
     manifest = tomllib.loads((app / "src-tauri/Cargo.toml").read_text("utf-8"))
@@ -40,7 +42,9 @@ def test_rust_user_agent_matches_workspace_version():
     manifest = tomllib.loads((RUST / "crates/lc-meetings/Cargo.toml").read_text("utf-8"))
     assert manifest["package"]["version"]["workspace"]
     transport = (RUST / "crates/lc-meetings/src/http_transport.rs").read_text("utf-8")
-    assert 'pub const USER_AGENT: &str = concat!("YanChuan/", env!("CARGO_PKG_VERSION"));' in transport
+    assert (
+        'pub const USER_AGENT: &str = concat!("YanChuan/", env!("CARGO_PKG_VERSION"));' in transport
+    )
 
 
 def test_rust_user_agent_fixtures_match_desktop_version(desktop_version):

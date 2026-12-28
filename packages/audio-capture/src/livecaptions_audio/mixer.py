@@ -77,7 +77,9 @@ def mix_samples(
                     mixed[region] += samples[:count] * gain
                 else:
                     # Callback jitter can overlap two blocks from the same source.
-                    np.add(mixed[region], samples[:count], out=mixed[region], where=~present[region])
+                    np.add(
+                        mixed[region], samples[:count], out=mixed[region], where=~present[region]
+                    )
                     present[region] = True
         if coverage is not None:
             coverage += present

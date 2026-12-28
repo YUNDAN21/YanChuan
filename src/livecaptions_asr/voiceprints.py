@@ -139,7 +139,9 @@ def suggest_cores(turns: Iterable[VoiceTurn]) -> dict[str, tuple[CoreSuggestion,
             if agreement >= 0.50:
                 choices.append((agreement, t))
         if choices:
-            representatives[key] = max(choices, key=lambda x: (x[0], -x[1].start, x[1].sample.id))[1]
+            representatives[key] = max(choices, key=lambda x: (x[0], -x[1].start, x[1].sample.id))[
+                1
+            ]
         elif pool:
             representatives[key] = max(pool, key=lambda t: (t.sample.quality, t.sample.id))
         ranked[key] = choices
@@ -430,7 +432,8 @@ class VoiceprintBank:
             evidence = [
                 (m, s)
                 for m, s in zip(matches, turns)
-                if m.speaker == speaker and m.reason == "eligible"
+                if m.speaker == speaker
+                and m.reason == "eligible"
                 and all(_cos(s.vector, e.sample.vector) < 0.995 for e in self.entries)
             ]
             for e in group:
@@ -481,7 +484,9 @@ class VoiceprintBank:
                 )
             updated.extend(trusted + pending)
         result = replace(
-            self, entries=tuple(updated), meetings=(*self.meetings, meeting),
+            self,
+            entries=tuple(updated),
+            meetings=(*self.meetings, meeting),
             finished=(*self.finished, meeting),
         )
         return VoiceUpdate(result, matches, tuple(changes))

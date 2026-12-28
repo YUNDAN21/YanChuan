@@ -108,10 +108,15 @@ def validate_program(path, *, dll=False):
         header = stream.read(264)
         count = struct.unpack_from("<H", header, 6)[0]
         flags = struct.unpack_from("<H", header, 22)[0]
-        if (header[:6] != b"PE\0\0\x64\x86" or not 1 <= count <= 96
-                or struct.unpack_from("<H", header, 20)[0] != 240
-                or header[24:26] != b"\x0b\x02" or not flags & 2
-                or bool(flags & 0x2000) != dll or pe + 264 + count * 40 > size):
+        if (
+            header[:6] != b"PE\0\0\x64\x86"
+            or not 1 <= count <= 96
+            or struct.unpack_from("<H", header, 20)[0] != 240
+            or header[24:26] != b"\x0b\x02"
+            or not flags & 2
+            or bool(flags & 0x2000) != dll
+            or pe + 264 + count * 40 > size
+        ):
             raise error
         for _ in range(count):
             section = stream.read(40)
@@ -233,7 +238,9 @@ def audit_package(package, *, require_manifest=True):
     if missing := expected - files:
         raise ValueError(f"Tauri payload is missing: {min(missing)}")
 
-    validate_backend_files(package / RUST_BACKEND, {n: package / "backend/voice" / n for n in VOICE_FILES})
+    validate_backend_files(
+        package / RUST_BACKEND, {n: package / "backend/voice" / n for n in VOICE_FILES}
+    )
     marker = read_json(package / MARKER)
     version = marker.get("version", "")
     if (

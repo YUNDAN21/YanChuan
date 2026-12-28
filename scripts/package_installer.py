@@ -69,17 +69,19 @@ def payload_include(package, output, marker, audited, *, checked_uninstall=False
             lines.append(f'  Delete "$INSTDIR\\{relative}"')
             continue
         # A retry may already have removed some files on the previous attempt.
-        lines.extend([
-            f'  ${{If}} ${{FileExists}} "$INSTDIR\\{relative}"',
-            '    ClearErrors',
-            f'    Delete "$INSTDIR\\{relative}"',
-            '    ${If} ${Errors}',
-            '      MessageBox MB_OK|MB_ICONSTOP "部分文件仍被占用或无法删除，请退出言川后重试卸载。" /SD IDOK',
-            '      SetErrorLevel 3',
-            '      Abort',
-            '    ${EndIf}',
-            '  ${EndIf}',
-        ])
+        lines.extend(
+            [
+                f'  ${{If}} ${{FileExists}} "$INSTDIR\\{relative}"',
+                "    ClearErrors",
+                f'    Delete "$INSTDIR\\{relative}"',
+                "    ${If} ${Errors}",
+                '      MessageBox MB_OK|MB_ICONSTOP "部分文件仍被占用或无法删除，请退出言川后重试卸载。" /SD IDOK',
+                "      SetErrorLevel 3",
+                "      Abort",
+                "    ${EndIf}",
+                "  ${EndIf}",
+            ]
+        )
     for directory in sorted(directories, key=lambda p: (-len(p.parts), str(p))):
         lines.append(f'  RMDir "$INSTDIR\\{nsis_string(directory)}"')
     lines.append("!macroend")

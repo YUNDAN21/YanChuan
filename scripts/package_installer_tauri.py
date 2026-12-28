@@ -68,7 +68,10 @@ def main():
         log_path = build / "compile.log"
         with TemporaryDirectory(prefix=".setup-", dir=output.parent) as scratch:
             temporary = Path(scratch) / output.name
-            include.write_text(payload_include(package, temporary, marker, audited, checked_uninstall=True), "utf-8-sig")
+            include.write_text(
+                payload_include(package, temporary, marker, audited, checked_uninstall=True),
+                "utf-8-sig",
+            )
             with log_path.open("wb") as log:
                 result = subprocess.run(
                     [

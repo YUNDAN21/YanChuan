@@ -395,10 +395,12 @@ def test_stop_timeout_leaves_recording_open_for_delayed_tail(devices, monkeypatc
     from livecaptions_audio.session import SessionRunner
 
     events = []
-    spool = SimpleNamespace(append=lambda _: None, finish=lambda: None,
-                            close=lambda: events.append("close"))
-    writer = SimpleNamespace(append_pcm=lambda pcm: events.append(len(pcm)),
-                             finish=lambda: events.append("finish"))
+    spool = SimpleNamespace(
+        append=lambda _: None, finish=lambda: None, close=lambda: events.append("close")
+    )
+    writer = SimpleNamespace(
+        append_pcm=lambda pcm: events.append(len(pcm)), finish=lambda: events.append("finish")
+    )
     capture = WasapiRecording("system", None, None, None, backlog=RecordingBacklog(spool, writer))
     stop = threading.Event()
     cancelled = []

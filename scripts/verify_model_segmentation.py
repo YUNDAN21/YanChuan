@@ -79,7 +79,10 @@ def main():
             )
         report["model"] = asdict(recognizer.status())
         assert report["model"]["load_count"] == 1
-        path = Path("data/verification") / f"model-segmentation-{datetime.now(UTC):%Y%m%dT%H%M%SZ}.json"
+        path = (
+            Path("data/verification")
+            / f"model-segmentation-{datetime.now(UTC):%Y%m%dT%H%M%SZ}.json"
+        )
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
         print(f"Report: {path}", flush=True)

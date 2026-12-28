@@ -42,8 +42,17 @@ def test_failed_verification_only_cleans_up_its_own_install(tmp_path, monkeypatc
     monkeypatch.setattr(verify, "shell_folder", lambda name: tmp_path / "shell" / name)
     monkeypatch.setattr(verify, "run", simulate)
     monkeypatch.setattr(
-        sys, "argv",
-        ["verify", "--installer", str(installer), "--package", str(tmp_path), "--output", str(output)],
+        sys,
+        "argv",
+        [
+            "verify",
+            "--installer",
+            str(installer),
+            "--package",
+            str(tmp_path),
+            "--output",
+            str(output),
+        ],
     )
     with pytest.raises(RuntimeError, match="partially installed"):
         verify.main()

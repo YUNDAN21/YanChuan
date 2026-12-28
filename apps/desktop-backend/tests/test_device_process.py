@@ -1,39 +1,63 @@
+import asyncio
 import json
 import os
-import subprocess
 import sys
 
 
 def test_saved_device_survives_real_process_restart_and_cli_override(tmp_path):
-    def run(requests, *extra):
-        result = subprocess.run(
-            [sys.executable, "-u", "-m", "livecaptions_backend", "--root", str(tmp_path), *extra],
-            check=False,
-            input="\n".join(
-                json.dumps({"id": i, "method": method, "params": params})
-                for i, (method, params) in enumerate(requests, 1)
-            )
-            + "\n",
-            capture_output=True,
-            encoding="utf-8",
-            timeout=30,
+    async def request(method, params, *extra):
+        process = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-u",
+            "-m",
+            "livecaptions_backend",
+            "--root",
+            str(tmp_path),
+            *extra,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
             env={**os.environ, "PYTHONUTF8": "1"},
         )
-        assert result.returncode == 0, result.stderr
-        return [json.loads(line) for line in result.stdout.splitlines()]
+        events = []
 
-    messages = run(
-        [
-            ("models.configure", {"selected_model": "qwen-0.6b", "device": "cpu"}),
-            ("shutdown", {}),
-        ]
+        async def call(identifier, method, params):
+            payload = {"id": identifier, "method": method, "params": params}
+            process.stdin.write((json.dumps(payload) + "\n").encode())
+            await process.stdin.drain()
+            while line := await process.stdout.readline():
+                message = json.loads(line)
+                if message["type"] == "event":
+                    events.append(message["name"])
+                    continue
+                assert message["id"] == identifier, message
+                assert "error" not in message, message
+                return message["result"]
+            raise AssertionError(f"Backend closed before replying to {method}")
+
+        try:
+            async with asyncio.timeout(30):
+                # models.list is queued. Shutdown may discard queries that have not started.
+                result = await call(1, method, params)
+                assert (await call(2, "shutdown", {}))["closed"]
+                assert await process.wait() == 0
+                return result["settings"]["device"], events
+        finally:
+            process.stdin.close()
+            if process.returncode is None:
+                process.kill()
+                await process.wait()
+
+    device, events = asyncio.run(
+        request("models.configure", {"selected_model": "qwen-0.6b", "device": "cpu"})
     )
-    assert next(m for m in messages if m.get("id") == 1)["result"]["settings"]["device"] == "cpu"
-    assert any(m.get("name") == "models.configured" for m in messages)
-    messages = run([("models.list", {}), ("shutdown", {})])
-    assert next(m for m in messages if m.get("id") == 1)["result"]["settings"]["device"] == "cpu"
-    messages = run([("models.list", {}), ("shutdown", {})], "--device", "vulkan")
-    assert next(m for m in messages if m.get("id") == 1)["result"]["settings"]["device"] == "vulkan"
+    assert device == "cpu"
+    assert "models.configured" in events
+
+    def saved_device(*extra):
+        device, _ = asyncio.run(request("models.list", {}, *extra))
+        return device
+
+    assert saved_device() == "cpu"
+    assert saved_device("--device", "vulkan") == "vulkan"
     # Session override alone never replaces the saved preference.
-    messages = run([("models.list", {}), ("shutdown", {})])
-    assert next(m for m in messages if m.get("id") == 1)["result"]["settings"]["device"] == "cpu"
+    assert saved_device() == "cpu"

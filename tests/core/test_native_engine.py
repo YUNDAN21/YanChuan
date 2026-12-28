@@ -225,7 +225,7 @@ def test_gguf_cache_invalidates_metadata_and_identity_and_isolates_results(tmp_p
 
 
 def test_threads_fit_signed_native_field():
-    assert NativeQwenOptions(Path("model"), Path("library"), threads=2**31-1).threads == 2**31-1
+    assert NativeQwenOptions(Path("model"), Path("library"), threads=2**31 - 1).threads == 2**31 - 1
     for threads in (2**31, 2**32, True):
         with pytest.raises(ASRError, match="线程数"):
             NativeQwenOptions(Path("model"), Path("library"), threads=threads)

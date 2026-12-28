@@ -206,9 +206,12 @@ def main():
         )
     finally:
         try:
-            if (not uninstall_started and uninstaller.is_file()
-                    and uninstaller.resolve().is_relative_to(output)
-                    and registry_value(PRODUCT_KEY, "InstallDir") == str(installation)):
+            if (
+                not uninstall_started
+                and uninstaller.is_file()
+                and uninstaller.resolve().is_relative_to(output)
+                and registry_value(PRODUCT_KEY, "InstallDir") == str(installation)
+            ):
                 run(uninstaller, "/S", env=isolated)
         finally:
             (output / "report.json").write_text(json.dumps(report, indent=2), "utf-8")

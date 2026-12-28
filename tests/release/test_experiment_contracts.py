@@ -24,14 +24,20 @@ def test_local_dependencies_match_project_metadata(folder):
         project = tomllib.loads((directory / "pyproject.toml").read_text("utf-8"))["project"]
         package = local[project["name"]]
         requirements = package["metadata"]["requires-dist"]
-        assert {item["name"] + item.get("specifier", "") for item in requirements
-                if not item.get("marker")} == set(project["dependencies"])
+        assert {
+            item["name"] + item.get("specifier", "")
+            for item in requirements
+            if not item.get("marker")
+        } == set(project["dependencies"])
         assert {item["name"] for item in package["dependencies"]} == {
             item["name"] for item in requirements if not item.get("marker")
         }
         for extra, dependencies in project.get("optional-dependencies", {}).items():
-            assert {item["name"] + item.get("specifier", "") for item in requirements
-                    if item.get("marker") == f"extra == '{extra}'"} == set(dependencies)
+            assert {
+                item["name"] + item.get("specifier", "")
+                for item in requirements
+                if item.get("marker") == f"extra == '{extra}'"
+            } == set(dependencies)
 
 
 def test_current_manifest_and_malformed_entries(tmp_path):
@@ -40,8 +46,14 @@ def test_current_manifest_and_malformed_entries(tmp_path):
     (tmp_path / "native/LICENSE").write_bytes(b"test")
     entry = {"path": "native/LICENSE", "bytes": 4}
     validate(tmp_path, {"files": [entry]})
-    for files in ([], [entry, entry], [dict(entry, bytes=3)], [dict(entry, path="../outside")],
-                  [dict(entry, path="native")], [dict(entry, path="missing")]):
+    for files in (
+        [],
+        [entry, entry],
+        [dict(entry, bytes=3)],
+        [dict(entry, path="../outside")],
+        [dict(entry, path="native")],
+        [dict(entry, path="missing")],
+    ):
         with pytest.raises(ValueError):
             validate(tmp_path, {"files": files})
 

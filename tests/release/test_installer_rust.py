@@ -319,7 +319,7 @@ def test_installer_branding_and_occupancy_checks():
 def test_upgrade_preserves_unknown_files_in_old_python_tree():
     source = (ROOT / "installer/YanChuan-rust.nsi").read_text("utf-8")
     assert "rmdir /r" not in source.lower()
-    assert not re.search(r'(?mi)^\s*(?:Delete|RMDir).*backend\\python', source)
+    assert not re.search(r"(?mi)^\s*(?:Delete|RMDir).*backend\\python", source)
     assert 'Delete "$INSTDIR\\THIRD-PARTY.json"' not in source
 
 

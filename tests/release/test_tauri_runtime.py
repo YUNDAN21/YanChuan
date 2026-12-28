@@ -85,7 +85,9 @@ def test_prepare_tauri_runtime(tmp_path, packager):
     runtime.mkdir()
     for name in packager.VOICE_FILES:
         if name != worker.name:
-            (runtime / name).write_bytes(program_image(True) if name.endswith(".dll") else b"fixture")
+            (runtime / name).write_bytes(
+                program_image(True) if name.endswith(".dll") else b"fixture"
+            )
     with pytest.raises(FileNotFoundError, match="worker"):
         prepare(frontend, index, backend, worker, runtime)
     worker.write_bytes(program_image())
@@ -173,14 +175,20 @@ def test_backend_images_must_have_x64_code(tmp_path, packager):
 
 def test_uninstall_retains_retry_path_until_checked_deletes_pass(tmp_path, packager):
     from package_installer import payload_include
+
     source = (packager.ROOT / "installer/YanChuan-tauri.nsi").read_text("utf-8")
     uninstall = source.split('Section "Uninstall"')[1]
     assert uninstall.index("!insertmacro UninstallPayload") < uninstall.index("DeleteRegKey")
     for name in (*packager.VOICE_DLLS, "voice-worker.exe"):
         assert source.count('CheckFileUnlocked "$INSTDIR\\backend\\voice\\' + name + '"') == 2
     files = [{"path": packager.MARKER}, {"path": "backend/voice/voice-worker.exe"}]
-    text = payload_include(tmp_path, "test.exe", {"version":"1.2.3"},
-                           {"bytes":2, "files":files}, checked_uninstall=True)
+    text = payload_include(
+        tmp_path,
+        "test.exe",
+        {"version": "1.2.3"},
+        {"bytes": 2, "files": files},
+        checked_uninstall=True,
+    )
     delete = text.split("!macro UninstallPayload")[1]
     assert delete.count("Abort") == 2
     assert delete.count("${FileExists}") == 2
@@ -191,13 +199,14 @@ def test_resumed_native_tree_rejects_leftover_dll(tmp_path, packager):
     import json
 
     from package_desktop import NATIVE_FILES, validate_native_tree
+
     folder = tmp_path / "backend/native"
     folder.mkdir(parents=True)
     for name in NATIVE_FILES:
         (folder / name).write_bytes(b"x")
-    (folder / "runtime-manifest.json").write_text(json.dumps({
-        "files": [{"name":name, "bytes":1} for name in NATIVE_FILES]
-    }))
+    (folder / "runtime-manifest.json").write_text(
+        json.dumps({"files": [{"name": name, "bytes": 1} for name in NATIVE_FILES]})
+    )
     validate_native_tree(tmp_path)
     stale = folder / "obsolete.dll"
     stale.write_bytes(b"keep")
@@ -211,12 +220,17 @@ def test_offline_models_and_shutdown(tmp_path, packager):
     from types import SimpleNamespace
 
     from verify_portable_desktop import configure_offline, confirm_shutdown
+
     calls = []
-    assets = [{"id":name, "path":str(tmp_path / name), "ready":True}
-              for name in ("silero", "smart-turn", "qwen-0.6b")]
+    assets = [
+        {"id": name, "path": str(tmp_path / name), "ready": True}
+        for name in ("silero", "smart-turn", "qwen-0.6b")
+    ]
+
     def call(method, **params):
         calls.append(method)
-        return {"assets":assets}
+        return {"assets": assets}
+
     configure_offline(call, tmp_path)
     assets[0]["ready"] = False
     with pytest.raises(RuntimeError, match="silero"):
@@ -227,8 +241,10 @@ def test_offline_models_and_shutdown(tmp_path, packager):
         confirm_shutdown(lambda _: False, None)
     with pytest.raises(RuntimeError, match="code 1"):
         confirm_shutdown(lambda _: True, SimpleNamespace(wait=lambda timeout: 1))
+
     def timed_out(timeout):
         raise subprocess.TimeoutExpired("fixture", timeout)
+
     with pytest.raises(subprocess.TimeoutExpired):
         confirm_shutdown(lambda _: True, SimpleNamespace(wait=timed_out))
 
@@ -238,6 +254,7 @@ def test_detection_report_creates_its_directory(tmp_path, monkeypatch, packager)
     from types import SimpleNamespace
 
     import verify_detection_apis as detection
+
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(sys, "argv", ["test"])
     monkeypatch.setattr(detection.subprocess, "run", lambda *a, **kw: SimpleNamespace(stdout="{}"))
@@ -277,10 +294,15 @@ def test_segmentation_report_and_close(tmp_path, monkeypatch, fail):
     monkeypatch.setattr(segmentation, "ModelSegmenter", lambda *args: segmenter)
     segment = SimpleNamespace(text="fixture", to_dict=dict)
     event = SimpleNamespace(kind="final", segment=segment, to_dict=dict)
-    stream = SimpleNamespace(buffered_seconds=0, duration_seconds=1.1,
-                             feed=lambda _: [], finish=lambda: [event])
-    recognizer = SimpleNamespace(prepare=prepare, create_stream=lambda *a, **kw: stream,
-                                 status=Status, close=lambda: closed.append(True))
+    stream = SimpleNamespace(
+        buffered_seconds=0, duration_seconds=1.1, feed=lambda _: [], finish=lambda: [event]
+    )
+    recognizer = SimpleNamespace(
+        prepare=prepare,
+        create_stream=lambda *a, **kw: stream,
+        status=Status,
+        close=lambda: closed.append(True),
+    )
     monkeypatch.setattr(segmentation, "Recognizer", lambda _: recognizer)
     if fail:
         with pytest.raises(RuntimeError, match="prepare failed"):

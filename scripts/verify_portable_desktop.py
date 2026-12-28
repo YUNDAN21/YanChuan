@@ -13,7 +13,8 @@ from pathlib import Path
 def configure_offline(call, store):
     call("models.configure", selected_model="qwen-0.6b", source="huggingface", directory=str(store))
     ready = {
-        asset["id"] for asset in call("models.list")["assets"]
+        asset["id"]
+        for asset in call("models.list")["assets"]
         if asset["ready"] and Path(asset["path"]).resolve().is_relative_to(store)
     }
     if missing := {"qwen-0.6b", "silero", "smart-turn"} - ready:

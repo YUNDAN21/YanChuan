@@ -325,8 +325,10 @@ def test_cancel_before_last_window_does_not_fetch_another_chunk():
 def test_segmenter_close_failure_is_terminal():
     class Segmenter:
         calls = 0
+
         def flush(self, end):
             return None
+
         def close(self):
             self.calls += 1
             raise RuntimeError("close failed")

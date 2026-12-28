@@ -138,9 +138,7 @@ class WasapiRecording:
             else "recording",
             "source": self.source,
             "duration_seconds": round(
-                self.duration
-                if self.done_event.is_set()
-                else self._elapsed(),
+                self.duration if self.done_event.is_set() else self._elapsed(),
                 2,
             ),
             "duration_frames": round(self.duration * 16000) if self.done_event.is_set() else None,

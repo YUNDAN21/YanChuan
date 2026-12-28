@@ -141,8 +141,10 @@ def test_secret_staged_then_cleaned_only_in_working_tree_is_reported(tmp_path):
 def test_staged_only_paths_and_sizes_are_checked(tmp_path, monkeypatch):
     monkeypatch.setattr(publication, "MAX_SOURCE_BYTES", 16)
     (tmp_path / "short.py").write_text("x")
-    staged = {"data/fixture.wav": b"x", "short.py": b"x"*17, "gone.py": b"x"*17}
-    result = publication.scan_paths(tmp_path, list(staged), ignored={"data/fixture.wav"}, staged=staged)
+    staged = {"data/fixture.wav": b"x", "short.py": b"x" * 17, "gone.py": b"x" * 17}
+    result = publication.scan_paths(
+        tmp_path, list(staged), ignored={"data/fixture.wav"}, staged=staged
+    )
     assert not result["passed"]
     assert {(f["file"], f["category"]) for f in result["findings"]} == {
         ("data/fixture.wav", "ignored_file_still_tracked"),
