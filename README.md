@@ -311,6 +311,14 @@ git clone --branch main --single-branch https://github.com/YUNDAN21/YanChuan.git
 
 开发细节可查阅[项目约定](AGENTS.md)、[架构说明](docs/decoupling.md)、[Python API](docs/python-api.md)和[桌面进程接口](docs/desktop-api.md)。安装包构建见[安装版说明](installer/README.md)，公开源码范围见[发布准备说明](docs/publication.md)。
 
+## 许可证
+
+Copyright © 2026 YanChuan contributors
+
+言川的项目代码采用 [GNU 通用公共许可证第 3 版](LICENSE)（`GPL-3.0-only`）。你可以按许可条款使用、修改和再分发本软件。分发程序或修改版时，请保留版权和许可声明，并按 GPL 第 3 版的要求提供对应源码。本软件按现状提供，不附带担保。
+
+第三方组件、模型和其他独立素材遵循各自的许可条款。
+
 ## 致谢与交流
 
 感谢以下开源项目、模型及其维护者，让言川能够实现本地语音识别、会议记录和桌面字幕。
