@@ -20,6 +20,7 @@ from .chat_context import (
 )
 from .errors import SummaryError
 from .meeting_agent import AgentError
+from .ownership import acquire
 from .store import utc_now
 
 logger = logging.getLogger(__name__)
@@ -55,6 +56,7 @@ class ChatHistory:
 
     def __init__(self, directory: Path):
         self._lock = threading.RLock()
+        self.owner = None
         self.key = str(Path(directory).resolve())
         self._db = sqlite3.connect(Path(directory) / "meeting.sqlite3", check_same_thread=False)
         self._db.row_factory = sqlite3.Row
@@ -96,13 +98,21 @@ class ChatHistory:
 
     def finish(self, request_id, status, *, text="", error=""):
         with self._lock, self._db:
-            self._db.execute(
+            written = self._db.execute(
                 "UPDATE chat_message SET status=?,text=?,error=? "
                 "WHERE request_id=? AND role='assistant' AND status='pending'",
                 (status, text, error, request_id),
             )
+            if written.rowcount != 1:
+                raise RuntimeError("问答已结束，未覆盖现有结果")
+
+    def release_owner(self):
+        if self.owner:
+            self.owner.close()
+            self.owner = None
 
     def close(self):
+        self.release_owner()
         with self._lock:
             self._db.close()
 
@@ -222,15 +232,37 @@ class ChatCoordinator:
         self._active: dict[str, _ChatJob] = {}
         # Cancelled transports may still be running while a new request starts.
         self._workers: dict[str, _ChatJob] = {}
-        self._recovered = set()
         self._closed = False
 
-    def _history(self, directory):
-        history = ChatHistory(directory)
-        if history.key not in self._recovered:
-            history.recover()
-            self._recovered.add(history.key)
-        return history
+    def _history(self, directory, meeting_id=None, *, writing=False, through=None):
+        if meeting_id is not None:
+            uri = (Path(directory) / "meeting.sqlite3").resolve().as_uri() + "?mode=ro"
+            db = sqlite3.connect(uri, uri=True)
+            try:
+                row = db.execute(
+                    "SELECT id,(SELECT COALESCE(MAX(id),0) FROM transcript) FROM meeting"
+                ).fetchone()
+                if (
+                    not row
+                    or row[0] != meeting_id
+                    or (through is not None and not 0 <= through <= row[1])
+                ):
+                    raise ValueError("会议与问答快照不一致")
+            finally:
+                db.close()
+        owner = acquire(Path(directory) / ".lc-chat.lock")
+        if writing and owner is None:
+            raise RuntimeError("其他实例正在处理该会议的问答或压缩")
+        try:
+            history = ChatHistory(directory)
+            history.owner = owner
+            if owner:
+                history.recover()
+            return history
+        except Exception:
+            if owner:
+                owner.close()
+            raise
 
     def list(self, directory):
         with self._lock:
@@ -250,7 +282,7 @@ class ChatCoordinator:
 
     def snapshot(self, directory, meeting_id):
         with self._lock:
-            history = self._history(directory)
+            history = self._history(directory, meeting_id)
             try:
                 job = self._active.get(meeting_id)
                 return {
@@ -275,7 +307,7 @@ class ChatCoordinator:
         with self._lock:
             if meeting_id in self._active:
                 raise RuntimeError("请先等待当前问答或压缩完成")
-            history = self._history(directory)
+            history = self._history(directory, meeting_id, writing=reset)
             try:
                 if reset:
                     history.context.reset()
@@ -297,6 +329,7 @@ class ChatCoordinator:
         system_prompt=CHAT_SYSTEM_PROMPT,
         tool_tokens=0,
         input_usage=None,
+        reference=None,
     ):
         question = question.strip()
         if not question:
@@ -307,7 +340,14 @@ class ChatCoordinator:
                 raise RuntimeError("聊天服务正在退出")
             if meeting_id in self._active:
                 raise RuntimeError("当前会议已有问题正在回答")
-            history = self._history(directory)
+            if reference is not None and (
+                reference.meeting_id != meeting_id
+                or reference.through_entry != snapshot["through_entry"]
+            ):
+                raise ValueError("会议原文与问答快照不一致")
+            history = self._history(
+                directory, meeting_id, writing=True, through=snapshot["through_entry"]
+            )
             try:
                 memory = history.context.snapshot()
                 records = history.messages()
@@ -356,7 +396,7 @@ class ChatCoordinator:
                 raise RuntimeError("聊天服务正在退出")
             if meeting_id in self._active:
                 raise RuntimeError("当前会议已有问答或压缩任务")
-            history = self._history(directory)
+            history = self._history(directory, meeting_id, writing=True)
             try:
                 memory = history.context.snapshot()
                 candidates = compression_candidates(history.messages(), memory["through_message"])
@@ -436,9 +476,9 @@ class ChatCoordinator:
             saved = False
             # No job owns this meeting any more, so the next access marks the pending row
             # interrupted; until then the published state shows the request as failed.
-            self._recovered.discard(job.history.key)
             logger.error("chat result not saved kind=%s request=%s", job.kind, job.request_id)
         finally:
+            job.history.release_owner()
             job.finished.set()
             del self._active[job.meeting_id]
         logger.info(
@@ -571,7 +611,6 @@ class ChatCoordinator:
                     job.cancel.set()
                     job.finished.set()
                     self._release(job)
-            self._recovered.discard(str(Path(directory).resolve()))
 
     def close(self):
         with self._lock:

@@ -10,6 +10,24 @@ import time
 from pathlib import Path
 
 
+def configure_offline(call, store):
+    call("models.configure", selected_model="qwen-0.6b", source="huggingface", directory=str(store))
+    ready = {
+        asset["id"] for asset in call("models.list")["assets"]
+        if asset["ready"] and Path(asset["path"]).resolve().is_relative_to(store)
+    }
+    if missing := {"qwen-0.6b", "silero", "smart-turn"} - ready:
+        raise RuntimeError("Missing cached assets: " + ", ".join(sorted(missing)))
+
+
+def confirm_shutdown(call, process):
+    if call("shutdown") is False:
+        raise RuntimeError("Backend refused shutdown")
+    code = process.wait(timeout=30)
+    if code != 0:
+        raise RuntimeError(f"Backend exited with code {code}")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--package", type=Path, required=True)
@@ -108,24 +126,7 @@ def main():
         assert not hello["configuration"]["api_key"] and not hello["configuration"]["model"]
         assert call("meetings.list") == []
         assert not any(a["ready"] for a in call("models.list")["assets"])
-        call(
-            "models.configure",
-            selected_model="qwen-0.6b",
-            source="huggingface",
-            directory=str(args.model_store.resolve()),
-        )
-        call("models.download")
-        deadline = time.monotonic() + 60
-        while not any(
-            e.get("name") == "models.download" and e["payload"]["state"] == "completed"
-            for e in events
-        ):
-            assert time.monotonic() < deadline
-            receive()
-            assert not any(
-                e.get("name") == "models.download" and e["payload"]["state"] == "failed"
-                for e in events
-            )
+        configure_offline(call, args.model_store.resolve())
         call("schedule.set", minutes=5, automatic=False)
         call(
             "session.start",
@@ -146,17 +147,17 @@ def main():
         call("meetings.open", directory=snapshot["meeting"]["directory"])
         assert call("chat.list")["messages"] == []
         report.update(
-            success=True,
             configuration_empty=True,
             bundled_models=False,
-            cached_model_download_process=True,
+            cached_model_download_process=False,
+            cached_models_ready=True,
             protocol_clean=True,
             entries=len(snapshot["meeting"]["entries"]),
             text=text,
             model_directory=str(args.model_store.resolve()),
         )
-        call("shutdown")
-        assert process.wait(timeout=30) == 0
+        confirm_shutdown(call, process)
+        report["success"] = True
     finally:
         if process.poll() is None:
             process.terminate()
@@ -164,7 +165,7 @@ def main():
         args.report.parent.mkdir(parents=True, exist_ok=True)
         args.report.write_text(json.dumps(report, ensure_ascii=False, indent=2), "utf-8")
     print(
-        "PASS: relocated standalone runtime, empty credentials, model inventory/download and real silent ASR",
+        "PASS: relocated standalone runtime, empty credentials, offline model inventory and real silent ASR",
         flush=True,
     )
 

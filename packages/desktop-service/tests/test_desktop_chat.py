@@ -53,6 +53,30 @@ class ChatClient:
         return "周五。[00:00:00]"
 
 
+def test_accepted_chat_survives_preference_write_failure(tmp_path, monkeypatch):
+    configured(tmp_path)
+    events = []
+    client = ChatClient()
+    service = DesktopService(tmp_path, observer=events.append, chat_client_factory=lambda _: client)
+    service.store = MeetingStore.create(tmp_path / "data/meetings", "测试")
+    service.store.append("a", 0, 1, "周五交付")
+
+    def fail(_):
+        raise PermissionError("injected")
+
+    monkeypatch.setattr(service, "_save_settings", fail)
+    try:
+        request = service.send_chat("什么时候？")
+        assert request
+        assert service.settings.chat_api_profile is not None
+        assert any(e.name == "error" and "已受理" in e.payload for e in events)
+        wait(lambda: bool(client.received))
+        assert len(client.received) == 1
+    finally:
+        client.release.set()
+        service.close()
+
+
 def test_chat_rename_while_recording_and_meeting_switch(tmp_path):
     configured(tmp_path)
     runtime, events, clients, settings = Runtime(), [], [], []

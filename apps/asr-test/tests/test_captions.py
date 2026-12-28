@@ -263,6 +263,12 @@ def test_stop_signals_device_during_inference_and_drains_tail(tmp_path):
         assert result["semantic_sections"][-1]["end_seconds"] == 2.05
         assert session.audio.closed and session.audio.frames == 32800
         assert (session.audio.directory / "sentence-000000.wav").is_file()
+        manifest = session.audio.read_manifest(session.audio.directory)
+        assert manifest["closed"] and manifest["semantic_sections"][-1]["end_seconds"] == 2.05
+        assert result["skipped_seconds"] == 0
+        with pytest.raises(OSError):
+            session.audio.section({"id": 100, "start_seconds": 0, "end_seconds": 1})
+        assert not (session.audio.directory / "sentence-000100.wav").exists()
     finally:
         asr.release.set()
         service.close()
@@ -443,5 +449,31 @@ def test_caption_http_contract(tmp_path):
                 http.get(f"/v1/captions/{session_id}/audio").headers["content-type"] == "audio/wav"
             )
             assert http.get("/v1/captions/missing").status_code == 404
+    finally:
+        service.close()
+
+
+def test_skipped_audio_and_device_warning_survive_stop(tmp_path):
+    service, _, capture = make_service(tmp_path)
+    capture.available = 40.0
+    capture.warnings = ["device warning"]
+    capture.start = lambda: None
+    capture.status = lambda: {"state": "stopped", "duration_seconds": 40, "buffer_seconds": 30}
+
+    def window(start, end):
+        if start < 10:
+            raise ASRError("capture_backlog", "expired")
+        return AudioData.from_pcm16k(np.zeros(round((end - start) * 16000)))
+
+    capture.window = window
+    try:
+        session = service.find(service.start("system", None, None)["id"])
+        assert session.done.wait(5)
+        result = session.snapshot()
+        assert result["state"] == "stopped"
+        assert result["processed_seconds"] == 40
+        assert 10 <= result["skipped_seconds"] < 40
+        assert "device warning" in result["warnings"]
+        assert any("跳过" in message for message in result["warnings"])
     finally:
         service.close()

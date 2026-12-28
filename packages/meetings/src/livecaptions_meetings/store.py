@@ -4,12 +4,35 @@ import json
 import math
 import sqlite3
 import threading
+from contextlib import ExitStack, closing
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
 
+from .ownership import acquire
+
 EXPORT_ERROR = "会议内容已保存，导出文件写入失败；请检查目录权限或磁盘空间后重试导出。"
+READ_ONLY = "此会议包含新版文件进度或发言人信息，请使用 Rust 后台修改或导出。"
+PUBLIC_FIELDS = ("id", "title", "started_at", "ended_at", "status", "summary_cursor")
+
+
+def _public_metadata(row):
+    meta = {key: row[key] for key in PUBLIC_FIELDS if key in row}
+    progress = row.get("file_progress")
+    if "file_processed_ms" in row:
+        progress = {"processed_ms": row["file_processed_ms"], "total_ms": row.get("file_total_ms")}
+        if row.get("file_chunks") is not None:
+            progress["committed_chunks"] = row["file_chunks"]
+        if row.get("file_eof"):
+            progress["eof"] = True
+    if isinstance(progress, dict):
+        meta["file_progress"] = {
+            k: progress[k]
+            for k in ("processed_ms", "total_ms", "committed_chunks", "eof")
+            if k in progress
+        }
+    return meta
 
 
 def utc_now():
@@ -55,8 +78,22 @@ class MeetingStore:
         self._reference_key = None
         self._db = sqlite3.connect(self.directory / "meeting.sqlite3", check_same_thread=False)
         self._db.row_factory = sqlite3.Row
-        self._db.execute("PRAGMA journal_mode=WAL")
-        self._db.execute("PRAGMA synchronous=FULL")
+        self.read_only = bool(
+            self._db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name GLOB 'speaker_*' "
+                "UNION ALL SELECT 1 FROM pragma_table_info('meeting') WHERE name='file_processed_ms'"
+            ).fetchone()
+        )
+        if self.read_only:
+            self._db.execute("PRAGMA query_only=ON")
+            self.export_error = READ_ONLY
+        else:
+            self._db.execute("PRAGMA journal_mode=WAL")
+            self._db.execute("PRAGMA synchronous=FULL")
+
+    def require_writable(self):
+        if self.read_only:
+            raise ValueError(READ_ONLY)
 
     @classmethod
     def create(cls, root: Path, title: str):
@@ -84,7 +121,10 @@ class MeetingStore:
     @property
     def metadata(self):
         with self._lock:
-            return dict(self._db.execute("SELECT * FROM meeting").fetchone())
+            row = self._db.execute("SELECT * FROM meeting").fetchone()
+            if row is None:
+                raise ValueError("会议记录缺少元数据")
+            return _public_metadata(dict(row))
 
     @property
     def last_entry(self):
@@ -100,7 +140,11 @@ class MeetingStore:
         text = text.strip()
         if not text:
             return None
-        with self._lock:
+        with self._lock, ExitStack() as locks:
+            try:
+                locks.enter_context(acquire(self.directory / ".lc-export.lock", wait=True))
+            except OSError:
+                self.export_error = EXPORT_ERROR
             with self._db:
                 if self._db.execute(
                     "SELECT id FROM transcript WHERE source_key=?", (source_key,)
@@ -116,6 +160,7 @@ class MeetingStore:
             # The committed row is the result; a locked or unwritable export must not stop
             # transcription. After a failed write the file may lack lines, so rewrite it whole.
             if self.export_error:
+                locks.close()
                 self.retry_export()
             else:
                 try:
@@ -171,9 +216,10 @@ class MeetingStore:
         if not text.strip() or not entries:
             raise ValueError("总结内容或范围为空")
         with self._lock, self._db:
+            self._db.execute("BEGIN IMMEDIATE")
             cursor = self.metadata["summary_cursor"]
-            expected = [entry.id for entry in self.entries(cursor, entries[-1].id)]
-            if expected != [entry.id for entry in entries]:
+            expected = self.entries(cursor, entries[-1].id)
+            if expected != list(entries):
                 raise ValueError("总结范围与当前进度不一致")
             result = self._db.execute(
                 "INSERT INTO summary(first_entry,last_entry,start_seconds,end_seconds,text,model,created_at)"
@@ -218,6 +264,7 @@ class MeetingStore:
         self.retry_export()
 
     def rename(self, title: str):
+        self.require_writable()
         title = title.strip()
         if not title or "\n" in title or "\r" in title:
             raise ValueError("会议名称须为非空单行文字")
@@ -258,21 +305,29 @@ class MeetingStore:
         """Freeze confirmed transcript records for a read-only meeting agent."""
         from .meeting_reference import MeetingReference
 
-        with self._lock:
+        with self._lock, self._db:
+            self._db.execute("BEGIN")
+            version = self._db.execute("PRAGMA data_version").fetchone()[0]
             meta = self.metadata
-            key = (meta["id"], meta["title"], self.last_entry)
+            key = (meta["id"], meta["title"], self.last_entry, version)
             if key != self._reference_key:
                 self._reference = MeetingReference(meta["id"], meta["title"], self.entries())
                 self._reference_key = key
             return self._reference
 
     def export(self):
+        self.require_writable()
         with self._lock:
             self._write_exports(("transcript.md", "summaries.md", "meeting.json"))
             self.export_error = ""
             return self.directory
 
     def _write_exports(self, names):
+        with acquire(self.directory / ".lc-export.lock", wait=True), self._db:
+            self._db.execute("BEGIN")
+            self._render_exports(names)
+
+    def _render_exports(self, names):
         meta = self.metadata
         render = {
             "transcript.md": lambda: self.content("transcript"),
@@ -297,6 +352,8 @@ class MeetingStore:
 
     def retry_export(self):
         """Retry readable files independently of SQLite commits and AI checkpoints."""
+        if self.read_only:
+            return False
         with self._lock:
             try:
                 self.export()
@@ -313,10 +370,13 @@ class MeetingStore:
 
 def list_meetings(root: Path):
     meetings = []
-    for path in sorted(Path(root).glob("*/meeting.json"), reverse=True):
+    for path in sorted(Path(root).glob("*/meeting.sqlite3"), reverse=True):
         try:
-            meta = json.loads(path.read_text(encoding="utf-8"))
-            meetings.append({**meta, "directory": str(path.parent)})
-        except (OSError, ValueError):
+            with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+                db.row_factory = sqlite3.Row
+                row = db.execute("SELECT * FROM meeting").fetchone()
+                if row and row["id"]:
+                    meetings.append({**_public_metadata(dict(row)), "directory": str(path.parent)})
+        except (OSError, sqlite3.Error, IndexError, ValueError):
             continue
     return meetings

@@ -220,6 +220,23 @@ def test_event_sequence_and_close_drain(tmp_path):
     assert len({e.session_id for e in events}) == 1
 
 
+def test_captions_clear_only_an_existing_session_when_starting_again(tmp_path):
+    events, runtime = [], Runtime()
+    runtime.release.set()
+    service = DesktopService(tmp_path, runtime=runtime, observer=events.append)
+    try:
+        service.start("captions")
+        assert service.wait(3)
+        first = service.session_id
+        assert not any(event.name == "captions.cleared" for event in events)
+        service.start("captions")
+        assert service.wait(3)
+        assert first != service.session_id
+        assert [e.session_id for e in events if e.name == "captions.cleared"] == [first]
+    finally:
+        service.close()
+
+
 def test_summary_client_switch_keeps_inflight_snapshot(tmp_path):
     configured(tmp_path)
     entered, release = threading.Event(), threading.Event()

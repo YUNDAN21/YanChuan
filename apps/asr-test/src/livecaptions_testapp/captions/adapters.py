@@ -13,9 +13,12 @@ class CaptionCapture:
         self.on_status = on_status
         self.id = None
         self.stopped = False
+        self.read_seconds = 0.0
 
     def start(self):
-        status = self.recordings.start(*self.selection, save_audio=self.save_audio)
+        status = self.recordings.start(
+            *self.selection, save_audio=self.save_audio, defer_sections=True
+        )
         self.id = status["id"]
         self.on_started(self.id)
 
@@ -32,7 +35,9 @@ class CaptionCapture:
         return status
 
     def window(self, start, end):
-        return self.recordings.window(self.id, start, end)
+        audio = self.recordings.window(self.id, start, end)
+        self.read_seconds += end - start
+        return audio
 
     def request_stop(self):
         if self.id is not None:

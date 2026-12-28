@@ -37,6 +37,20 @@ class NoteStore:
                     UNIQUE(group_id, source_request_id));
             """)
 
+    def tree(self):
+        with self._lock:
+            groups = []
+            for group_id, title, note_id, heading in self._db.execute(
+                """SELECT g.id, g.title, n.id, n.title FROM note_group g
+                   LEFT JOIN note n ON n.group_id=g.id
+                   ORDER BY g.updated_at DESC, g.id, n.updated_at DESC, n.id"""
+            ):
+                if not groups or groups[-1]["group"]["id"] != group_id:
+                    groups.append({"group": {"id": group_id, "title": title}, "notes": []})
+                if note_id is not None:
+                    groups[-1]["notes"].append({"id": note_id, "title": heading})
+            return groups
+
     def groups(self):
         with self._lock:
             return [

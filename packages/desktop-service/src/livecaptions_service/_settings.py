@@ -18,6 +18,8 @@ class SettingsMixin:
                 "appearance": self.appearance.mode,
                 "close_to_tray": self.appearance.close_to_tray,
                 "captions": asdict(self.caption_settings),
+                "recording_directory": str(self.root / "data/meetings"),
+                "recording_bytes_per_hour": 16000 * 2 * 3600 + 44,
             }
 
     def _save_settings(self, settings, *, require_summary=False):

@@ -1,0 +1,21 @@
+.ui-modal-backdrop:not([data-anchored="true"]) > .ui-modal { position: relative; }
+.ui-modal-backdrop[data-anchored="true"] > .ui-modal { position: fixed; }
+.ui-modal:focus { outline: none; }
+.ui-modal[data-closable="true"] > .ui-modal-title { padding-right: 40px; }
+.ui-button.ui-modal-close {
+  position: absolute;
+  top: 20px;
+  right: 16px;
+  width: 32px;
+  min-height: 32px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  z-index: 1;
+}
+.ui-button.ui-modal-close:hover:enabled {
+  background: var(--hover);
+  color: var(--text);
+}
+.ui-button.ui-modal-close .ui-glyph { font-size: 12px; }

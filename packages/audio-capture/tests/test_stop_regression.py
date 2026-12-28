@@ -125,3 +125,41 @@ def test_stop_signals_device_while_inference_is_blocked():
         release.set()
         thread.join(3)
     assert stopped.is_set()
+
+
+@pytest.mark.parametrize("failure", ["busy", "control", "device"])
+def test_runner_releases_unstarted_capture_without_waiting(monkeypatch, failure):
+    capture = wasapi.WasapiRecording("system", None, None, None)
+    monkeypatch.setattr(wasapi, "_OWNERS", [])
+    if failure == "busy":
+        wasapi._OWNERS.append(wasapi.WasapiRecording("system", None, None, None))
+    else:
+        def fail(*args):
+            raise RuntimeError("start refused")
+        if failure == "control":
+            monkeypatch.setattr(threading.Thread, "start", fail)
+        else:
+            monkeypatch.setattr(capture.thread, "start", fail)
+    monkeypatch.setattr(capture.done_event, "wait", lambda _: pytest.fail("waited"))
+    cancelled = []
+    stream = SimpleNamespace(closed=False, cancel=lambda: cancelled.append(True))
+    runner = SessionRunner(SimpleNamespace(prepare=lambda: None, create_stream=lambda **kw: stream),
+                           lambda: None, lambda: capture)
+    with pytest.raises((RuntimeError, ASRError), match="仍在释放|start refused"):
+        runner.run("auto", threading.Event(), threading.Event(), lambda _: None, lambda _: None)
+    assert cancelled == [True] and runner._capture is None and capture._close_requested
+
+
+@pytest.mark.parametrize(("duration", "expected"), [(1.0049, 16078), (1.0051, 16082), (0.00002, 0)])
+def test_stopped_capture_drains_exact_frames(duration, expected):
+    capture = wasapi.WasapiRecording("system", None, None, None)
+    capture.duration = duration
+    capture.done_event.set()
+    capture.start = lambda: None
+    sizes = []
+    stream = SimpleNamespace(closed=False, cancel=lambda: None, finish=list,
+                             feed=lambda pcm, **kw: sizes.append(len(pcm)) or [])
+    runner = SessionRunner(SimpleNamespace(prepare=lambda: None, create_stream=lambda **kw: stream),
+                           lambda: None, lambda: capture)
+    runner.run("auto", threading.Event(), threading.Event(), lambda _: None, lambda _: None)
+    assert sum(sizes) == expected

@@ -1,0 +1,152 @@
+{
+  "python": "3.12.14",
+  "sources": [
+    "packages/meetings/src/livecaptions_meetings/answer_preview.py:9 (answer_preview)"
+  ],
+  "parameters": {
+    "input": "append each delta; surrogate escapes are raw JSON text"
+  },
+  "count": 8,
+  "cases": [
+    {
+      "id": "split-surrogate-pair",
+      "require_action": false,
+      "steps": [
+        {
+          "delta": "{\"text\":\"中\\ud83",
+          "preview": "中"
+        },
+        {
+          "delta": "d",
+          "preview": "中"
+        },
+        {
+          "delta": "\\udc",
+          "preview": "中"
+        },
+        {
+          "delta": "bb\"}",
+          "preview": "中💻"
+        }
+      ]
+    },
+    {
+      "id": "lone-high-surrogate",
+      "require_action": false,
+      "steps": [
+        {
+          "delta": "{\"text\":\"前\\ud83d",
+          "preview": "前"
+        },
+        {
+          "delta": "后\"}",
+          "preview": "前后"
+        }
+      ]
+    },
+    {
+      "id": "lone-low-surrogate",
+      "require_action": false,
+      "steps": [
+        {
+          "delta": "{\"text\":\"\\udcbb",
+          "preview": ""
+        },
+        {
+          "delta": "后\"}",
+          "preview": "后"
+        }
+      ]
+    },
+    {
+      "id": "delayed-action",
+      "require_action": true,
+      "steps": [
+        {
+          "delta": "{\"text\":\"中🫨\"",
+          "preview": ""
+        },
+        {
+          "delta": ",\"action\":\"ans",
+          "preview": ""
+        },
+        {
+          "delta": "wer\"}",
+          "preview": "中🫨"
+        }
+      ]
+    },
+    {
+      "id": "non-answer-action",
+      "require_action": true,
+      "steps": [
+        {
+          "delta": "{\"action\":\"search\"",
+          "preview": ""
+        },
+        {
+          "delta": ",\"text\":\"不应预览\"}",
+          "preview": ""
+        }
+      ]
+    },
+    {
+      "id": "fenced-and-escaped",
+      "require_action": false,
+      "steps": [
+        {
+          "delta": "  ```JSON",
+          "preview": ""
+        },
+        {
+          "delta": "\n {\"text\":\"引号",
+          "preview": "引号"
+        },
+        {
+          "delta": "\\\"",
+          "preview": "引号\""
+        },
+        {
+          "delta": "\\n",
+          "preview": "引号\"\n"
+        },
+        {
+          "delta": "é\"}",
+          "preview": "引号\"\né"
+        }
+      ]
+    },
+    {
+      "id": "only-top-level",
+      "require_action": false,
+      "steps": [
+        {
+          "delta": "{\"nested\":{\"text\":\"隐藏\"}",
+          "preview": ""
+        },
+        {
+          "delta": ",\"text\":\"正文\"}",
+          "preview": "正文"
+        }
+      ]
+    },
+    {
+      "id": "raw-invalid-quote",
+      "require_action": false,
+      "steps": [
+        {
+          "delta": "{\"text\":\"前缀",
+          "preview": "前缀"
+        },
+        {
+          "delta": "\\q",
+          "preview": "前缀"
+        },
+        {
+          "delta": "\"}",
+          "preview": "前缀"
+        }
+      ]
+    }
+  ]
+}

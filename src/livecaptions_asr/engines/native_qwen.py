@@ -86,9 +86,16 @@ class NativeQwenEngine:
         with self._lock:
             if not self._handle:
                 raise ASRError("model_not_ready", "模型尚未加载。")
-            self._binding.warmup(
-                self._handle, np.zeros(16000, dtype=np.float32), self.settings.max_new_tokens
-            )
+            try:
+                self._binding.warmup(
+                    self._handle, np.zeros(16000, dtype=np.float32), self.settings.max_new_tokens
+                )
+            except ASRError as exc:
+                if exc.code == "native_parameter_failed":
+                    handle, self._handle = self._handle, None
+                    self._update(state="error", last_error=str(exc))
+                    self._binding.close(handle)
+                raise
 
     def __enter__(self):
         self.load()

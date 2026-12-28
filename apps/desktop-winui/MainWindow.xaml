@@ -135,7 +135,7 @@
 
     <!-- Meeting toolbar -->
     <Grid x:Name="MeetingControls" Grid.Row="1" Margin="0,16,0,0" ColumnSpacing="16">
-     <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+     <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
      <StackPanel Orientation="Horizontal" Spacing="8">
       <TextBlock Text="音源" FontSize="13" VerticalAlignment="Center" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
       <ComboBox x:Name="SourcePicker" SelectedIndex="0" MinWidth="160" SelectionChanged="SourceChanged" AutomationProperties.Name="音源"><ComboBoxItem Content="系统 + 麦克风" Tag="both"/><ComboBoxItem Content="系统声音" Tag="system"/><ComboBoxItem Content="麦克风" Tag="microphone"/></ComboBox>
@@ -147,6 +147,7 @@
      <TextBlock x:Name="SourceHint" Grid.Column="2" FontSize="12" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
      <Button x:Name="CopyAllButton" Grid.Column="3" Tag="all" Click="CopyContent" Width="36" Height="36" Style="{StaticResource CompactIconButtonStyle}" ToolTipService.ToolTip="复制会议全部内容" AutomationProperties.Name="复制会议全部内容"><FontIcon Glyph="&#xE8C8;" FontSize="16"/></Button>
      <Button x:Name="FolderButton" Grid.Column="4" Click="OpenFolder" Width="36" Height="36" Style="{StaticResource CompactIconButtonStyle}" ToolTipService.ToolTip="打开记录目录" AutomationProperties.Name="打开记录目录"><FontIcon Glyph="&#xED25;" FontSize="16"/></Button>
+     <Button x:Name="RecordingButton" Grid.Column="5" Click="ShowRecording" Visibility="Collapsed" Width="36" Height="36" Style="{StaticResource CompactIconButtonStyle}" ToolTipService.ToolTip="在文件夹中显示录音" AutomationProperties.Name="在文件夹中显示录音"><FontIcon Glyph="&#xE8D6;" FontSize="16"/></Button>
     </Grid>
 
     <!-- Notices: collapsed bars take no space, so closed bars do not add a gap. -->
@@ -328,6 +329,17 @@
         </StackPanel>
 
         <StackPanel x:Name="SettingsAudio" Spacing="6" Visibility="Collapsed">
+         <TextBlock Text="保存原始录音" Style="{StaticResource SettingSectionTitleStyle}" Margin="0,0,0,6"/>
+         <Border Style="{StaticResource SettingCardStyle}">
+          <StackPanel Spacing="10">
+           <StackPanel Orientation="Horizontal" Spacing="12">
+            <ComboBox x:Name="RecordingRetentionPicker" Width="200" SelectedIndex="0" SelectionChanged="RecordingRetentionChanged" AutomationProperties.Name="保存原始录音"><ComboBoxItem Content="不保存" Tag="none"/><ComboBoxItem Content="保留最近 N 场" Tag="recent"/><ComboBoxItem Content="全部保留" Tag="all"/></ComboBox>
+            <NumberBox x:Name="RecordingRetentionCount" Minimum="1" Maximum="999" Value="10" Width="110" SpinButtonPlacementMode="Compact" Visibility="Collapsed" AutomationProperties.Name="保留最近多少场录音"/>
+            <Button x:Name="SaveRecordingButton" Click="SaveRecordingRetention" Content="保存"/>
+           </StackPanel>
+           <TextBlock x:Name="RecordingDescription" Style="{StaticResource SettingDescriptionStyle}" TextWrapping="Wrap"/>
+          </StackPanel>
+         </Border>
          <TextBlock Text="音频设备" Style="{StaticResource SettingSectionTitleStyle}" Margin="0,0,0,6"/>
          <Border Style="{StaticResource SettingCardStyle}">
           <Grid ColumnSpacing="16"><Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>

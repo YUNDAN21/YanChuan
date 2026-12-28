@@ -8,8 +8,8 @@ import os
 import queue
 import sys
 import threading
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from time import monotonic
 
 
 def serve(input_stream, output_stream, root, *, service_factory=None):
@@ -77,46 +77,67 @@ def serve(input_stream, output_stream, root, *, service_factory=None):
                 }
             )
 
+    closing = threading.Event()
+    workers = []
+
+    def query_queue(name):
+        pending = queue.Queue()
+
+        def consume():
+            while (request := pending.get()) is not None:
+                if closing.is_set():
+                    return
+                respond(request)
+
+        worker = threading.Thread(target=consume, name=name, daemon=True)
+        worker.start()
+        workers.append((pending, worker))
+        return pending
+
     try:
-        with (
-            ThreadPoolExecutor(max_workers=1, thread_name_prefix="devices") as devices,
-            ThreadPoolExecutor(max_workers=1, thread_name_prefix="api-models") as model_requests,
-            ThreadPoolExecutor(max_workers=1, thread_name_prefix="model-inventory") as inventory,
-        ):
-            for line in input_stream:
-                if broken.is_set():
-                    break
-                try:
-                    request = json.loads(line)
-                    if not isinstance(request, dict) or not isinstance(request.get("method"), str):
-                        raise TypeError()
-                    if "id" not in request or not isinstance(request.get("params", {}), dict):
-                        raise ValueError()
-                except (ValueError, TypeError):
-                    outgoing.put(
-                        {
-                            "type": "response",
-                            "id": None,
-                            "error": {"code": "invalid_request", "message": "无效请求"},
-                        }
-                    )
-                    continue
-                if request["method"] == "devices.list":
-                    devices.submit(respond, request)
-                elif request["method"] in {
-                    "profiles.models",
-                    "profiles.agent_version",
-                    "profiles.agent_catalog",
-                }:
-                    model_requests.submit(respond, request)
-                elif request["method"] == "models.list":
-                    inventory.submit(respond, request)
-                else:
-                    respond(request)
-                if request["method"] == "shutdown":
-                    break
+        devices = query_queue("devices")
+        model_requests = query_queue("api-models")
+        inventory = query_queue("model-inventory")
+        for line in input_stream:
+            if broken.is_set():
+                break
+            try:
+                request = json.loads(line)
+                if not isinstance(request, dict) or not isinstance(request.get("method"), str):
+                    raise TypeError()
+                if "id" not in request or not isinstance(request.get("params", {}), dict):
+                    raise ValueError()
+            except (ValueError, TypeError):
+                outgoing.put(
+                    {
+                        "type": "response",
+                        "id": None,
+                        "error": {"code": "invalid_request", "message": "无效请求"},
+                    }
+                )
+                continue
+            if request["method"] == "devices.list":
+                devices.put(request)
+            elif request["method"] in {
+                "profiles.models",
+                "profiles.agent_version",
+                "profiles.agent_catalog",
+            }:
+                model_requests.put(request)
+            elif request["method"] == "models.list":
+                inventory.put(request)
+            else:
+                respond(request)
+            if request["method"] == "shutdown":
+                break
     finally:
+        closing.set()
+        for pending, _ in workers:
+            pending.put(None)
         service.close()
+        deadline = monotonic() + 0.25
+        for _, worker in workers:
+            worker.join(max(0, deadline - monotonic()))
         outgoing.put(None)
         writer.join(5)
 

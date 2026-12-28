@@ -2,7 +2,8 @@
 
 import logging
 import threading
-from dataclasses import asdict
+from contextlib import contextmanager
+from dataclasses import asdict, replace
 from pathlib import Path
 from time import monotonic
 from uuid import uuid4
@@ -24,6 +25,7 @@ from livecaptions_meetings import (
 from livecaptions_asr.results import StreamEvent
 
 from ._chat import ChatMixin
+from ._recordings import RecordingMixin, SessionRecording
 from ._settings import SettingsMixin
 from ._summaries import SummaryMixin
 from ._translation import CaptionTranslationMixin
@@ -40,9 +42,12 @@ from .translation import ApiTranslator, CaptionSettings
 logger = logging.getLogger(__name__)
 
 SHUTDOWN_SUMMARY_SECONDS = 3
+MODEL_IDLE_UNLOAD_SECONDS = 10 * 60
 
 
-class DesktopService(SettingsMixin, ChatMixin, SummaryMixin, CaptionTranslationMixin):
+class DesktopService(
+    SettingsMixin, RecordingMixin, ChatMixin, SummaryMixin, CaptionTranslationMixin
+):
     def __init__(
         self,
         root: Path,
@@ -53,6 +58,7 @@ class DesktopService(SettingsMixin, ChatMixin, SummaryMixin, CaptionTranslationM
         translator_factory=None,
         chat_client_factory=None,
         model_manager_factory=ModelManager,
+        idle_unload_seconds=MODEL_IDLE_UNLOAD_SECONDS,
     ):
         self.root = Path(root).resolve()
         self.notes = NotesService(self.root)
@@ -88,6 +94,12 @@ class DesktopService(SettingsMixin, ChatMixin, SummaryMixin, CaptionTranslationM
         self.active = False
         self._closing = False
         self._closed = False
+        self._close_done = threading.Event()
+        self._idle_unload_seconds = idle_unload_seconds
+        self._idle_timer = None
+        self._runtime_unloaded = False
+        self._recording = None
+        self._recording_preview = None
         self.summary_state = ""
         self.caption_settings_path = self.root / "data/caption-settings.json"
         self.caption_settings = CaptionSettings.load(self.caption_settings_path)
@@ -104,13 +116,12 @@ class DesktopService(SettingsMixin, ChatMixin, SummaryMixin, CaptionTranslationM
         self.models = model_manager_factory(
             self.root, lambda payload: self._emit("models.download", payload)
         )
+        if hasattr(self.runtime, "device"):
+            self.models.settings = replace(self.models.settings, device=self.runtime.device)
+        self._recover_recordings()
 
     def model_inventory(self):
-        inventory = self.models.inventory()
-        inventory["settings"]["device"] = getattr(
-            self.runtime, "device", self.models.settings.device
-        )
-        return inventory
+        return self.models.inventory()
 
     def api_models(self, base_url, api_key="", protocol="chat_completions"):
         """Discover from an editor draft without saving it or changing active clients."""
@@ -128,6 +139,8 @@ class DesktopService(SettingsMixin, ChatMixin, SummaryMixin, CaptionTranslationM
         self, selected_model, source="huggingface", directory=None, model_file=None, device=None
     ):
         with self._commands:
+            if self._closing:
+                raise RuntimeError("应用正在退出")
             if self.active:
                 raise RuntimeError("请先停止转写，再切换模型、推理设备或目录")
             selected_device = (
@@ -142,6 +155,42 @@ class DesktopService(SettingsMixin, ChatMixin, SummaryMixin, CaptionTranslationM
             inventory = self.model_inventory()
             self._emit("models.configured", {"device": inventory["settings"]["device"]})
             return inventory
+
+    def _cancel_idle_unload(self):
+        # Caller holds _lock. Identity also invalidates a timer already waiting on _commands.
+        if self._idle_timer is not None:
+            self._idle_timer.cancel()
+            self._idle_timer = None
+
+    def _arm_idle_unload(self):
+        # Called only after the runner has drained and released every model user.
+        self._cancel_idle_unload()
+        if self._closing:
+            return
+        timer = threading.Timer(self._idle_unload_seconds, lambda: self._idle_unload(timer))
+        timer.name = "desktop-model-idle-unload"
+        timer.daemon = True
+        self._idle_timer = timer
+        timer.start()
+
+    def _close_runtime(self):
+        # All service model ownership changes hold _commands; never hold _lock during close.
+        if not self._runtime_unloaded:
+            close = getattr(self.runtime, "close", None)
+            if close is not None:
+                close()
+            self._runtime_unloaded = True
+
+    def _idle_unload(self, timer):
+        with self._commands:
+            with self._lock:
+                if timer is not self._idle_timer or self.active or self._closing:
+                    return
+                self._idle_timer = None
+            try:
+                self._close_runtime()
+            except Exception:
+                logger.exception("idle model unload failed")
 
     def download_models(self):
         with self._commands:
@@ -242,6 +291,7 @@ class DesktopService(SettingsMixin, ChatMixin, SummaryMixin, CaptionTranslationM
             "summaries": [asdict(item) for item in self.store.summaries()],
             "summary_errors": self.store.summary_errors(),
             "export_error": self.store.export_error,
+            "recording_path": self._recording_info(),
         }
 
     def list_meetings(self):
@@ -249,6 +299,7 @@ class DesktopService(SettingsMixin, ChatMixin, SummaryMixin, CaptionTranslationM
 
     def note_call(self, action, **params):
         methods = {
+            "tree": self.notes.tree,
             "groups": self.notes.groups,
             "group.create": self.notes.create_group,
             "group.rename": self.notes.rename_group,
@@ -264,7 +315,7 @@ class DesktopService(SettingsMixin, ChatMixin, SummaryMixin, CaptionTranslationM
             raise ValueError("不支持的笔记操作")
         with self._commands:
             result = methods[action](**params)
-            if action not in {"groups", "list"}:
+            if action not in {"groups", "list", "tree"}:
                 self._emit("notes.changed", {"action": action})
             return result
 
@@ -287,6 +338,9 @@ class DesktopService(SettingsMixin, ChatMixin, SummaryMixin, CaptionTranslationM
             if self._closing:
                 raise RuntimeError("应用正在退出")
             self._retire()
+            with self._lock:
+                self._cancel_idle_unload()
+                self._runtime_unloaded = False
             self.mode, self.session_id = mode, uuid4().hex
             self.source, self.requested_source = selection.source, None
             self._source_language = selection.language
@@ -297,6 +351,11 @@ class DesktopService(SettingsMixin, ChatMixin, SummaryMixin, CaptionTranslationM
             if mode != "captions":
                 self.store = MeetingStore.create(self.root / "data/meetings", title)
                 self._emit("meeting.loaded", self._meeting())
+            self._recording = (
+                self._new_recording()
+                if mode == "meeting" and self.settings.recording_retention != "none"
+                else None
+            )
             self.history = CaptionHistory()
             self.translation_units.clear()
             self._pending_unit_keys.clear()
@@ -315,7 +374,16 @@ class DesktopService(SettingsMixin, ChatMixin, SummaryMixin, CaptionTranslationM
                 name="desktop-transcription",
                 daemon=True,
             )
-            self._thread.start()
+            try:
+                self._thread.start()
+            except Exception:
+                self._thread = None
+                try:
+                    if self.store:
+                        self.store.set_status("error", ended=True)
+                finally:
+                    self._release_session(True)
+                raise
             return {"session_id": self.session_id}
 
     def _ingest(self, batch):
@@ -360,13 +428,17 @@ class DesktopService(SettingsMixin, ChatMixin, SummaryMixin, CaptionTranslationM
                     if self.settings.automatic_summary:
                         try:
                             self._ensure_worker(automatic=True)
-                        except ValueError as exc:
-                            self._summary_update("error", str(exc))
+                        except Exception:  # noqa: BLE001 - summary failures must not stop transcription
+                            self._summary_update("error", "总结启动失败，请检查设置后重试。")
             self._state(state)
 
         try:
             if file is None:
-                runner = self.runtime.runner(selection)
+                runner = (
+                    self.runtime.runner(selection, recording=self._recording)
+                    if self._recording is not None
+                    else self.runtime.runner(selection)
+                )
                 with self._lock:
                     self._runner = runner
                 runner.run(
@@ -457,21 +529,51 @@ class DesktopService(SettingsMixin, ChatMixin, SummaryMixin, CaptionTranslationM
                             # The final summary drains on its own thread. The session is released
                             # now, so a slow model never holds up the next meeting or exit.
                             self._ensure_worker().close(drain=self.settings.automatic_summary)
-                        except ValueError as exc:
-                            self._summary_update("error", str(exc))
+                        except Exception:  # noqa: BLE001 - summary failures must not stop transcription
+                            self._summary_update("error", "总结启动失败，请检查设置后重试。")
             except Exception as exc:  # noqa: BLE001 - always release session ownership
                 error = self._error(exc)
                 self._emit("error", error)
             finally:
+                self._release_session(bool(error))
+
+    def _release_session(self, failed):
+        with self._commands:
+            try:
                 self.runtime.on_progress = None
+                recording, self._recording = self._recording, None
+                if recording is not None and not (
+                    isinstance(recording, SessionRecording) and recording.capture_active()
+                ):
+                    recording.finish()
+                    self._finish_recording_retention()
+                    self._emit_recording()
+            except Exception:  # noqa: BLE001 - always release session ownership
+                self._emit("error", "录音收尾失败，请检查会议目录权限和磁盘空间。")
+            finally:
                 with self._lock:
                     self._runner = None
                     self.requested_source = None
                     self.active = False
-                    self._state("error" if error else "ended")
+                    self._state("error" if failed else "ended")
+                    try:
+                        self._arm_idle_unload()
+                    except Exception:  # noqa: BLE001 - timer failures cannot suppress finished
+                        self._emit("error", "无法启动空闲卸载计时器。")
                     self._emit("finished", None)
 
-    def stop(self, *, cancel=False):
+    @contextmanager
+    def meeting_command(self, meeting_id):
+        with self._commands:
+            self._require_chat_meeting(meeting_id)
+            yield
+
+    def stop(self, *, cancel=False, session_id=None):
+        if session_id is not None:
+            with self._commands:
+                if session_id != self.session_id:
+                    raise ValueError("会话已切换，请重新操作")
+                return self.stop(cancel=cancel)
         if cancel:
             self._cancel.set()
         self._stop.set()
@@ -496,16 +598,28 @@ class DesktopService(SettingsMixin, ChatMixin, SummaryMixin, CaptionTranslationM
         if not (directory / "meeting.sqlite3").is_file():
             raise ValueError("会议记录不存在")
         with self._commands:
-            self._retire()
-            resumed = self._resume_background(str(directory))
+            if self.active:
+                raise RuntimeError("请先结束当前任务")
+            candidate = MeetingStore(directory)
+            try:
+                if not candidate.metadata.get("id"):
+                    raise ValueError("会议记录缺少标识")
+                candidate.retry_export()
+                self._retire()
+                resumed = self._resume_background(str(directory))
+            except Exception:
+                candidate.close()
+                raise
             # A resumed summary reports progress under this lock, so holding it until the
             # snapshot is published keeps a newer summary event from arriving before it.
             with self._lock:
                 if resumed:
+                    candidate.close()
                     self.worker, self.store = resumed
+                    if self.worker.pending:
+                        self.summary_state = "正在总结…"
                 else:
-                    self.store = MeetingStore(directory)
-                self.store.retry_export()
+                    self.store = candidate
                 # One read serves both the event and the response; both are only serialized.
                 meeting = self._meeting()
                 self._emit("meeting.loaded", meeting)
@@ -561,7 +675,19 @@ class DesktopService(SettingsMixin, ChatMixin, SummaryMixin, CaptionTranslationM
         with self._commands:
             if self._closed:
                 return
+            closing = self._closing
             self._closing = True
+            with self._lock:
+                self._cancel_idle_unload()
+        if closing:
+            self._close_done.wait()
+            return
+        try:
+            self._finish_close()
+        finally:
+            self._close_done.set()
+
+    def _finish_close(self):
         self.stop()
         self.models.close()
         self.chat.close()
@@ -577,9 +703,10 @@ class DesktopService(SettingsMixin, ChatMixin, SummaryMixin, CaptionTranslationM
             worker.close(drain=False)
         for worker in draining:
             worker.wait(max(0.0, deadline - monotonic()))
+            if worker.running:
+                worker.abandon()
         if self.translation_worker:
             self.translation_worker.close()
-        close_runtime = getattr(self.runtime, "close", None)
-        if close_runtime is not None:
-            close_runtime()
-        self._closed = True
+        with self._commands:
+            self._close_runtime()
+            self._closed = True

@@ -132,11 +132,14 @@ public sealed partial class MainWindow
 
     // ── Meeting title ───────────────────────────────────────────────────────
 
+    private string? renameOwner;
+
     private void BeginRename(object sender, RoutedEventArgs args) => BeginRename();
 
     private void BeginRename()
     {
         if (!Model.Connected || renaming) return;
+        renameOwner = Model.MeetingId;
         renaming = true;
         TitleEdit.Text = Model.Directory.Length > 0 ? Model.MeetingTitle : pendingTitle;
         TitleText.Visibility = RenameButton.Visibility = Visibility.Collapsed;
@@ -160,8 +163,10 @@ public sealed partial class MainWindow
         var title = TitleEdit.Text.Trim();
         try
         {
-            if (Model.Directory.Length == 0) pendingTitle = title;
-            else if (title.Length > 0 && title != Model.MeetingTitle) await Run(() => Model.RenameAsync(title));
+            var owner = renameOwner;
+            if (owner is null || owner != Model.MeetingId) return;
+            if (owner.Length == 0) pendingTitle = title;
+            else if (title.Length > 0 && title != Model.MeetingTitle) await Run(() => Model.RenameAsync(title, owner));
         }
         finally { committingRename = false; EndRename(); }
     }
@@ -169,6 +174,7 @@ public sealed partial class MainWindow
     private void EndRename()
     {
         renaming = false;
+        renameOwner = null;
         TitleEdit.Visibility = Visibility.Collapsed;
         UpdateHeader();
     }

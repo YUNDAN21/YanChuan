@@ -103,6 +103,7 @@ class WasapiRecording:
         self._tracks: list[deque[CapturedBlock]] = [deque(), deque()]
         self._source_tracks = dict(zip(("microphone", "system"), self._tracks, strict=True))
         self._blocks_lock = threading.Lock()
+        self._close_requested = False
         self._source_lock = threading.Lock()
         self._stop_at = None
         self._source_requests: Queue[tuple[str, Future[str]]] = Queue()
@@ -139,9 +140,10 @@ class WasapiRecording:
             "duration_seconds": round(
                 self.duration
                 if self.done_event.is_set()
-                else max(0, perf_counter() - self.started),
+                else self._elapsed(),
                 2,
             ),
+            "duration_frames": round(self.duration * 16000) if self.done_event.is_set() else None,
             "limit_seconds": self.limit,
             "buffer_seconds": self.buffer_seconds,
             "buffered_blocks": sum(len(track) for track in self._tracks),
@@ -155,8 +157,15 @@ class WasapiRecording:
                 self._stop_at = perf_counter()
             self.stop_event.set()
 
+    def _elapsed(self):
+        end = self._stop_at if self._stop_at is not None else perf_counter()
+        duration = max(0, end - self.started)
+        return min(self.limit, duration) if self.limit is not None else duration
+
     def stop(self) -> AudioSink | None:
         self.request_stop()
+        if self.thread.ident is None:
+            return self.archive
         if not self.done_event.wait(12):
             raise ASRError("capture_unavailable", "音频设备结束超时。")
         if self.error:
@@ -170,7 +179,15 @@ class WasapiRecording:
         return self.archive if self.archive is not None else self.backlog
 
     def close(self):
-        """Release the owned backlog once nothing reads this recording any more."""
+        """Release the backlog and stopped PCM once nothing reads this recording any more."""
+        with self._blocks_lock:
+            if self._close_requested:
+                return
+            self._close_requested = True
+            if self.thread.ident is not None and not self.done_event.is_set():
+                return  # The owner still has to persist the frozen tail.
+            for track in self._tracks:
+                track.clear()
         if self.backlog is not None:
             self.backlog.close()
 
@@ -305,7 +322,36 @@ class WasapiRecording:
             else:
                 result.set_result(self.source)
 
+    def _cleanup(self, action, *args):
+        try:
+            action(*args)
+        except Exception as exc:
+            self.error = self.error or exc
+            logger.exception("WASAPI teardown failed")
+
     def _run(self):
+        try:
+            self._capture_audio()
+        finally:
+            with self._blocks_lock:
+                if self._close_requested:
+                    for track in self._tracks:
+                        track.clear()
+                    backlog = self.backlog
+                else:
+                    backlog = None
+                    self.done_event.set()
+            try:
+                if backlog is not None:
+                    self._cleanup(backlog.close)
+            finally:
+                self.done_event.set()
+                self.ready_event.set()
+                with _OWNERS_LOCK:
+                    if self in _OWNERS:
+                        _OWNERS.remove(self)
+
+    def _capture_audio(self):
         streams = {}
         pa = None
         try:
@@ -330,8 +376,10 @@ class WasapiRecording:
             self.ready_event.set()
             while not self.stop_event.wait(0.05):
                 self._change_requested_sources(pa, module, streams)
-                elapsed = perf_counter() - self.started
                 with self._blocks_lock:
+                    if self.stop_event.is_set():
+                        break
+                    elapsed = self._elapsed()
                     self._prune_locked(elapsed)
                 if self._sink is not None:
                     self._persist(max(0, int((elapsed - 0.2) * 10) / 10))
@@ -340,16 +388,19 @@ class WasapiRecording:
                 if perf_counter() - self.last_heartbeat > self.idle_seconds:
                     self.warnings.append("客户端失联，录音已自动停止。")
                     break
-            stopped_at = self._stop_at if self._stop_at is not None else perf_counter()
-            self.duration = max(0, stopped_at - self.started)
-            if self.limit is not None:
-                self.duration = min(self.limit, self.duration)
-            self.stop_event.set()
+            self.request_stop()
+            self.duration = round(self._elapsed() * 16000) / 16000
+            stop_error = None
             for entry in streams.values():
-                entry["stream"].stop_stream()
-                entry["stopped"] = True
+                try:
+                    entry["stream"].stop_stream()
+                    entry["stopped"] = True
+                except Exception as exc:  # noqa: BLE001 - flush before reporting driver failures
+                    stop_error = stop_error or exc
             if self._sink is not None:
                 self._persist(self.duration)
+            if stop_error is not None:
+                raise stop_error
         except Exception as exc:
             logger.exception("WASAPI capture failed")
             self.error = exc
@@ -363,32 +414,27 @@ class WasapiRecording:
                 if result.set_running_or_notify_cancel():
                     result.set_exception(RuntimeError("录音已结束"))
             for entry in streams.values():
-                self._close_input(entry)
+                self._cleanup(self._close_input, entry)
             if pa is not None:
-                try:
-                    pa.terminate()
-                except OSError:
-                    logger.exception("Failed to terminate PortAudio")
+                self._cleanup(pa.terminate)
             if self._sink is not None:
-                try:
-                    self._sink.finish()
-                except OSError as exc:
-                    self.error = self.error or exc
-                    logger.exception("Failed to finish audio archive")
-            self.ready_event.set()
-            self.done_event.set()
+                self._cleanup(self._sink.finish)
 
     def window(self, start: float, end: float) -> AudioData:
-        duration = (
-            self.duration if self.done_event.is_set() else max(0, perf_counter() - self.started)
-        )
-        earliest = max(0, duration - self.buffer_seconds + 0.1)
-        if start < earliest:
+        with self._blocks_lock:
+            duration = self.duration if self.done_event.is_set() else self._elapsed()
+            earliest = max(0, duration - self.buffer_seconds + 0.1)
+            tracks = (
+                [overlapping(track, start, end) for track in self._tracks]
+                if start >= earliest
+                else None
+            )
+        if tracks is None:
             sink = self._sink
             if sink is not None and end <= sink.duration + 0.01:
                 return AudioData.from_pcm16k(sink.samples(start, min(end, sink.duration)))
             raise ASRError("capture_backlog", "识别落后超出音频缓冲，这段音频已无法转写。")
-        return AudioData.from_pcm16k(self._samples(start, end))
+        return AudioData.from_pcm16k(mix_samples(tracks, end - start, start, active_gain=True))
 
     def _samples(self, start: float, end: float) -> np.ndarray:
         # Windows sit near the newest audio, so the callback's lock is held only briefly.

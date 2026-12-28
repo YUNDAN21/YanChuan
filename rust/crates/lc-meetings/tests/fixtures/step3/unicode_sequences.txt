@@ -1,0 +1,1049 @@
+# Python 3.12.14, Unicode 15.0.0
+# Source: packages/meetings/src/livecaptions_meetings/meeting_reference.py:19 (normalized)
+# Source: rust/tools/step3_golden/unicode_tables.py:36 (unicode_outputs)
+# Parameters: canonical two-code-point decompositions plus named samples; label;input hex;NFKC hex;NFKC+casefold hex;printable
+# Count: 1044
+canonical_pair;41 300;C0;E0;1
+canonical_pair;41 301;C1;E1;1
+canonical_pair;41 302;C2;E2;1
+canonical_pair;41 303;C3;E3;1
+canonical_pair;41 308;C4;E4;1
+canonical_pair;41 30A;C5;E5;1
+canonical_pair;43 327;C7;E7;1
+canonical_pair;45 300;C8;E8;1
+canonical_pair;45 301;C9;E9;1
+canonical_pair;45 302;CA;EA;1
+canonical_pair;45 308;CB;EB;1
+canonical_pair;49 300;CC;EC;1
+canonical_pair;49 301;CD;ED;1
+canonical_pair;49 302;CE;EE;1
+canonical_pair;49 308;CF;EF;1
+canonical_pair;4E 303;D1;F1;1
+canonical_pair;4F 300;D2;F2;1
+canonical_pair;4F 301;D3;F3;1
+canonical_pair;4F 302;D4;F4;1
+canonical_pair;4F 303;D5;F5;1
+canonical_pair;4F 308;D6;F6;1
+canonical_pair;55 300;D9;F9;1
+canonical_pair;55 301;DA;FA;1
+canonical_pair;55 302;DB;FB;1
+canonical_pair;55 308;DC;FC;1
+canonical_pair;59 301;DD;FD;1
+canonical_pair;61 300;E0;E0;1
+canonical_pair;61 301;E1;E1;1
+canonical_pair;61 302;E2;E2;1
+canonical_pair;61 303;E3;E3;1
+canonical_pair;61 308;E4;E4;1
+canonical_pair;61 30A;E5;E5;1
+canonical_pair;63 327;E7;E7;1
+canonical_pair;65 300;E8;E8;1
+canonical_pair;65 301;E9;E9;1
+canonical_pair;65 302;EA;EA;1
+canonical_pair;65 308;EB;EB;1
+canonical_pair;69 300;EC;EC;1
+canonical_pair;69 301;ED;ED;1
+canonical_pair;69 302;EE;EE;1
+canonical_pair;69 308;EF;EF;1
+canonical_pair;6E 303;F1;F1;1
+canonical_pair;6F 300;F2;F2;1
+canonical_pair;6F 301;F3;F3;1
+canonical_pair;6F 302;F4;F4;1
+canonical_pair;6F 303;F5;F5;1
+canonical_pair;6F 308;F6;F6;1
+canonical_pair;75 300;F9;F9;1
+canonical_pair;75 301;FA;FA;1
+canonical_pair;75 302;FB;FB;1
+canonical_pair;75 308;FC;FC;1
+canonical_pair;79 301;FD;FD;1
+canonical_pair;79 308;FF;FF;1
+canonical_pair;41 304;100;101;1
+canonical_pair;61 304;101;101;1
+canonical_pair;41 306;102;103;1
+canonical_pair;61 306;103;103;1
+canonical_pair;41 328;104;105;1
+canonical_pair;61 328;105;105;1
+canonical_pair;43 301;106;107;1
+canonical_pair;63 301;107;107;1
+canonical_pair;43 302;108;109;1
+canonical_pair;63 302;109;109;1
+canonical_pair;43 307;10A;10B;1
+canonical_pair;63 307;10B;10B;1
+canonical_pair;43 30C;10C;10D;1
+canonical_pair;63 30C;10D;10D;1
+canonical_pair;44 30C;10E;10F;1
+canonical_pair;64 30C;10F;10F;1
+canonical_pair;45 304;112;113;1
+canonical_pair;65 304;113;113;1
+canonical_pair;45 306;114;115;1
+canonical_pair;65 306;115;115;1
+canonical_pair;45 307;116;117;1
+canonical_pair;65 307;117;117;1
+canonical_pair;45 328;118;119;1
+canonical_pair;65 328;119;119;1
+canonical_pair;45 30C;11A;11B;1
+canonical_pair;65 30C;11B;11B;1
+canonical_pair;47 302;11C;11D;1
+canonical_pair;67 302;11D;11D;1
+canonical_pair;47 306;11E;11F;1
+canonical_pair;67 306;11F;11F;1
+canonical_pair;47 307;120;121;1
+canonical_pair;67 307;121;121;1
+canonical_pair;47 327;122;123;1
+canonical_pair;67 327;123;123;1
+canonical_pair;48 302;124;125;1
+canonical_pair;68 302;125;125;1
+canonical_pair;49 303;128;129;1
+canonical_pair;69 303;129;129;1
+canonical_pair;49 304;12A;12B;1
+canonical_pair;69 304;12B;12B;1
+canonical_pair;49 306;12C;12D;1
+canonical_pair;69 306;12D;12D;1
+canonical_pair;49 328;12E;12F;1
+canonical_pair;69 328;12F;12F;1
+canonical_pair;49 307;130;69 307;1
+canonical_pair;4A 302;134;135;1
+canonical_pair;6A 302;135;135;1
+canonical_pair;4B 327;136;137;1
+canonical_pair;6B 327;137;137;1
+canonical_pair;4C 301;139;13A;1
+canonical_pair;6C 301;13A;13A;1
+canonical_pair;4C 327;13B;13C;1
+canonical_pair;6C 327;13C;13C;1
+canonical_pair;4C 30C;13D;13E;1
+canonical_pair;6C 30C;13E;13E;1
+canonical_pair;4E 301;143;144;1
+canonical_pair;6E 301;144;144;1
+canonical_pair;4E 327;145;146;1
+canonical_pair;6E 327;146;146;1
+canonical_pair;4E 30C;147;148;1
+canonical_pair;6E 30C;148;148;1
+canonical_pair;4F 304;14C;14D;1
+canonical_pair;6F 304;14D;14D;1
+canonical_pair;4F 306;14E;14F;1
+canonical_pair;6F 306;14F;14F;1
+canonical_pair;4F 30B;150;151;1
+canonical_pair;6F 30B;151;151;1
+canonical_pair;52 301;154;155;1
+canonical_pair;72 301;155;155;1
+canonical_pair;52 327;156;157;1
+canonical_pair;72 327;157;157;1
+canonical_pair;52 30C;158;159;1
+canonical_pair;72 30C;159;159;1
+canonical_pair;53 301;15A;15B;1
+canonical_pair;73 301;15B;15B;1
+canonical_pair;53 302;15C;15D;1
+canonical_pair;73 302;15D;15D;1
+canonical_pair;53 327;15E;15F;1
+canonical_pair;73 327;15F;15F;1
+canonical_pair;53 30C;160;161;1
+canonical_pair;73 30C;161;161;1
+canonical_pair;54 327;162;163;1
+canonical_pair;74 327;163;163;1
+canonical_pair;54 30C;164;165;1
+canonical_pair;74 30C;165;165;1
+canonical_pair;55 303;168;169;1
+canonical_pair;75 303;169;169;1
+canonical_pair;55 304;16A;16B;1
+canonical_pair;75 304;16B;16B;1
+canonical_pair;55 306;16C;16D;1
+canonical_pair;75 306;16D;16D;1
+canonical_pair;55 30A;16E;16F;1
+canonical_pair;75 30A;16F;16F;1
+canonical_pair;55 30B;170;171;1
+canonical_pair;75 30B;171;171;1
+canonical_pair;55 328;172;173;1
+canonical_pair;75 328;173;173;1
+canonical_pair;57 302;174;175;1
+canonical_pair;77 302;175;175;1
+canonical_pair;59 302;176;177;1
+canonical_pair;79 302;177;177;1
+canonical_pair;59 308;178;FF;1
+canonical_pair;5A 301;179;17A;1
+canonical_pair;7A 301;17A;17A;1
+canonical_pair;5A 307;17B;17C;1
+canonical_pair;7A 307;17C;17C;1
+canonical_pair;5A 30C;17D;17E;1
+canonical_pair;7A 30C;17E;17E;1
+canonical_pair;4F 31B;1A0;1A1;1
+canonical_pair;6F 31B;1A1;1A1;1
+canonical_pair;55 31B;1AF;1B0;1
+canonical_pair;75 31B;1B0;1B0;1
+canonical_pair;41 30C;1CD;1CE;1
+canonical_pair;61 30C;1CE;1CE;1
+canonical_pair;49 30C;1CF;1D0;1
+canonical_pair;69 30C;1D0;1D0;1
+canonical_pair;4F 30C;1D1;1D2;1
+canonical_pair;6F 30C;1D2;1D2;1
+canonical_pair;55 30C;1D3;1D4;1
+canonical_pair;75 30C;1D4;1D4;1
+canonical_pair;DC 304;1D5;1D6;1
+canonical_pair;FC 304;1D6;1D6;1
+canonical_pair;DC 301;1D7;1D8;1
+canonical_pair;FC 301;1D8;1D8;1
+canonical_pair;DC 30C;1D9;1DA;1
+canonical_pair;FC 30C;1DA;1DA;1
+canonical_pair;DC 300;1DB;1DC;1
+canonical_pair;FC 300;1DC;1DC;1
+canonical_pair;C4 304;1DE;1DF;1
+canonical_pair;E4 304;1DF;1DF;1
+canonical_pair;226 304;1E0;1E1;1
+canonical_pair;227 304;1E1;1E1;1
+canonical_pair;C6 304;1E2;1E3;1
+canonical_pair;E6 304;1E3;1E3;1
+canonical_pair;47 30C;1E6;1E7;1
+canonical_pair;67 30C;1E7;1E7;1
+canonical_pair;4B 30C;1E8;1E9;1
+canonical_pair;6B 30C;1E9;1E9;1
+canonical_pair;4F 328;1EA;1EB;1
+canonical_pair;6F 328;1EB;1EB;1
+canonical_pair;1EA 304;1EC;1ED;1
+canonical_pair;1EB 304;1ED;1ED;1
+canonical_pair;1B7 30C;1EE;1EF;1
+canonical_pair;292 30C;1EF;1EF;1
+canonical_pair;6A 30C;1F0;6A 30C;1
+canonical_pair;47 301;1F4;1F5;1
+canonical_pair;67 301;1F5;1F5;1
+canonical_pair;4E 300;1F8;1F9;1
+canonical_pair;6E 300;1F9;1F9;1
+canonical_pair;C5 301;1FA;1FB;1
+canonical_pair;E5 301;1FB;1FB;1
+canonical_pair;C6 301;1FC;1FD;1
+canonical_pair;E6 301;1FD;1FD;1
+canonical_pair;D8 301;1FE;1FF;1
+canonical_pair;F8 301;1FF;1FF;1
+canonical_pair;41 30F;200;201;1
+canonical_pair;61 30F;201;201;1
+canonical_pair;41 311;202;203;1
+canonical_pair;61 311;203;203;1
+canonical_pair;45 30F;204;205;1
+canonical_pair;65 30F;205;205;1
+canonical_pair;45 311;206;207;1
+canonical_pair;65 311;207;207;1
+canonical_pair;49 30F;208;209;1
+canonical_pair;69 30F;209;209;1
+canonical_pair;49 311;20A;20B;1
+canonical_pair;69 311;20B;20B;1
+canonical_pair;4F 30F;20C;20D;1
+canonical_pair;6F 30F;20D;20D;1
+canonical_pair;4F 311;20E;20F;1
+canonical_pair;6F 311;20F;20F;1
+canonical_pair;52 30F;210;211;1
+canonical_pair;72 30F;211;211;1
+canonical_pair;52 311;212;213;1
+canonical_pair;72 311;213;213;1
+canonical_pair;55 30F;214;215;1
+canonical_pair;75 30F;215;215;1
+canonical_pair;55 311;216;217;1
+canonical_pair;75 311;217;217;1
+canonical_pair;53 326;218;219;1
+canonical_pair;73 326;219;219;1
+canonical_pair;54 326;21A;21B;1
+canonical_pair;74 326;21B;21B;1
+canonical_pair;48 30C;21E;21F;1
+canonical_pair;68 30C;21F;21F;1
+canonical_pair;41 307;226;227;1
+canonical_pair;61 307;227;227;1
+canonical_pair;45 327;228;229;1
+canonical_pair;65 327;229;229;1
+canonical_pair;D6 304;22A;22B;1
+canonical_pair;F6 304;22B;22B;1
+canonical_pair;D5 304;22C;22D;1
+canonical_pair;F5 304;22D;22D;1
+canonical_pair;4F 307;22E;22F;1
+canonical_pair;6F 307;22F;22F;1
+canonical_pair;22E 304;230;231;1
+canonical_pair;22F 304;231;231;1
+canonical_pair;59 304;232;233;1
+canonical_pair;79 304;233;233;1
+canonical_pair;308 301;308 301;308 301;1
+canonical_pair;A8 301;20 308 301;20 308 301;1
+canonical_pair;391 301;386;3AC;1
+canonical_pair;395 301;388;3AD;1
+canonical_pair;397 301;389;3AE;1
+canonical_pair;399 301;38A;3AF;1
+canonical_pair;39F 301;38C;3CC;1
+canonical_pair;3A5 301;38E;3CD;1
+canonical_pair;3A9 301;38F;3CE;1
+canonical_pair;3CA 301;390;3B9 308 301;1
+canonical_pair;399 308;3AA;3CA;1
+canonical_pair;3A5 308;3AB;3CB;1
+canonical_pair;3B1 301;3AC;3AC;1
+canonical_pair;3B5 301;3AD;3AD;1
+canonical_pair;3B7 301;3AE;3AE;1
+canonical_pair;3B9 301;3AF;3AF;1
+canonical_pair;3CB 301;3B0;3C5 308 301;1
+canonical_pair;3B9 308;3CA;3CA;1
+canonical_pair;3C5 308;3CB;3CB;1
+canonical_pair;3BF 301;3CC;3CC;1
+canonical_pair;3C5 301;3CD;3CD;1
+canonical_pair;3C9 301;3CE;3CE;1
+canonical_pair;3D2 301;38E;3CD;1
+canonical_pair;3D2 308;3AB;3CB;1
+canonical_pair;415 300;400;450;1
+canonical_pair;415 308;401;451;1
+canonical_pair;413 301;403;453;1
+canonical_pair;406 308;407;457;1
+canonical_pair;41A 301;40C;45C;1
+canonical_pair;418 300;40D;45D;1
+canonical_pair;423 306;40E;45E;1
+canonical_pair;418 306;419;439;1
+canonical_pair;438 306;439;439;1
+canonical_pair;435 300;450;450;1
+canonical_pair;435 308;451;451;1
+canonical_pair;433 301;453;453;1
+canonical_pair;456 308;457;457;1
+canonical_pair;43A 301;45C;45C;1
+canonical_pair;438 300;45D;45D;1
+canonical_pair;443 306;45E;45E;1
+canonical_pair;474 30F;476;477;1
+canonical_pair;475 30F;477;477;1
+canonical_pair;416 306;4C1;4C2;1
+canonical_pair;436 306;4C2;4C2;1
+canonical_pair;410 306;4D0;4D1;1
+canonical_pair;430 306;4D1;4D1;1
+canonical_pair;410 308;4D2;4D3;1
+canonical_pair;430 308;4D3;4D3;1
+canonical_pair;415 306;4D6;4D7;1
+canonical_pair;435 306;4D7;4D7;1
+canonical_pair;4D8 308;4DA;4DB;1
+canonical_pair;4D9 308;4DB;4DB;1
+canonical_pair;416 308;4DC;4DD;1
+canonical_pair;436 308;4DD;4DD;1
+canonical_pair;417 308;4DE;4DF;1
+canonical_pair;437 308;4DF;4DF;1
+canonical_pair;418 304;4E2;4E3;1
+canonical_pair;438 304;4E3;4E3;1
+canonical_pair;418 308;4E4;4E5;1
+canonical_pair;438 308;4E5;4E5;1
+canonical_pair;41E 308;4E6;4E7;1
+canonical_pair;43E 308;4E7;4E7;1
+canonical_pair;4E8 308;4EA;4EB;1
+canonical_pair;4E9 308;4EB;4EB;1
+canonical_pair;42D 308;4EC;4ED;1
+canonical_pair;44D 308;4ED;4ED;1
+canonical_pair;423 304;4EE;4EF;1
+canonical_pair;443 304;4EF;4EF;1
+canonical_pair;423 308;4F0;4F1;1
+canonical_pair;443 308;4F1;4F1;1
+canonical_pair;423 30B;4F2;4F3;1
+canonical_pair;443 30B;4F3;4F3;1
+canonical_pair;427 308;4F4;4F5;1
+canonical_pair;447 308;4F5;4F5;1
+canonical_pair;42B 308;4F8;4F9;1
+canonical_pair;44B 308;4F9;4F9;1
+canonical_pair;627 653;622;622;1
+canonical_pair;627 654;623;623;1
+canonical_pair;648 654;624;624;1
+canonical_pair;627 655;625;625;1
+canonical_pair;64A 654;626;626;1
+canonical_pair;6D5 654;6C0;6C0;1
+canonical_pair;6C1 654;6C2;6C2;1
+canonical_pair;6D2 654;6D3;6D3;1
+canonical_pair;928 93C;929;929;1
+canonical_pair;930 93C;931;931;1
+canonical_pair;933 93C;934;934;1
+canonical_pair;915 93C;915 93C;915 93C;1
+canonical_pair;916 93C;916 93C;916 93C;1
+canonical_pair;917 93C;917 93C;917 93C;1
+canonical_pair;91C 93C;91C 93C;91C 93C;1
+canonical_pair;921 93C;921 93C;921 93C;1
+canonical_pair;922 93C;922 93C;922 93C;1
+canonical_pair;92B 93C;92B 93C;92B 93C;1
+canonical_pair;92F 93C;92F 93C;92F 93C;1
+canonical_pair;9C7 9BE;9CB;9CB;1
+canonical_pair;9C7 9D7;9CC;9CC;1
+canonical_pair;9A1 9BC;9A1 9BC;9A1 9BC;1
+canonical_pair;9A2 9BC;9A2 9BC;9A2 9BC;1
+canonical_pair;9AF 9BC;9AF 9BC;9AF 9BC;1
+canonical_pair;A32 A3C;A32 A3C;A32 A3C;1
+canonical_pair;A38 A3C;A38 A3C;A38 A3C;1
+canonical_pair;A16 A3C;A16 A3C;A16 A3C;1
+canonical_pair;A17 A3C;A17 A3C;A17 A3C;1
+canonical_pair;A1C A3C;A1C A3C;A1C A3C;1
+canonical_pair;A2B A3C;A2B A3C;A2B A3C;1
+canonical_pair;B47 B56;B48;B48;1
+canonical_pair;B47 B3E;B4B;B4B;1
+canonical_pair;B47 B57;B4C;B4C;1
+canonical_pair;B21 B3C;B21 B3C;B21 B3C;1
+canonical_pair;B22 B3C;B22 B3C;B22 B3C;1
+canonical_pair;B92 BD7;B94;B94;1
+canonical_pair;BC6 BBE;BCA;BCA;1
+canonical_pair;BC7 BBE;BCB;BCB;1
+canonical_pair;BC6 BD7;BCC;BCC;1
+canonical_pair;C46 C56;C48;C48;1
+canonical_pair;CBF CD5;CC0;CC0;1
+canonical_pair;CC6 CD5;CC7;CC7;1
+canonical_pair;CC6 CD6;CC8;CC8;1
+canonical_pair;CC6 CC2;CCA;CCA;1
+canonical_pair;CCA CD5;CCB;CCB;1
+canonical_pair;D46 D3E;D4A;D4A;1
+canonical_pair;D47 D3E;D4B;D4B;1
+canonical_pair;D46 D57;D4C;D4C;1
+canonical_pair;DD9 DCA;DDA;DDA;1
+canonical_pair;DD9 DCF;DDC;DDC;1
+canonical_pair;DDC DCA;DDD;DDD;1
+canonical_pair;DD9 DDF;DDE;DDE;1
+canonical_pair;F42 FB7;F42 FB7;F42 FB7;1
+canonical_pair;F4C FB7;F4C FB7;F4C FB7;1
+canonical_pair;F51 FB7;F51 FB7;F51 FB7;1
+canonical_pair;F56 FB7;F56 FB7;F56 FB7;1
+canonical_pair;F5B FB7;F5B FB7;F5B FB7;1
+canonical_pair;F40 FB5;F40 FB5;F40 FB5;1
+canonical_pair;F71 F72;F71 F72;F71 F72;1
+canonical_pair;F71 F74;F71 F74;F71 F74;1
+canonical_pair;FB2 F80;FB2 F80;FB2 F80;1
+canonical_pair;FB3 F80;FB3 F80;FB3 F80;1
+canonical_pair;F71 F80;F71 F80;F71 F80;1
+canonical_pair;F92 FB7;F92 FB7;F92 FB7;1
+canonical_pair;F9C FB7;F9C FB7;F9C FB7;1
+canonical_pair;FA1 FB7;FA1 FB7;FA1 FB7;1
+canonical_pair;FA6 FB7;FA6 FB7;FA6 FB7;1
+canonical_pair;FAB FB7;FAB FB7;FAB FB7;1
+canonical_pair;F90 FB5;F90 FB5;F90 FB5;1
+canonical_pair;1025 102E;1026;1026;1
+canonical_pair;1B05 1B35;1B06;1B06;1
+canonical_pair;1B07 1B35;1B08;1B08;1
+canonical_pair;1B09 1B35;1B0A;1B0A;1
+canonical_pair;1B0B 1B35;1B0C;1B0C;1
+canonical_pair;1B0D 1B35;1B0E;1B0E;1
+canonical_pair;1B11 1B35;1B12;1B12;1
+canonical_pair;1B3A 1B35;1B3B;1B3B;1
+canonical_pair;1B3C 1B35;1B3D;1B3D;1
+canonical_pair;1B3E 1B35;1B40;1B40;1
+canonical_pair;1B3F 1B35;1B41;1B41;1
+canonical_pair;1B42 1B35;1B43;1B43;1
+canonical_pair;41 325;1E00;1E01;1
+canonical_pair;61 325;1E01;1E01;1
+canonical_pair;42 307;1E02;1E03;1
+canonical_pair;62 307;1E03;1E03;1
+canonical_pair;42 323;1E04;1E05;1
+canonical_pair;62 323;1E05;1E05;1
+canonical_pair;42 331;1E06;1E07;1
+canonical_pair;62 331;1E07;1E07;1
+canonical_pair;C7 301;1E08;1E09;1
+canonical_pair;E7 301;1E09;1E09;1
+canonical_pair;44 307;1E0A;1E0B;1
+canonical_pair;64 307;1E0B;1E0B;1
+canonical_pair;44 323;1E0C;1E0D;1
+canonical_pair;64 323;1E0D;1E0D;1
+canonical_pair;44 331;1E0E;1E0F;1
+canonical_pair;64 331;1E0F;1E0F;1
+canonical_pair;44 327;1E10;1E11;1
+canonical_pair;64 327;1E11;1E11;1
+canonical_pair;44 32D;1E12;1E13;1
+canonical_pair;64 32D;1E13;1E13;1
+canonical_pair;112 300;1E14;1E15;1
+canonical_pair;113 300;1E15;1E15;1
+canonical_pair;112 301;1E16;1E17;1
+canonical_pair;113 301;1E17;1E17;1
+canonical_pair;45 32D;1E18;1E19;1
+canonical_pair;65 32D;1E19;1E19;1
+canonical_pair;45 330;1E1A;1E1B;1
+canonical_pair;65 330;1E1B;1E1B;1
+canonical_pair;228 306;1E1C;1E1D;1
+canonical_pair;229 306;1E1D;1E1D;1
+canonical_pair;46 307;1E1E;1E1F;1
+canonical_pair;66 307;1E1F;1E1F;1
+canonical_pair;47 304;1E20;1E21;1
+canonical_pair;67 304;1E21;1E21;1
+canonical_pair;48 307;1E22;1E23;1
+canonical_pair;68 307;1E23;1E23;1
+canonical_pair;48 323;1E24;1E25;1
+canonical_pair;68 323;1E25;1E25;1
+canonical_pair;48 308;1E26;1E27;1
+canonical_pair;68 308;1E27;1E27;1
+canonical_pair;48 327;1E28;1E29;1
+canonical_pair;68 327;1E29;1E29;1
+canonical_pair;48 32E;1E2A;1E2B;1
+canonical_pair;68 32E;1E2B;1E2B;1
+canonical_pair;49 330;1E2C;1E2D;1
+canonical_pair;69 330;1E2D;1E2D;1
+canonical_pair;CF 301;1E2E;1E2F;1
+canonical_pair;EF 301;1E2F;1E2F;1
+canonical_pair;4B 301;1E30;1E31;1
+canonical_pair;6B 301;1E31;1E31;1
+canonical_pair;4B 323;1E32;1E33;1
+canonical_pair;6B 323;1E33;1E33;1
+canonical_pair;4B 331;1E34;1E35;1
+canonical_pair;6B 331;1E35;1E35;1
+canonical_pair;4C 323;1E36;1E37;1
+canonical_pair;6C 323;1E37;1E37;1
+canonical_pair;1E36 304;1E38;1E39;1
+canonical_pair;1E37 304;1E39;1E39;1
+canonical_pair;4C 331;1E3A;1E3B;1
+canonical_pair;6C 331;1E3B;1E3B;1
+canonical_pair;4C 32D;1E3C;1E3D;1
+canonical_pair;6C 32D;1E3D;1E3D;1
+canonical_pair;4D 301;1E3E;1E3F;1
+canonical_pair;6D 301;1E3F;1E3F;1
+canonical_pair;4D 307;1E40;1E41;1
+canonical_pair;6D 307;1E41;1E41;1
+canonical_pair;4D 323;1E42;1E43;1
+canonical_pair;6D 323;1E43;1E43;1
+canonical_pair;4E 307;1E44;1E45;1
+canonical_pair;6E 307;1E45;1E45;1
+canonical_pair;4E 323;1E46;1E47;1
+canonical_pair;6E 323;1E47;1E47;1
+canonical_pair;4E 331;1E48;1E49;1
+canonical_pair;6E 331;1E49;1E49;1
+canonical_pair;4E 32D;1E4A;1E4B;1
+canonical_pair;6E 32D;1E4B;1E4B;1
+canonical_pair;D5 301;1E4C;1E4D;1
+canonical_pair;F5 301;1E4D;1E4D;1
+canonical_pair;D5 308;1E4E;1E4F;1
+canonical_pair;F5 308;1E4F;1E4F;1
+canonical_pair;14C 300;1E50;1E51;1
+canonical_pair;14D 300;1E51;1E51;1
+canonical_pair;14C 301;1E52;1E53;1
+canonical_pair;14D 301;1E53;1E53;1
+canonical_pair;50 301;1E54;1E55;1
+canonical_pair;70 301;1E55;1E55;1
+canonical_pair;50 307;1E56;1E57;1
+canonical_pair;70 307;1E57;1E57;1
+canonical_pair;52 307;1E58;1E59;1
+canonical_pair;72 307;1E59;1E59;1
+canonical_pair;52 323;1E5A;1E5B;1
+canonical_pair;72 323;1E5B;1E5B;1
+canonical_pair;1E5A 304;1E5C;1E5D;1
+canonical_pair;1E5B 304;1E5D;1E5D;1
+canonical_pair;52 331;1E5E;1E5F;1
+canonical_pair;72 331;1E5F;1E5F;1
+canonical_pair;53 307;1E60;1E61;1
+canonical_pair;73 307;1E61;1E61;1
+canonical_pair;53 323;1E62;1E63;1
+canonical_pair;73 323;1E63;1E63;1
+canonical_pair;15A 307;1E64;1E65;1
+canonical_pair;15B 307;1E65;1E65;1
+canonical_pair;160 307;1E66;1E67;1
+canonical_pair;161 307;1E67;1E67;1
+canonical_pair;1E62 307;1E68;1E69;1
+canonical_pair;1E63 307;1E69;1E69;1
+canonical_pair;54 307;1E6A;1E6B;1
+canonical_pair;74 307;1E6B;1E6B;1
+canonical_pair;54 323;1E6C;1E6D;1
+canonical_pair;74 323;1E6D;1E6D;1
+canonical_pair;54 331;1E6E;1E6F;1
+canonical_pair;74 331;1E6F;1E6F;1
+canonical_pair;54 32D;1E70;1E71;1
+canonical_pair;74 32D;1E71;1E71;1
+canonical_pair;55 324;1E72;1E73;1
+canonical_pair;75 324;1E73;1E73;1
+canonical_pair;55 330;1E74;1E75;1
+canonical_pair;75 330;1E75;1E75;1
+canonical_pair;55 32D;1E76;1E77;1
+canonical_pair;75 32D;1E77;1E77;1
+canonical_pair;168 301;1E78;1E79;1
+canonical_pair;169 301;1E79;1E79;1
+canonical_pair;16A 308;1E7A;1E7B;1
+canonical_pair;16B 308;1E7B;1E7B;1
+canonical_pair;56 303;1E7C;1E7D;1
+canonical_pair;76 303;1E7D;1E7D;1
+canonical_pair;56 323;1E7E;1E7F;1
+canonical_pair;76 323;1E7F;1E7F;1
+canonical_pair;57 300;1E80;1E81;1
+canonical_pair;77 300;1E81;1E81;1
+canonical_pair;57 301;1E82;1E83;1
+canonical_pair;77 301;1E83;1E83;1
+canonical_pair;57 308;1E84;1E85;1
+canonical_pair;77 308;1E85;1E85;1
+canonical_pair;57 307;1E86;1E87;1
+canonical_pair;77 307;1E87;1E87;1
+canonical_pair;57 323;1E88;1E89;1
+canonical_pair;77 323;1E89;1E89;1
+canonical_pair;58 307;1E8A;1E8B;1
+canonical_pair;78 307;1E8B;1E8B;1
+canonical_pair;58 308;1E8C;1E8D;1
+canonical_pair;78 308;1E8D;1E8D;1
+canonical_pair;59 307;1E8E;1E8F;1
+canonical_pair;79 307;1E8F;1E8F;1
+canonical_pair;5A 302;1E90;1E91;1
+canonical_pair;7A 302;1E91;1E91;1
+canonical_pair;5A 323;1E92;1E93;1
+canonical_pair;7A 323;1E93;1E93;1
+canonical_pair;5A 331;1E94;1E95;1
+canonical_pair;7A 331;1E95;1E95;1
+canonical_pair;68 331;1E96;68 331;1
+canonical_pair;74 308;1E97;74 308;1
+canonical_pair;77 30A;1E98;77 30A;1
+canonical_pair;79 30A;1E99;79 30A;1
+canonical_pair;17F 307;1E61;1E61;1
+canonical_pair;41 323;1EA0;1EA1;1
+canonical_pair;61 323;1EA1;1EA1;1
+canonical_pair;41 309;1EA2;1EA3;1
+canonical_pair;61 309;1EA3;1EA3;1
+canonical_pair;C2 301;1EA4;1EA5;1
+canonical_pair;E2 301;1EA5;1EA5;1
+canonical_pair;C2 300;1EA6;1EA7;1
+canonical_pair;E2 300;1EA7;1EA7;1
+canonical_pair;C2 309;1EA8;1EA9;1
+canonical_pair;E2 309;1EA9;1EA9;1
+canonical_pair;C2 303;1EAA;1EAB;1
+canonical_pair;E2 303;1EAB;1EAB;1
+canonical_pair;1EA0 302;1EAC;1EAD;1
+canonical_pair;1EA1 302;1EAD;1EAD;1
+canonical_pair;102 301;1EAE;1EAF;1
+canonical_pair;103 301;1EAF;1EAF;1
+canonical_pair;102 300;1EB0;1EB1;1
+canonical_pair;103 300;1EB1;1EB1;1
+canonical_pair;102 309;1EB2;1EB3;1
+canonical_pair;103 309;1EB3;1EB3;1
+canonical_pair;102 303;1EB4;1EB5;1
+canonical_pair;103 303;1EB5;1EB5;1
+canonical_pair;1EA0 306;1EB6;1EB7;1
+canonical_pair;1EA1 306;1EB7;1EB7;1
+canonical_pair;45 323;1EB8;1EB9;1
+canonical_pair;65 323;1EB9;1EB9;1
+canonical_pair;45 309;1EBA;1EBB;1
+canonical_pair;65 309;1EBB;1EBB;1
+canonical_pair;45 303;1EBC;1EBD;1
+canonical_pair;65 303;1EBD;1EBD;1
+canonical_pair;CA 301;1EBE;1EBF;1
+canonical_pair;EA 301;1EBF;1EBF;1
+canonical_pair;CA 300;1EC0;1EC1;1
+canonical_pair;EA 300;1EC1;1EC1;1
+canonical_pair;CA 309;1EC2;1EC3;1
+canonical_pair;EA 309;1EC3;1EC3;1
+canonical_pair;CA 303;1EC4;1EC5;1
+canonical_pair;EA 303;1EC5;1EC5;1
+canonical_pair;1EB8 302;1EC6;1EC7;1
+canonical_pair;1EB9 302;1EC7;1EC7;1
+canonical_pair;49 309;1EC8;1EC9;1
+canonical_pair;69 309;1EC9;1EC9;1
+canonical_pair;49 323;1ECA;1ECB;1
+canonical_pair;69 323;1ECB;1ECB;1
+canonical_pair;4F 323;1ECC;1ECD;1
+canonical_pair;6F 323;1ECD;1ECD;1
+canonical_pair;4F 309;1ECE;1ECF;1
+canonical_pair;6F 309;1ECF;1ECF;1
+canonical_pair;D4 301;1ED0;1ED1;1
+canonical_pair;F4 301;1ED1;1ED1;1
+canonical_pair;D4 300;1ED2;1ED3;1
+canonical_pair;F4 300;1ED3;1ED3;1
+canonical_pair;D4 309;1ED4;1ED5;1
+canonical_pair;F4 309;1ED5;1ED5;1
+canonical_pair;D4 303;1ED6;1ED7;1
+canonical_pair;F4 303;1ED7;1ED7;1
+canonical_pair;1ECC 302;1ED8;1ED9;1
+canonical_pair;1ECD 302;1ED9;1ED9;1
+canonical_pair;1A0 301;1EDA;1EDB;1
+canonical_pair;1A1 301;1EDB;1EDB;1
+canonical_pair;1A0 300;1EDC;1EDD;1
+canonical_pair;1A1 300;1EDD;1EDD;1
+canonical_pair;1A0 309;1EDE;1EDF;1
+canonical_pair;1A1 309;1EDF;1EDF;1
+canonical_pair;1A0 303;1EE0;1EE1;1
+canonical_pair;1A1 303;1EE1;1EE1;1
+canonical_pair;1A0 323;1EE2;1EE3;1
+canonical_pair;1A1 323;1EE3;1EE3;1
+canonical_pair;55 323;1EE4;1EE5;1
+canonical_pair;75 323;1EE5;1EE5;1
+canonical_pair;55 309;1EE6;1EE7;1
+canonical_pair;75 309;1EE7;1EE7;1
+canonical_pair;1AF 301;1EE8;1EE9;1
+canonical_pair;1B0 301;1EE9;1EE9;1
+canonical_pair;1AF 300;1EEA;1EEB;1
+canonical_pair;1B0 300;1EEB;1EEB;1
+canonical_pair;1AF 309;1EEC;1EED;1
+canonical_pair;1B0 309;1EED;1EED;1
+canonical_pair;1AF 303;1EEE;1EEF;1
+canonical_pair;1B0 303;1EEF;1EEF;1
+canonical_pair;1AF 323;1EF0;1EF1;1
+canonical_pair;1B0 323;1EF1;1EF1;1
+canonical_pair;59 300;1EF2;1EF3;1
+canonical_pair;79 300;1EF3;1EF3;1
+canonical_pair;59 323;1EF4;1EF5;1
+canonical_pair;79 323;1EF5;1EF5;1
+canonical_pair;59 309;1EF6;1EF7;1
+canonical_pair;79 309;1EF7;1EF7;1
+canonical_pair;59 303;1EF8;1EF9;1
+canonical_pair;79 303;1EF9;1EF9;1
+canonical_pair;3B1 313;1F00;1F00;1
+canonical_pair;3B1 314;1F01;1F01;1
+canonical_pair;1F00 300;1F02;1F02;1
+canonical_pair;1F01 300;1F03;1F03;1
+canonical_pair;1F00 301;1F04;1F04;1
+canonical_pair;1F01 301;1F05;1F05;1
+canonical_pair;1F00 342;1F06;1F06;1
+canonical_pair;1F01 342;1F07;1F07;1
+canonical_pair;391 313;1F08;1F00;1
+canonical_pair;391 314;1F09;1F01;1
+canonical_pair;1F08 300;1F0A;1F02;1
+canonical_pair;1F09 300;1F0B;1F03;1
+canonical_pair;1F08 301;1F0C;1F04;1
+canonical_pair;1F09 301;1F0D;1F05;1
+canonical_pair;1F08 342;1F0E;1F06;1
+canonical_pair;1F09 342;1F0F;1F07;1
+canonical_pair;3B5 313;1F10;1F10;1
+canonical_pair;3B5 314;1F11;1F11;1
+canonical_pair;1F10 300;1F12;1F12;1
+canonical_pair;1F11 300;1F13;1F13;1
+canonical_pair;1F10 301;1F14;1F14;1
+canonical_pair;1F11 301;1F15;1F15;1
+canonical_pair;395 313;1F18;1F10;1
+canonical_pair;395 314;1F19;1F11;1
+canonical_pair;1F18 300;1F1A;1F12;1
+canonical_pair;1F19 300;1F1B;1F13;1
+canonical_pair;1F18 301;1F1C;1F14;1
+canonical_pair;1F19 301;1F1D;1F15;1
+canonical_pair;3B7 313;1F20;1F20;1
+canonical_pair;3B7 314;1F21;1F21;1
+canonical_pair;1F20 300;1F22;1F22;1
+canonical_pair;1F21 300;1F23;1F23;1
+canonical_pair;1F20 301;1F24;1F24;1
+canonical_pair;1F21 301;1F25;1F25;1
+canonical_pair;1F20 342;1F26;1F26;1
+canonical_pair;1F21 342;1F27;1F27;1
+canonical_pair;397 313;1F28;1F20;1
+canonical_pair;397 314;1F29;1F21;1
+canonical_pair;1F28 300;1F2A;1F22;1
+canonical_pair;1F29 300;1F2B;1F23;1
+canonical_pair;1F28 301;1F2C;1F24;1
+canonical_pair;1F29 301;1F2D;1F25;1
+canonical_pair;1F28 342;1F2E;1F26;1
+canonical_pair;1F29 342;1F2F;1F27;1
+canonical_pair;3B9 313;1F30;1F30;1
+canonical_pair;3B9 314;1F31;1F31;1
+canonical_pair;1F30 300;1F32;1F32;1
+canonical_pair;1F31 300;1F33;1F33;1
+canonical_pair;1F30 301;1F34;1F34;1
+canonical_pair;1F31 301;1F35;1F35;1
+canonical_pair;1F30 342;1F36;1F36;1
+canonical_pair;1F31 342;1F37;1F37;1
+canonical_pair;399 313;1F38;1F30;1
+canonical_pair;399 314;1F39;1F31;1
+canonical_pair;1F38 300;1F3A;1F32;1
+canonical_pair;1F39 300;1F3B;1F33;1
+canonical_pair;1F38 301;1F3C;1F34;1
+canonical_pair;1F39 301;1F3D;1F35;1
+canonical_pair;1F38 342;1F3E;1F36;1
+canonical_pair;1F39 342;1F3F;1F37;1
+canonical_pair;3BF 313;1F40;1F40;1
+canonical_pair;3BF 314;1F41;1F41;1
+canonical_pair;1F40 300;1F42;1F42;1
+canonical_pair;1F41 300;1F43;1F43;1
+canonical_pair;1F40 301;1F44;1F44;1
+canonical_pair;1F41 301;1F45;1F45;1
+canonical_pair;39F 313;1F48;1F40;1
+canonical_pair;39F 314;1F49;1F41;1
+canonical_pair;1F48 300;1F4A;1F42;1
+canonical_pair;1F49 300;1F4B;1F43;1
+canonical_pair;1F48 301;1F4C;1F44;1
+canonical_pair;1F49 301;1F4D;1F45;1
+canonical_pair;3C5 313;1F50;3C5 313;1
+canonical_pair;3C5 314;1F51;1F51;1
+canonical_pair;1F50 300;1F52;3C5 313 300;1
+canonical_pair;1F51 300;1F53;1F53;1
+canonical_pair;1F50 301;1F54;3C5 313 301;1
+canonical_pair;1F51 301;1F55;1F55;1
+canonical_pair;1F50 342;1F56;3C5 313 342;1
+canonical_pair;1F51 342;1F57;1F57;1
+canonical_pair;3A5 314;1F59;1F51;1
+canonical_pair;1F59 300;1F5B;1F53;1
+canonical_pair;1F59 301;1F5D;1F55;1
+canonical_pair;1F59 342;1F5F;1F57;1
+canonical_pair;3C9 313;1F60;1F60;1
+canonical_pair;3C9 314;1F61;1F61;1
+canonical_pair;1F60 300;1F62;1F62;1
+canonical_pair;1F61 300;1F63;1F63;1
+canonical_pair;1F60 301;1F64;1F64;1
+canonical_pair;1F61 301;1F65;1F65;1
+canonical_pair;1F60 342;1F66;1F66;1
+canonical_pair;1F61 342;1F67;1F67;1
+canonical_pair;3A9 313;1F68;1F60;1
+canonical_pair;3A9 314;1F69;1F61;1
+canonical_pair;1F68 300;1F6A;1F62;1
+canonical_pair;1F69 300;1F6B;1F63;1
+canonical_pair;1F68 301;1F6C;1F64;1
+canonical_pair;1F69 301;1F6D;1F65;1
+canonical_pair;1F68 342;1F6E;1F66;1
+canonical_pair;1F69 342;1F6F;1F67;1
+canonical_pair;3B1 300;1F70;1F70;1
+canonical_pair;3B5 300;1F72;1F72;1
+canonical_pair;3B7 300;1F74;1F74;1
+canonical_pair;3B9 300;1F76;1F76;1
+canonical_pair;3BF 300;1F78;1F78;1
+canonical_pair;3C5 300;1F7A;1F7A;1
+canonical_pair;3C9 300;1F7C;1F7C;1
+canonical_pair;1F00 345;1F80;1F00 3B9;1
+canonical_pair;1F01 345;1F81;1F01 3B9;1
+canonical_pair;1F02 345;1F82;1F02 3B9;1
+canonical_pair;1F03 345;1F83;1F03 3B9;1
+canonical_pair;1F04 345;1F84;1F04 3B9;1
+canonical_pair;1F05 345;1F85;1F05 3B9;1
+canonical_pair;1F06 345;1F86;1F06 3B9;1
+canonical_pair;1F07 345;1F87;1F07 3B9;1
+canonical_pair;1F08 345;1F88;1F00 3B9;1
+canonical_pair;1F09 345;1F89;1F01 3B9;1
+canonical_pair;1F0A 345;1F8A;1F02 3B9;1
+canonical_pair;1F0B 345;1F8B;1F03 3B9;1
+canonical_pair;1F0C 345;1F8C;1F04 3B9;1
+canonical_pair;1F0D 345;1F8D;1F05 3B9;1
+canonical_pair;1F0E 345;1F8E;1F06 3B9;1
+canonical_pair;1F0F 345;1F8F;1F07 3B9;1
+canonical_pair;1F20 345;1F90;1F20 3B9;1
+canonical_pair;1F21 345;1F91;1F21 3B9;1
+canonical_pair;1F22 345;1F92;1F22 3B9;1
+canonical_pair;1F23 345;1F93;1F23 3B9;1
+canonical_pair;1F24 345;1F94;1F24 3B9;1
+canonical_pair;1F25 345;1F95;1F25 3B9;1
+canonical_pair;1F26 345;1F96;1F26 3B9;1
+canonical_pair;1F27 345;1F97;1F27 3B9;1
+canonical_pair;1F28 345;1F98;1F20 3B9;1
+canonical_pair;1F29 345;1F99;1F21 3B9;1
+canonical_pair;1F2A 345;1F9A;1F22 3B9;1
+canonical_pair;1F2B 345;1F9B;1F23 3B9;1
+canonical_pair;1F2C 345;1F9C;1F24 3B9;1
+canonical_pair;1F2D 345;1F9D;1F25 3B9;1
+canonical_pair;1F2E 345;1F9E;1F26 3B9;1
+canonical_pair;1F2F 345;1F9F;1F27 3B9;1
+canonical_pair;1F60 345;1FA0;1F60 3B9;1
+canonical_pair;1F61 345;1FA1;1F61 3B9;1
+canonical_pair;1F62 345;1FA2;1F62 3B9;1
+canonical_pair;1F63 345;1FA3;1F63 3B9;1
+canonical_pair;1F64 345;1FA4;1F64 3B9;1
+canonical_pair;1F65 345;1FA5;1F65 3B9;1
+canonical_pair;1F66 345;1FA6;1F66 3B9;1
+canonical_pair;1F67 345;1FA7;1F67 3B9;1
+canonical_pair;1F68 345;1FA8;1F60 3B9;1
+canonical_pair;1F69 345;1FA9;1F61 3B9;1
+canonical_pair;1F6A 345;1FAA;1F62 3B9;1
+canonical_pair;1F6B 345;1FAB;1F63 3B9;1
+canonical_pair;1F6C 345;1FAC;1F64 3B9;1
+canonical_pair;1F6D 345;1FAD;1F65 3B9;1
+canonical_pair;1F6E 345;1FAE;1F66 3B9;1
+canonical_pair;1F6F 345;1FAF;1F67 3B9;1
+canonical_pair;3B1 306;1FB0;1FB0;1
+canonical_pair;3B1 304;1FB1;1FB1;1
+canonical_pair;1F70 345;1FB2;1F70 3B9;1
+canonical_pair;3B1 345;1FB3;3B1 3B9;1
+canonical_pair;3AC 345;1FB4;3AC 3B9;1
+canonical_pair;3B1 342;1FB6;3B1 342;1
+canonical_pair;1FB6 345;1FB7;3B1 342 3B9;1
+canonical_pair;391 306;1FB8;1FB0;1
+canonical_pair;391 304;1FB9;1FB1;1
+canonical_pair;391 300;1FBA;1F70;1
+canonical_pair;391 345;1FBC;3B1 3B9;1
+canonical_pair;A8 342;20 308 342;20 308 342;1
+canonical_pair;1F74 345;1FC2;1F74 3B9;1
+canonical_pair;3B7 345;1FC3;3B7 3B9;1
+canonical_pair;3AE 345;1FC4;3AE 3B9;1
+canonical_pair;3B7 342;1FC6;3B7 342;1
+canonical_pair;1FC6 345;1FC7;3B7 342 3B9;1
+canonical_pair;395 300;1FC8;1F72;1
+canonical_pair;397 300;1FCA;1F74;1
+canonical_pair;397 345;1FCC;3B7 3B9;1
+canonical_pair;1FBF 300;20 313 300;20 313 300;1
+canonical_pair;1FBF 301;20 313 301;20 313 301;1
+canonical_pair;1FBF 342;20 313 342;20 313 342;1
+canonical_pair;3B9 306;1FD0;1FD0;1
+canonical_pair;3B9 304;1FD1;1FD1;1
+canonical_pair;3CA 300;1FD2;3B9 308 300;1
+canonical_pair;3B9 342;1FD6;3B9 342;1
+canonical_pair;3CA 342;1FD7;3B9 308 342;1
+canonical_pair;399 306;1FD8;1FD0;1
+canonical_pair;399 304;1FD9;1FD1;1
+canonical_pair;399 300;1FDA;1F76;1
+canonical_pair;1FFE 300;20 314 300;20 314 300;1
+canonical_pair;1FFE 301;20 314 301;20 314 301;1
+canonical_pair;1FFE 342;20 314 342;20 314 342;1
+canonical_pair;3C5 306;1FE0;1FE0;1
+canonical_pair;3C5 304;1FE1;1FE1;1
+canonical_pair;3CB 300;1FE2;3C5 308 300;1
+canonical_pair;3C1 313;1FE4;3C1 313;1
+canonical_pair;3C1 314;1FE5;1FE5;1
+canonical_pair;3C5 342;1FE6;3C5 342;1
+canonical_pair;3CB 342;1FE7;3C5 308 342;1
+canonical_pair;3A5 306;1FE8;1FE0;1
+canonical_pair;3A5 304;1FE9;1FE1;1
+canonical_pair;3A5 300;1FEA;1F7A;1
+canonical_pair;3A1 314;1FEC;1FE5;1
+canonical_pair;A8 300;20 308 300;20 308 300;1
+canonical_pair;1F7C 345;1FF2;1F7C 3B9;1
+canonical_pair;3C9 345;1FF3;3C9 3B9;1
+canonical_pair;3CE 345;1FF4;3CE 3B9;1
+canonical_pair;3C9 342;1FF6;3C9 342;1
+canonical_pair;1FF6 345;1FF7;3C9 342 3B9;1
+canonical_pair;39F 300;1FF8;1F78;1
+canonical_pair;3A9 300;1FFA;1F7C;1
+canonical_pair;3A9 345;1FFC;3C9 3B9;1
+canonical_pair;2190 338;219A;219A;1
+canonical_pair;2192 338;219B;219B;1
+canonical_pair;2194 338;21AE;21AE;1
+canonical_pair;21D0 338;21CD;21CD;1
+canonical_pair;21D4 338;21CE;21CE;1
+canonical_pair;21D2 338;21CF;21CF;1
+canonical_pair;2203 338;2204;2204;1
+canonical_pair;2208 338;2209;2209;1
+canonical_pair;220B 338;220C;220C;1
+canonical_pair;2223 338;2224;2224;1
+canonical_pair;2225 338;2226;2226;1
+canonical_pair;223C 338;2241;2241;1
+canonical_pair;2243 338;2244;2244;1
+canonical_pair;2245 338;2247;2247;1
+canonical_pair;2248 338;2249;2249;1
+canonical_pair;3D 338;2260;2260;1
+canonical_pair;2261 338;2262;2262;1
+canonical_pair;224D 338;226D;226D;1
+canonical_pair;3C 338;226E;226E;1
+canonical_pair;3E 338;226F;226F;1
+canonical_pair;2264 338;2270;2270;1
+canonical_pair;2265 338;2271;2271;1
+canonical_pair;2272 338;2274;2274;1
+canonical_pair;2273 338;2275;2275;1
+canonical_pair;2276 338;2278;2278;1
+canonical_pair;2277 338;2279;2279;1
+canonical_pair;227A 338;2280;2280;1
+canonical_pair;227B 338;2281;2281;1
+canonical_pair;2282 338;2284;2284;1
+canonical_pair;2283 338;2285;2285;1
+canonical_pair;2286 338;2288;2288;1
+canonical_pair;2287 338;2289;2289;1
+canonical_pair;22A2 338;22AC;22AC;1
+canonical_pair;22A8 338;22AD;22AD;1
+canonical_pair;22A9 338;22AE;22AE;1
+canonical_pair;22AB 338;22AF;22AF;1
+canonical_pair;227C 338;22E0;22E0;1
+canonical_pair;227D 338;22E1;22E1;1
+canonical_pair;2291 338;22E2;22E2;1
+canonical_pair;2292 338;22E3;22E3;1
+canonical_pair;22B2 338;22EA;22EA;1
+canonical_pair;22B3 338;22EB;22EB;1
+canonical_pair;22B4 338;22EC;22EC;1
+canonical_pair;22B5 338;22ED;22ED;1
+canonical_pair;2ADD 338;2ADD 338;2ADD 338;1
+canonical_pair;304B 3099;304C;304C;1
+canonical_pair;304D 3099;304E;304E;1
+canonical_pair;304F 3099;3050;3050;1
+canonical_pair;3051 3099;3052;3052;1
+canonical_pair;3053 3099;3054;3054;1
+canonical_pair;3055 3099;3056;3056;1
+canonical_pair;3057 3099;3058;3058;1
+canonical_pair;3059 3099;305A;305A;1
+canonical_pair;305B 3099;305C;305C;1
+canonical_pair;305D 3099;305E;305E;1
+canonical_pair;305F 3099;3060;3060;1
+canonical_pair;3061 3099;3062;3062;1
+canonical_pair;3064 3099;3065;3065;1
+canonical_pair;3066 3099;3067;3067;1
+canonical_pair;3068 3099;3069;3069;1
+canonical_pair;306F 3099;3070;3070;1
+canonical_pair;306F 309A;3071;3071;1
+canonical_pair;3072 3099;3073;3073;1
+canonical_pair;3072 309A;3074;3074;1
+canonical_pair;3075 3099;3076;3076;1
+canonical_pair;3075 309A;3077;3077;1
+canonical_pair;3078 3099;3079;3079;1
+canonical_pair;3078 309A;307A;307A;1
+canonical_pair;307B 3099;307C;307C;1
+canonical_pair;307B 309A;307D;307D;1
+canonical_pair;3046 3099;3094;3094;1
+canonical_pair;309D 3099;309E;309E;1
+canonical_pair;30AB 3099;30AC;30AC;1
+canonical_pair;30AD 3099;30AE;30AE;1
+canonical_pair;30AF 3099;30B0;30B0;1
+canonical_pair;30B1 3099;30B2;30B2;1
+canonical_pair;30B3 3099;30B4;30B4;1
+canonical_pair;30B5 3099;30B6;30B6;1
+canonical_pair;30B7 3099;30B8;30B8;1
+canonical_pair;30B9 3099;30BA;30BA;1
+canonical_pair;30BB 3099;30BC;30BC;1
+canonical_pair;30BD 3099;30BE;30BE;1
+canonical_pair;30BF 3099;30C0;30C0;1
+canonical_pair;30C1 3099;30C2;30C2;1
+canonical_pair;30C4 3099;30C5;30C5;1
+canonical_pair;30C6 3099;30C7;30C7;1
+canonical_pair;30C8 3099;30C9;30C9;1
+canonical_pair;30CF 3099;30D0;30D0;1
+canonical_pair;30CF 309A;30D1;30D1;1
+canonical_pair;30D2 3099;30D3;30D3;1
+canonical_pair;30D2 309A;30D4;30D4;1
+canonical_pair;30D5 3099;30D6;30D6;1
+canonical_pair;30D5 309A;30D7;30D7;1
+canonical_pair;30D8 3099;30D9;30D9;1
+canonical_pair;30D8 309A;30DA;30DA;1
+canonical_pair;30DB 3099;30DC;30DC;1
+canonical_pair;30DB 309A;30DD;30DD;1
+canonical_pair;30A6 3099;30F4;30F4;1
+canonical_pair;30EF 3099;30F7;30F7;1
+canonical_pair;30F0 3099;30F8;30F8;1
+canonical_pair;30F1 3099;30F9;30F9;1
+canonical_pair;30F2 3099;30FA;30FA;1
+canonical_pair;30FD 3099;30FE;30FE;1
+canonical_pair;5D9 5B4;5D9 5B4;5D9 5B4;1
+canonical_pair;5F2 5B7;5F2 5B7;5F2 5B7;1
+canonical_pair;5E9 5C1;5E9 5C1;5E9 5C1;1
+canonical_pair;5E9 5C2;5E9 5C2;5E9 5C2;1
+canonical_pair;FB49 5C1;5E9 5BC 5C1;5E9 5BC 5C1;1
+canonical_pair;FB49 5C2;5E9 5BC 5C2;5E9 5BC 5C2;1
+canonical_pair;5D0 5B7;5D0 5B7;5D0 5B7;1
+canonical_pair;5D0 5B8;5D0 5B8;5D0 5B8;1
+canonical_pair;5D0 5BC;5D0 5BC;5D0 5BC;1
+canonical_pair;5D1 5BC;5D1 5BC;5D1 5BC;1
+canonical_pair;5D2 5BC;5D2 5BC;5D2 5BC;1
+canonical_pair;5D3 5BC;5D3 5BC;5D3 5BC;1
+canonical_pair;5D4 5BC;5D4 5BC;5D4 5BC;1
+canonical_pair;5D5 5BC;5D5 5BC;5D5 5BC;1
+canonical_pair;5D6 5BC;5D6 5BC;5D6 5BC;1
+canonical_pair;5D8 5BC;5D8 5BC;5D8 5BC;1
+canonical_pair;5D9 5BC;5D9 5BC;5D9 5BC;1
+canonical_pair;5DA 5BC;5DA 5BC;5DA 5BC;1
+canonical_pair;5DB 5BC;5DB 5BC;5DB 5BC;1
+canonical_pair;5DC 5BC;5DC 5BC;5DC 5BC;1
+canonical_pair;5DE 5BC;5DE 5BC;5DE 5BC;1
+canonical_pair;5E0 5BC;5E0 5BC;5E0 5BC;1
+canonical_pair;5E1 5BC;5E1 5BC;5E1 5BC;1
+canonical_pair;5E3 5BC;5E3 5BC;5E3 5BC;1
+canonical_pair;5E4 5BC;5E4 5BC;5E4 5BC;1
+canonical_pair;5E6 5BC;5E6 5BC;5E6 5BC;1
+canonical_pair;5E7 5BC;5E7 5BC;5E7 5BC;1
+canonical_pair;5E8 5BC;5E8 5BC;5E8 5BC;1
+canonical_pair;5E9 5BC;5E9 5BC;5E9 5BC;1
+canonical_pair;5EA 5BC;5EA 5BC;5EA 5BC;1
+canonical_pair;5D5 5B9;5D5 5B9;5D5 5B9;1
+canonical_pair;5D1 5BF;5D1 5BF;5D1 5BF;1
+canonical_pair;5DB 5BF;5DB 5BF;5DB 5BF;1
+canonical_pair;5E4 5BF;5E4 5BF;5E4 5BF;1
+canonical_pair;11099 110BA;1109A;1109A;1
+canonical_pair;1109B 110BA;1109C;1109C;1
+canonical_pair;110A5 110BA;110AB;110AB;1
+canonical_pair;11131 11127;1112E;1112E;1
+canonical_pair;11132 11127;1112F;1112F;1
+canonical_pair;11347 1133E;1134B;1134B;1
+canonical_pair;11347 11357;1134C;1134C;1
+canonical_pair;114B9 114BA;114BB;114BB;1
+canonical_pair;114B9 114B0;114BC;114BC;1
+canonical_pair;114B9 114BD;114BE;114BE;1
+canonical_pair;115B8 115AF;115BA;115BA;1
+canonical_pair;115B9 115AF;115BB;115BB;1
+canonical_pair;11935 11930;11938;11938;1
+canonical_pair;1D157 1D165;1D157 1D165;1D157 1D165;1
+canonical_pair;1D158 1D165;1D158 1D165;1D158 1D165;1
+canonical_pair;1D15F 1D16E;1D158 1D165 1D16E;1D158 1D165 1D16E;1
+canonical_pair;1D15F 1D16F;1D158 1D165 1D16F;1D158 1D165 1D16F;1
+canonical_pair;1D15F 1D170;1D158 1D165 1D170;1D158 1D165 1D170;1
+canonical_pair;1D15F 1D171;1D158 1D165 1D171;1D158 1D165 1D171;1
+canonical_pair;1D15F 1D172;1D158 1D165 1D172;1D158 1D165 1D172;1
+canonical_pair;1D1B9 1D165;1D1B9 1D165;1D1B9 1D165;1
+canonical_pair;1D1BA 1D165;1D1BA 1D165;1D1BA 1D165;1
+canonical_pair;1D1BB 1D16E;1D1B9 1D165 1D16E;1D1B9 1D165 1D16E;1
+canonical_pair;1D1BC 1D16E;1D1BA 1D165 1D16E;1D1BA 1D165 1D16E;1
+canonical_pair;1D1BB 1D16F;1D1B9 1D165 1D16F;1D1B9 1D165 1D16F;1
+canonical_pair;1D1BC 1D16F;1D1BA 1D165 1D16F;1D1BA 1D165 1D16F;1
+empty;;;;1
+ascii;41 62 43 20 31 32 33 D A;41 62 43 20 31 32 33 D A;61 62 63 20 31 32 33 D A;0
+compose;43 61 66 65 301;43 61 66 E9;63 61 66 E9;1
+reorder;61 315 300 5AE;E0 5AE 315;E0 5AE 315;1
+leading_marks;315 300 34F 315 300 61;300 315 34F 300 315 61;300 315 34F 300 315 61;1
+blocked_equal_class;41 305 30A;41 305 30A;61 305 30A;1
+reordered_composition;41 30A 323;1EA0 30A;1EA1 30A;1
+compose_twice;41 30A 301;1FA;1FB;1
+composition_exclusion;915 93C;915 93C;915 93C;1
+hangul_lv_lvt;1100 1161 20 1112 1175 11C2;AC00 20 D7A3;AC00 20 D7A3;1
+hangul_precomposed_plus_trailing;AC00 11A8;AC01;AC01;1
+hangul_blocked;1100 301 1161;1100 301 1161;1100 301 1161;1
+hangul_compatibility;3131 314F;AC00;AC00;1
+compatibility;FF21 FF22 FF23 20 FB01 20 212B 20 B2 20 3351 20 2460 20 338F 20 4E 42 A0 53 50;41 42 43 20 66 69 20 C5 20 32 20 30EA 30C3 30C8 30EB 20 31 20 6B 67 20 4E 42 20 53 50;61 62 63 20 66 69 20 E5 20 32 20 30EA 30C3 30C8 30EB 20 31 20 6B 67 20 6E 62 20 73 70;0
+compatibility_reordering;FF21 315 30A 20 A8 323;C5 315 20 20 323 308;E5 315 20 20 323 308;1
+full_folding;53 74 72 61 DF 65 20 130 20 3A3 3C2 3C3 20 130 345;53 74 72 61 DF 65 20 130 20 3A3 3C2 3C3 20 130 345;73 74 72 61 73 73 65 20 69 307 20 3C3 3C3 3C3 20 69 307 3B9;1
+emoji;4E2D 6587 1F469 200D 1F4BB 1FAE8 FE0F;4E2D 6587 1F469 200D 1F4BB 1FAE8 FE0F;4E2D 6587 1F469 200D 1F4BB 1FAE8 FE0F;0
+noncharacters;378 E000 FDD0 10FFFF;378 E000 FDD0 10FFFF;378 E000 FDD0 10FFFF;0

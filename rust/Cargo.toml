@@ -1,0 +1,102 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/lc-pycompat",
+    "crates/lc-asr-core",
+    "crates/lc-asr-dsp",
+    "crates/lc-asr-text",
+    "crates/lc-asr-audio-file",
+    "crates/lc-asr-native",
+    "crates/lc-ort",
+    "crates/lc-vad-silero",
+    "crates/lc-whisper-features",
+    "crates/lc-endpoint-smart-turn",
+    "crates/lc-asr-segment",
+    "crates/lc-asr-pipeline",
+    "crates/lc-capture",
+    "crates/lc-capture-wasapi",
+    "crates/lc-tools",
+    "crates/lc-meetings",
+    "crates/lc-translation",
+    "crates/lc-voice",
+    "crates/lc-service",
+    "crates/lc-backend",
+]
+
+[workspace.package]
+version = "0.6.2"
+edition = "2024"
+rust-version = "1.100"
+
+[workspace.dependencies]
+lc-pycompat = { path = "crates/lc-pycompat" }
+lc-asr-core = { path = "crates/lc-asr-core" }
+lc-asr-dsp = { path = "crates/lc-asr-dsp" }
+lc-asr-text = { path = "crates/lc-asr-text" }
+lc-asr-audio-file = { path = "crates/lc-asr-audio-file" }
+lc-asr-native = { path = "crates/lc-asr-native" }
+lc-ort = { path = "crates/lc-ort" }
+lc-vad-silero = { path = "crates/lc-vad-silero" }
+lc-whisper-features = { path = "crates/lc-whisper-features" }
+lc-endpoint-smart-turn = { path = "crates/lc-endpoint-smart-turn" }
+lc-asr-segment = { path = "crates/lc-asr-segment" }
+lc-asr-pipeline = { path = "crates/lc-asr-pipeline" }
+lc-capture = { path = "crates/lc-capture" }
+lc-capture-wasapi = { path = "crates/lc-capture-wasapi" }
+lc-meetings = { path = "crates/lc-meetings" }
+lc-translation = { path = "crates/lc-translation" }
+lc-voice = { path = "crates/lc-voice" }
+lc-service = { path = "crates/lc-service" }
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-31"] }
+rustfft = "6.4.1"
+claxon = "0.4.3"
+windows = { version = "=0.62.2", features = [
+    "Win32_Devices_FunctionDiscovery",
+    "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_Media_KernelStreaming",
+    "Win32_Media_Multimedia",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_Shell_PropertiesSystem",
+] }
+windows-sys = { version = "=0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Networking_WinHttp",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_IO",
+    "Win32_System_JobObjects",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Pipes",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision"] }
+thiserror = "2"
+parking_lot = "*"
+crossbeam-channel = "*"
+rusqlite = { version = "=0.43.0", features = ["bundled"] }
+uuid = { version = "1", features = ["v4"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+# The staged workspace declares final dependencies before the member implementations.
+[workspace.lints.cargo]
+unused_dependencies = "allow"
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = 3
+strip = true

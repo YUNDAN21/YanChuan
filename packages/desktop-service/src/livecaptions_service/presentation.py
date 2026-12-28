@@ -38,6 +38,16 @@ class CaptionHistory:
         self._segments: dict[int, Segment] = {}
         self._retired: set[int] = set()
         self._sentences: set[int] = set()
+        self.languages = {}
+
+    @staticmethod
+    def _language(segments):
+        names = {
+            s.language
+            for s in segments
+            if s.text.strip() and s.language not in {"unknown", "auto", ""}
+        }
+        return names.pop() if len(names) == 1 else "auto"
 
     def apply(self, event: StreamEvent):
         if event.sentence is not None:
@@ -45,6 +55,10 @@ class CaptionHistory:
             if sentence.id in self._sentences:
                 return
             self._sentences.add(sentence.id)
+            if sentence.text.strip():
+                self.languages[f"{self._session}:{sentence.id}"] = self._language(
+                    self._segments[k] for k in sentence.segment_ids if k in self._segments
+                )
             self._retired.update(sentence.segment_ids)
             for key in sentence.segment_ids:
                 self._segments.pop(key, None)
@@ -62,11 +76,16 @@ class CaptionHistory:
             if segment.id not in self._retired and (
                 old is None or segment.revision >= old.revision
             ):
-                self._segments[segment.id] = segment
+                if segment.final and not segment.text.strip():
+                    self._retired.add(segment.id)
+                    self._segments.pop(segment.id, None)
+                else:
+                    self._segments[segment.id] = segment
 
     @property
     def pending(self) -> CaptionEntry | None:
         segments = sorted(self._segments.values(), key=lambda item: (item.start_seconds, item.id))
+        self.languages["pending"] = self._language(segments)
         text = join_text([segment.text for segment in segments])
         return CaptionEntry("pending", text, segments[0].start_seconds, True) if text else None
 

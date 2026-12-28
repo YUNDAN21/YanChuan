@@ -19,16 +19,20 @@ def test_slow_model_inventory_keeps_stop_control_responsive(tmp_path):
             return {}
 
         def stop(self, **kwargs):
-            stopped.set()
+            if "cancel" in kwargs and not release.is_set():
+                stopped.set()
             return super().stop(**kwargs)
 
-    requests = StringIO(
-        '{"id":1,"method":"models.list"}\n'
-        '{"id":2,"method":"session.stop"}\n'
-        '{"id":3,"method":"shutdown"}\n'
-    )
+    def requests():
+        yield '{"id":1,"method":"models.list"}\n'
+        # Shutdown may discard queued reads. Exercise an actual in-flight
+        # inventory request and prove that control messages can pass it.
+        if entered.wait(2):
+            yield '{"id":2,"method":"session.stop"}\n'
+            yield '{"id":3,"method":"shutdown"}\n'
+
     thread = threading.Thread(
-        target=serve, args=(requests, StringIO(), tmp_path), kwargs={"service_factory": Service}
+        target=serve, args=(requests(), StringIO(), tmp_path), kwargs={"service_factory": Service}
     )
     thread.start()
     try:
@@ -38,3 +42,4 @@ def test_slow_model_inventory_keeps_stop_control_responsive(tmp_path):
         release.set()
         thread.join(3)
     assert stopped.is_set()
+    assert not thread.is_alive()

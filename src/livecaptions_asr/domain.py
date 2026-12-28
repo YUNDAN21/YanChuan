@@ -46,7 +46,7 @@ class AudioData:
     is_silent: bool
 
     def __post_init__(self):
-        pcm = validated_pcm(self.samples)
+        pcm = np.frombuffer(validated_pcm(self.samples).tobytes(), dtype=np.float32)
         try:
             valid_duration = np.isfinite(self.duration_seconds) and self.duration_seconds > 0
             valid_duration = (

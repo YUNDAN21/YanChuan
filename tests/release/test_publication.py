@@ -136,3 +136,25 @@ def test_secret_staged_then_cleaned_only_in_working_tree_is_reported(tmp_path):
     assert ("settings.py", "staged") in staged and ("removed.py", "staged") in staged
     assert not any(item["category"] == "missing_candidate" for item in result["findings"])
     assert secret not in json.dumps(result)
+
+
+def test_staged_only_paths_and_sizes_are_checked(tmp_path, monkeypatch):
+    monkeypatch.setattr(publication, "MAX_SOURCE_BYTES", 16)
+    (tmp_path / "short.py").write_text("x")
+    staged = {"data/fixture.wav": b"x", "short.py": b"x"*17, "gone.py": b"x"*17}
+    result = publication.scan_paths(tmp_path, list(staged), ignored={"data/fixture.wav"}, staged=staged)
+    assert not result["passed"]
+    assert {(f["file"], f["category"]) for f in result["findings"]} == {
+        ("data/fixture.wav", "ignored_file_still_tracked"),
+        ("data/fixture.wav", "local_or_generated_asset"),
+        ("short.py", "oversized_source_file"),
+        ("gone.py", "oversized_source_file"),
+    }
+
+
+def test_url_credentials_do_not_span_binary_string_boundaries():
+    pattern = publication.PATTERNS["credential_in_url"]
+    prefix = "https://example.invalid" + ":resource"
+    assert not pattern.search(prefix + "\x00" + "@other")
+    assert not pattern.search("https://one" + "\x00" + ":resource@other")
+    assert pattern.search("\x00" + prefix + "@other" + "\x00")

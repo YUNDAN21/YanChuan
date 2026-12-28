@@ -1,0 +1,14 @@
+[package]
+name = "lc-translation"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+lc-pycompat.workspace = true
+parking_lot.workspace = true
+serde.workspace = true

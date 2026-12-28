@@ -35,6 +35,8 @@ static class MarkdownChecks
             \[not math\]
             ```
             """;
+        var literal = "    \\(code\\)\n\n> ~~~\n> \\[literal\\]\n> ~~~\n\n``a ` \\(inline\\) ` b``";
+        Check(MarkdownDocument.NormalizeMathDelimiters(literal) == literal, "Code delimiters were rewritten");
         var document = MarkdownDocument.Parse(source);
         Check(document.OfType<HeadingBlock>().Count() == 1, "Markdown headings not parsed");
         Check(document.OfType<ListBlock>().Any(), "Markdown lists missing");

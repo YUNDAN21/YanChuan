@@ -48,8 +48,6 @@ def job_router(jobs, captions):
 
     @router.post("/{job_id}/cancel")
     async def cancel(job_id: str):
-        job = jobs.find(job_id)
-        job.cancel.set()
-        return job.snapshot()
+        return jobs.cancel(job_id)
 
     return router

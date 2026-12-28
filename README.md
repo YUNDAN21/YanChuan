@@ -2,15 +2,13 @@
 
 **言川是一款 Windows 实时字幕与会议记录工具。** 看外语视频时，可以把双语字幕叠在画面上。开会时，言川按时间和发言人记录对话。会后点击转写正文，或点击总结、问答中的时间戳，就能回到原话。
 
-[**下载 v0.6.2 · Windows x64**](https://github.com/YUNDAN21/YanChuan/releases/download/v0.6.2/YanChuan-0.6.2-Setup-x64.exe) · [更新日志](https://github.com/YUNDAN21/YanChuan/blob/tauri/CHANGELOG.md) · [新版源码](https://github.com/YUNDAN21/YanChuan/tree/tauri) · [首次使用](#首次使用) · [功能介绍](#功能介绍) · [快捷键](#快捷键) · [数据与隐私](#数据与隐私)
+[**下载 v0.6.2 · Windows x64**](https://github.com/YUNDAN21/YanChuan/releases/download/v0.6.2/YanChuan-0.6.2-Setup-x64.exe) · [更新日志](CHANGELOG.md) · [桌面开发](apps/desktop-tauri/README.md) · [WinUI 旧版](https://github.com/YUNDAN21/YanChuan/tree/winui) · [首次使用](#首次使用) · [功能介绍](#功能介绍) · [快捷键](#快捷键) · [数据与隐私](#数据与隐私)
 
 语音转写、发言人分组和声纹匹配都在本机运行。模型下载好后，断网也能转写。**双语翻译、AI 总结和会议问答**需要单独配置服务，使用云端模型时，相关文本会发送给对应服务。
 
 ![言川会议主窗口。左侧是历史会议和笔记，中间是带发言人和播放条的转写，右侧是会议总结与待办事项](docs/images/meeting.jpg)
 
 *本文截图使用 v0.6.2 的界面组件和虚构的「冬日书市」筹备会数据。*
-
-> v0.6.2 的桌面源码在 [tauri 分支](https://github.com/YUNDAN21/YanChuan/tree/tauri)。`main` 分支保留 WinUI 3 与 Python 版的源码。
 
 ## 首次使用
 
@@ -104,7 +102,7 @@
 
 <p align="center"><img src="docs/images/voice-library.png" width="600" alt="从冬日书市筹备会选择陈清的三段发言，逐段试听后保存声纹"></p>
 
-声纹库中可查看样本、改名、撤销上次更新或删除声纹。手动确认的样本会保留。自动积累的候选样本需要在之后两场会议中得到验证，才会参与匹配。每人最多保留 10 段已确认或已验证的样本和 4 段待验证样本。详见[声纹管理](https://github.com/YUNDAN21/YanChuan/blob/tauri/apps/desktop-tauri/README.md#声纹管理)和[发言人识别对比实验](https://github.com/YUNDAN21/YanChuan/blob/tauri/experiments/speaker-lab/README.md)。
+声纹库中可查看样本、改名、撤销上次更新或删除声纹。手动确认的样本会保留。自动积累的候选样本需要在之后两场会议中得到验证，才会参与匹配。每人最多保留 10 段已确认或已验证的样本和 4 段待验证样本。详见[声纹管理](apps/desktop-tauri/README.md#声纹管理)和[发言人识别对比实验](experiments/speaker-lab/README.md)。
 
 ### 检索、回听与校对
 
@@ -243,38 +241,24 @@
 
 ## 从源码运行
 
-新版 Windows 客户端使用 Tauri 2、React 和 Rust。请先克隆 `tauri` 分支，再按[桌面开发说明](https://github.com/YUNDAN21/YanChuan/blob/tauri/apps/desktop-tauri/README.md)准备依赖、编译和测试。
+默认分支 `main` 使用 Tauri 2、React 和 Rust。旧版 WinUI 3 与 Python 客户端保留在 [winui 分支](https://github.com/YUNDAN21/YanChuan/tree/winui)。
 
-```powershell
-git clone --branch tauri --single-branch https://github.com/YUNDAN21/YanChuan.git
-```
+构建当前桌面版需要 **Node.js、Rust 的 Windows x64 MSVC 工具链、Visual Studio C++ Build Tools 和 WebView2**。构建前端、后台以及指定开发数据目录的步骤见[桌面开发说明](apps/desktop-tauri/README.md)。Python 库与测试应用使用 uv 和各自的 `.venv`。
 
-<details>
-<summary>运行 main 分支的 WinUI 3 与 Python 版</summary>
-
-开发环境需要 **Python 3.12、uv、.NET SDK 10，以及包含 WinUI 应用开发工作负载的 Visual Studio 2026**。
-
-在仓库根目录依次运行以下命令。
-
-```powershell
-uv sync
-uv sync --project apps/desktop-backend
-powershell -ExecutionPolicy Bypass -File .\start.ps1
-```
-
-启动脚本会构建 WinUI 应用并自动启动后台进程。各 Python 项目使用各自的 `.venv`。
-
-进行本地识别前，请将兼容的 CrispASR Vulkan 运行库放在 `runtime/native/win-x64/`。详见[原生构建说明](experiments/native-qwen/README.md)。识别模型通过应用单独下载。
-
-</details>
+仓库不包含原生 DLL。运行语音识别需要 CrispASR 运行库，可从对应版本安装目录的 `backend/native/` 复制到 `runtime/native/win-x64/`，或参考[原生构建说明](experiments/native-qwen/README.md)。声纹识别还需要按桌面开发说明准备 sherpa-onnx 和 ONNX Runtime。识别模型通过应用单独下载。
 
 ## 测试
 
-以下命令针对 `main` 分支的 WinUI 3 与 Python 版。新版客户端的测试步骤见 [tauri 分支的测试说明](https://github.com/YUNDAN21/YanChuan/blob/tauri/README.md#测试)。
+准备好桌面开发环境后，可在仓库根目录分别检查前端和 Rust 后台。
 
-在仓库根目录运行 `powershell -ExecutionPolicy Bypass -File scripts/test_all.ps1`，脚本会汇总各套件的结果和耗时。
+```powershell
+npm --prefix apps/desktop-tauri run check:ui
+cargo test --locked --manifest-path rust/Cargo.toml --workspace
+```
+
+检查 Python 模块和 WinUI 客户端时，在仓库根目录运行 `powershell -ExecutionPolicy Bypass -File scripts/test_all.ps1`，脚本会汇总各套件的结果和耗时。
 追加 `-SkipClient` 可跳过 C# 客户端测试，追加 `-Only root-core,release` 可只运行指定套件。
-推送或提交针对 `main` 的拉取请求时，GitHub Actions 运行相同脚本。见 [CI 工作流](.github/workflows/ci.yml)。
+持续集成覆盖的检查项见[CI 工作流](.github/workflows/ci.yml)。
 
 ## 参与贡献
 
@@ -288,18 +272,17 @@ powershell -ExecutionPolicy Bypass -File .\start.ps1
 
 ### 提交改动
 
-针对新版桌面客户端的改动，请以 `tauri` 分支为基础。下表介绍 `main` 分支的代码结构。
-
 1. Fork 仓库并创建功能分支。较大的功能或结构调整先通过 Issue 讨论。
 2. 按“从源码运行”准备环境，完成改动并运行相关模块的测试。
 3. 提交 PR，说明解决的问题、改动内容与验证方式。界面改动请附截图。
 
-本分支采用 **C# / WinUI 3 前端 + Python 后端**，识别、采集、翻译和会议功能分别作为独立模块维护。改动时保持现有依赖方向，界面通过客户端访问后端。
+Windows 桌面版采用 **Tauri 2 + React 前端与独立 Rust 后台**。识别、采集、翻译和会议功能分别作为独立模块维护，界面通过 JSON Lines 客户端访问后台。
 
 | 位置 | 主要职责 |
 | --- | --- |
-| `apps/desktop-winui/` | Windows 主窗口与字幕悬浮窗。 |
-| `apps/desktop-backend/` | 本地后台进程通信。 |
+| `apps/desktop-tauri/` | Windows 主窗口、字幕悬浮窗与 Tauri 进程桥接。 |
+| `rust/` | 桌面后台及识别、采集、翻译和会议模块。 |
+| `apps/desktop-winui/`、`apps/desktop-backend/` | 上一版桌面实现，保留用于对照。 |
 | `src/livecaptions_asr/` | 语音识别、音频解码与分段 API。 |
 | `packages/` | 音频采集、会议保存、AI 服务、翻译和桌面服务。 |
 | `tests/`、各模块的 `tests/` | 测试。 |

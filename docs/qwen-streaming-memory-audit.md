@@ -63,17 +63,11 @@ vLLM 0.14.0 的 `gpu_memory_utilization` 默认是 0.9，是该实例的模型�
 - 另用 16 token 上限的控制实验得到相同的四项活跃分配峰值，说明本次测得峰值主要出现在输入处理阶段；不据此外推其他音频或无限输出长度。
 - 当前捆绑 Transformers 实现还有已报告的 SDPA 窗口掩码问题：[Issue #213](https://github.com/QwenLM/Qwen3-ASR/issues/213)。本机代码确实构造 `cu_seqlens`，却没有在编码器层调用时传入窗口掩码；不能把其长输入测量当作 vLLM 窗口注意力的等价性能。本轮记录问题，未修改依赖或推理行为。
 
-## 复现与项目决定
+`` 历史复现记录与项目决定
 
-根项目已安装可选 Qwen 依赖时，在项目根目录执行：
+当时使用根项目的 Qwen 可选依赖，由 `audit_qwen_streaming.py` 检查固定版本的 vLLM 源码，由 `probe_qwen_memory.py` 测量默认上限和 `--max-new-tokens 16` 的显存占用。两份脚本和旧后端均已归档，不随当前公开源码分发。当前根项目已移除该可选依赖。
 
-```powershell
-uv run --no-sync python scripts/audit_qwen_streaming.py
-uv run --no-sync python scripts/probe_qwen_memory.py
-uv run --no-sync python scripts/probe_qwen_memory.py --max-new-tokens 16
-```
-
-第一条首次下载缺失的 vLLM 固定版本源码到忽略目录 `work/runtime-audit/`，不安装 vLLM；输出报告包含来源 URL 和源码 SHA-256。报告位于 `data/verification/qwen-streaming-source-audit.json`、`qwen-transformers-memory-512tokens.json`。早期 16 token 报告另保存于 `qwen-transformers-memory.json`。
+当时的报告位于 `data/verification/qwen-streaming-source-audit.json`、`qwen-transformers-memory-512tokens.json`。早期 16 token 报告另保存于 `qwen-transformers-memory.json`。
 
 当前实时 API 继续采用有界活动窗口与分段确认。长会议不应维持一个永不结束的官方 stream state。后续原生流式对比必须验证稳定窗口的编码复用、尾部重算和 KV 有效性；不能用给变化音频强塞相同 UUID 的方式伪造命中，这会错误复用不再匹配的特征。当前 Windows 未安装可用 WSL/Linux 运行环境，尚未实际运行官方 vLLM，运行时性能对比继续待办。
 

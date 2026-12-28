@@ -1,0 +1,10 @@
+# Rust 工作区：源码统一 LF；测试数据按字节保存，不做换行转换
+/rust/** text eol=lf
+/rust/testdata/** -text
+/rust/crates/*/tests/fixtures/** -text
+*.f32 -text
+*.f64 -text
+*.le -text
+*.bin -text
+*.i16 -text
+*.fixture -text

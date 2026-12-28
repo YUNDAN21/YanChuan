@@ -1,0 +1,1 @@
+{"model_id":"Qwen","backend":"qwen3-ggml-vulkan","state":"ready","device":null,"dtype":null,"load_count":1,"load_seconds":0.25,"last_error":null,"supports_streaming":false,"runtime_version":null,"device_name":null}

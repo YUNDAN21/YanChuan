@@ -22,7 +22,7 @@ public sealed partial class MainWindow
     }
     private async void ToggleMeeting(object sender, RoutedEventArgs args) => await Run(async () =>
     {
-        if (Model.Active) await Model.Backend.CallAsync("session.stop");
+        if (Model.Active) await Model.Backend.CallAsync("session.stop", new { session_id = Model.SessionId });
         else
         {
             await Model.StartAsync("meeting", pendingTitle, Tag(SourcePicker), Tag(LanguagePicker), microphoneId, systemId);
@@ -54,12 +54,23 @@ public sealed partial class MainWindow
         await CopyContentAsync((string)((Button)sender).Tag));
     private async Task CopyContentAsync(string kind)
     {
-        var result = await Model.Backend.CallAsync("meetings.content", new { kind });
+        var result = await Model.Backend.CallAsync("meetings.content", new { kind, meeting_id = Model.MeetingId });
         SetClipboard(result.GetProperty("text").GetString() ?? "", kind switch
         { "transcript" => "已复制全部转写", "summaries" => "已复制全部总结", _ => "已复制会议全部内容" });
     }
 
     private void OpenFolder(object sender, RoutedEventArgs args) => OpenDirectory(Model.Directory);
+    private void ShowRecording(object sender, RoutedEventArgs args)
+    {
+        if (string.IsNullOrEmpty(Model.RecordingPath)) return;
+        try
+        {
+            var start = new ProcessStartInfo("explorer.exe") { UseShellExecute = false };
+            start.ArgumentList.Add("/select," + Model.RecordingPath);
+            Process.Start(start);
+        }
+        catch (Exception error) { Model.ShowError(error); }
+    }
     private static void OpenDirectory(string directory)
     {
         if (System.IO.Directory.Exists(directory)) Process.Start(new ProcessStartInfo(directory) { UseShellExecute = true });

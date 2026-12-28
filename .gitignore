@@ -25,6 +25,9 @@ runtime/native/win-x64/*.dll
 
 # .NET/WinUI generated output and local IDE state
 bin/
+!/rust/crates/lc-voice/src/bin/
+/rust/crates/lc-voice/src/bin/*
+!/rust/crates/lc-voice/src/bin/voice-worker.rs
 obj/
 .vs/
 TestResults/
@@ -84,3 +87,4 @@ id_ed25519
 .DS_Store
 Thumbs.db
 Desktop.ini
+/rust/target/

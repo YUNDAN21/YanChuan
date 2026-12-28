@@ -107,6 +107,7 @@ def main():
     path = (
         Path("data/verification") / f"independent-detection-{datetime.now(UTC):%Y%m%dT%H%M%SZ}.json"
     )
+    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
         json.dumps({"results": results, "playback": False, "capture": False}, indent=2),
         encoding="utf-8",

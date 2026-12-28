@@ -56,7 +56,7 @@ class ChatContextStore:
     def finish(self, request_id, status, *, summary=None, through_message=0, model="", error=""):
         with self.lock, self.db:
             if summary is not None:
-                self.db.execute(
+                written = self.db.execute(
                     "UPDATE chat_context SET summary=?,through_message=?,model=?,updated_at=?,"
                     "status=?,error='',revision=revision+1 WHERE request_id=? AND status='compressing'",
                     (
@@ -69,11 +69,14 @@ class ChatContextStore:
                     ),
                 )
             else:
-                self.db.execute(
+                written = self.db.execute(
                     "UPDATE chat_context SET status=?,error=?,revision=revision+1 "
                     "WHERE request_id=? AND status='compressing'",
                     (status, error, request_id),
                 )
+
+            if written.rowcount != 1:
+                raise RuntimeError("压缩已结束，未覆盖现有结果")
 
     def reset(self):
         with self.lock, self.db:

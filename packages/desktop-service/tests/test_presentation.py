@@ -3,6 +3,20 @@ from livecaptions_service.presentation import CaptionHistory, compact_lines, sem
 from livecaptions_asr.results import Segment, Sentence, StreamEvent
 
 
+def test_long_silence_and_language_per_sentence():
+    history = CaptionHistory()
+    for i in range(1000):
+        history.apply(StreamEvent("final", segment=Segment(i, i * 2, i * 2 + 2, "")))
+    history.apply(StreamEvent("final", segment=Segment(1, 0, 2, "过期")))
+    assert not history._segments
+    history.apply(StreamEvent("final", segment=Segment(1000, 2000, 2001, "hi", "en")))
+    assert history.pending.start_seconds == 2000
+    history.apply(StreamEvent("final", segment=Segment(1001, 2003, 2004, "你好", "zh")))
+    history.apply(StreamEvent("sentence", sentence=Sentence(0, 2000, 2001, "hi", (1000,), "end")))
+    assert history.languages[history.confirmed[0].key] == "en"
+    assert history.languages[history.pending.key] == "zh"
+
+
 def test_revisions_replace_then_sentence_retires_segments_without_duplicates():
     history = CaptionHistory()
     for revision, text in [(1, "今天"), (2, "今天讨论字幕")]:

@@ -34,6 +34,7 @@ class TranslationResult:
     state: str = "ready"
     error: str = ""
     generation: int = 0
+    source_language: str = "auto"
 
 
 class TranslationWorker:
@@ -59,6 +60,7 @@ class TranslationWorker:
         self._pending_keys = set()
         self._cache = OrderedDict()
         self._closing = False
+        self._cancel = threading.Event()
         self._generation = 0
         self._last_pending = False
         self._thread = threading.Thread(target=self._run, name="subtitle-translation", daemon=True)
@@ -96,9 +98,18 @@ class TranslationWorker:
         with self._condition:
             if self._closing:
                 return
-            token = (self._generation, unit.text, unit.pending)
+            token = (
+                self._generation,
+                unit.text,
+                unit.pending,
+                unit.source_language,
+                unit.start_seconds,
+            )
             if self._latest.get(unit.key) == token:
                 return
+            if unit.key in self._latest:
+                self._queue = deque(job for job in self._queue if job[0].key != unit.key)
+                self._partials.pop(unit.key, None)
             self._latest[unit.key] = token
             job = (unit, token, monotonic())
             if unit.pending:
@@ -107,7 +118,9 @@ class TranslationWorker:
             else:
                 self._pending_keys.discard(unit.key)
                 if len(self._queue) >= self.queue_limit:
-                    dropped, _, _ = self._queue.popleft()
+                    dropped, dropped_token, _ = self._queue.popleft()
+                    if self._latest.get(dropped.key) is dropped_token:
+                        del self._latest[dropped.key]
                     skipped = TranslationResult(
                         dropped.key,
                         dropped.text,
@@ -118,6 +131,7 @@ class TranslationWorker:
                         "skipped",
                         "翻译积压，已优先处理较新的字幕",
                         self._generation,
+                        dropped.source_language,
                     )
                 self._queue.append(job)
             self._condition.notify_all()
@@ -154,32 +168,42 @@ class TranslationWorker:
                     self._condition.wait(0.1)
                     continue
                 unit, token, _ = job
-                if self._latest.get(unit.key) != token:
+                if self._latest.get(unit.key) is not token:
                     continue
                 translator, target = self.translator, self.target_language
                 cache_key = (token[0], unit.source_language, unit.text)
                 cached = self._cache.get(cache_key)
             error = ""
             try:
-                text = (
-                    cached
-                    if cached is not None
-                    else translator.translate(unit.text, unit.source_language, target)
-                )
+                if cached is not None:
+                    text = cached
+                elif hasattr(translator, "translate_cancellable"):
+                    text = translator.translate_cancellable(
+                        unit.text, unit.source_language, target, self._cancel
+                    )
+                else:
+                    text = translator.translate(unit.text, unit.source_language, target)
                 if not isinstance(text, str) or not text.strip():
                     raise ValueError("翻译服务返回空内容")
                 text = text.strip()
             except Exception as exc:  # noqa: BLE001 - translation failure cannot stop ASR
-                text, error = "", str(exc)
+                text, error = "", str(exc).strip() or "翻译服务暂时不可用，请重试"
             with self._condition:
-                if self._closing or token[0] != self._generation:
+                if (
+                    self._closing
+                    or token[0] != self._generation
+                    or self._latest.get(unit.key) is not token
+                ):
                     continue
                 if not error:
                     self._cache[cache_key] = text
                     if len(self._cache) > 512:
                         self._cache.popitem(last=False)
-                if self._latest.get(unit.key) != token:
+                if self._latest.get(unit.key) is not token:
                     continue
+                if error:
+                    del self._latest[unit.key]
+                    self._pending_keys.discard(unit.key)
                 result = TranslationResult(
                     unit.key,
                     unit.text,
@@ -190,6 +214,7 @@ class TranslationWorker:
                     "error" if error else "ready",
                     error,
                     token[0],
+                    unit.source_language,
                 )
             self._notify(result)
 
@@ -200,8 +225,11 @@ class TranslationWorker:
     def close(self, *, wait=True):
         with self._condition:
             self._closing = True
+            self._cancel.set()
+            self._latest.clear()
+            self._pending_keys.clear()
             self._queue.clear()
             self._partials.clear()
             self._condition.notify_all()
-        if wait:
-            self._thread.join()
+        if wait and threading.current_thread() is not self._thread:
+            self._thread.join(timeout=0.25)

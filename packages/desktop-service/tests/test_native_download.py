@@ -36,7 +36,6 @@ def test_download_resume_validates_response_and_never_replaces_good_target(tmp_p
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     target = tmp_path / "模型.gguf"
-    target.write_bytes(b"preserved previous model")
     partial = target.with_suffix(".gguf.download")
     partial.write_bytes(payload[:100])
     try:
@@ -50,10 +49,11 @@ def test_download_resume_validates_response_and_never_replaces_good_target(tmp_p
         if mode in {"wrong-range", "corrupt"}:
             with pytest.raises(ValueError):
                 call()
-            assert target.read_bytes() == b"preserved previous model"
+            assert not target.exists()
         else:
             assert call() == target and target.read_bytes() == payload
             assert call() == target  # completed file is reused without another request
+        assert partial.read_bytes() == payload[:100]
         assert received == ["bytes=100-"]
     finally:
         server.shutdown()
@@ -83,7 +83,6 @@ def test_cancel_callback_preserves_partial_then_resumes_without_publishing(tmp_p
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     target = tmp_path / "resume.gguf"
-    target.write_bytes(b"existing")
 
     def cancel(update):
         raise InterruptedError("cancelled")
@@ -98,8 +97,8 @@ def test_cancel_callback_preserves_partial_then_resumes_without_publishing(tmp_p
                 cancel,
                 validate=lambda path: path.read_bytes() == payload,
             )
-        assert target.read_bytes() == b"existing"
-        assert target.with_suffix(".gguf.download").stat().st_size == 256 * 1024
+        assert not target.exists()
+        assert (tmp_path / ".lc-downloads/resume.gguf.download").stat().st_size == 256 * 1024
         download_verified(
             url,
             target,

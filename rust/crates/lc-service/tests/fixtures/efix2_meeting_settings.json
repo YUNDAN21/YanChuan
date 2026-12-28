@@ -1,0 +1,46 @@
+{
+  "base_url": null,
+  "model": "",
+  "api_key": null,
+  "interval_minutes": 5,
+  "automatic_summary": null,
+  "summary_prompt": "仅整理已确认的内容",
+  "prompt_templates": [
+    {
+      "id": "custom",
+      "name": "模板",
+      "prompt": "仅整理已确认的内容"
+    }
+  ],
+  "selected_prompt_template": "custom",
+  "protocol": null,
+  "api_profiles": [
+    {
+      "id": "agent",
+      "name": "本地 Agent",
+      "base_url": null,
+      "model": "",
+      "api_key": null,
+      "protocol": null,
+      "connection": "codex",
+      "executable": ""
+    },
+    {
+      "id": "draft",
+      "name": "草稿",
+      "base_url": "",
+      "model": null,
+      "api_key": null,
+      "protocol": "chat_completions",
+      "connection": "agy",
+      "executable": null
+    }
+  ],
+  "selected_api_profile": "agent",
+  "chat_api_profile": null,
+  "chat_context_tokens": 272000,
+  "chat_model": "",
+  "chat_reasoning_effort": "default",
+  "recording_retention": "none",
+  "recording_retention_count": 10
+}

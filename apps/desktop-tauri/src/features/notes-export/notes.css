@@ -1,0 +1,100 @@
+.ft-notes-sidebar {
+  display: flex; flex-direction: column; flex: 2 1 0; min-height: 0;
+  margin: 8px 4px 0; padding: 10px 0 0 8px;
+  border-top: 1px solid var(--line);
+  font-size: 12px; color: var(--muted);
+}
+.ft-notes-sidebar header { display: flex; align-items: center; gap: 2px; }
+.ft-notes-sidebar header > span:first-child { flex: 1; }
+.ft-notes-sidebar p { margin: 8px 0 0; line-height: 1.75; }
+.ft-notes-sidebar .ui-icon-button { border: 0; background: transparent; padding: 0; width: 28px; min-height: 28px; }
+.ft-notes-sidebar .ui-glyph, .ft-notes-card-icon .ui-glyph, .ft-notes-copy-all .ui-glyph, .ft-notes-export > .ui-button .ui-glyph:first-child { font-size: 14px; }
+.ft-notes-export > .ui-button .ui-glyph:last-child { font-size: 10px; }
+.ui-button.ft-notes-tool, .ui-button.ft-notes-card-icon, .ui-button.ft-notes-summary-action, .ft-notes-export > .ui-button {
+  border: 0; background: transparent; padding: 0; width: 32px;
+}
+.ui-button.ft-notes-tool:hover:enabled, .ui-button.ft-notes-card-icon:hover:enabled, .ui-button.ft-notes-summary-action:hover:enabled, .ft-notes-export > .ui-button:hover:enabled {
+  background: var(--hover);
+}
+.ui-button.ft-notes-copy-all, .ft-notes-export > .ui-button { width: auto; padding: 0 8px; gap: 6px; font-size: 13px; flex-shrink: 0; }
+.ft-notes-export > .ui-button { gap: 4px; }
+.ft-notes-export > .ui-flyout-content { min-width: 148px; padding: 4px; right: 0; left: auto; }
+.ft-notes-export-menu { display: grid; gap: 2px; }
+.ft-notes-export-menu > .ui-button {
+  width: 100%; justify-content: flex-start; border: 0; background: transparent;
+  padding: 5px 10px; min-height: 32px; font-size: 13px;
+}
+.ft-notes-export-menu > .ui-button:hover:enabled { background: var(--hover); }
+.ui-button.ft-notes-summary-action { width: auto; padding: 0 8px; font-size: 12px; }
+.ft-notes-schedule > .ui-button { height: 36px; }
+.ft-notes-schedule > .ui-flyout-content { width: 260px; padding: 16px; }
+.ft-notes-schedule-fields { display: grid; gap: 16px; }
+.ft-notes-schedule-fields strong { font-size: 16px; }
+.ft-notes-schedule-fields label { display: flex; align-items: center; gap: 8px; }
+.ft-notes-schedule-fields .ui-input { width: 76px; }
+.ft-notes-schedule-fields p, .ft-notes-save-hint { margin: 0; font-size: 12px; color: var(--muted); line-height: 1.6; }
+
+.ft-notes-tree, .ft-notes-tree ul, .ft-notes-dialog-list { margin: 0; padding: 0; list-style: none; }
+.ft-notes-tree, .ft-notes-dialog-list { min-height: 0; overflow: auto; }
+.ft-notes-tree ul { padding-inline-start: 20px; }
+.ui-button.ft-notes-tree-row {
+  justify-content: flex-start; width: 100%; min-height: 30px; padding: 4px 8px;
+  background: transparent; border: 0; font-size: 13px;
+}
+.ft-notes-tree-row span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ui-button.ft-notes-tree-row[aria-current="true"] { background: var(--selected); }
+.ui-button.ft-notes-tree-row:hover:enabled { background: var(--hover); }
+.ft-notes-sidebar > .ui-info-bar { flex-wrap: wrap; padding: 6px; margin: 4px 0; }
+
+.ui-modal.ft-notes-dialog { width: min(1048px, calc(100vw - 48px)); }
+.ft-notes-dialog-body { display: grid; gap: 10px; padding: 4px 24px 16px; }
+.ft-notes-dialog-columns { display: grid; grid-template-columns: minmax(176px, 232px) minmax(0, 1fr); gap: 20px; }
+.ft-notes-dialog-groups, .ft-notes-dialog-editor {
+  display: flex; flex-direction: column; gap: 10px; min-width: 0; min-height: 0;
+  height: clamp(280px, 52dvh, 580px);
+}
+.ft-notes-section { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.ft-notes-section-notes { flex: 1; min-height: 0; padding-top: 10px; border-top: 1px solid var(--line); }
+.ft-notes-section-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.ft-notes-section-title { font-size: 12px; font-weight: 600; color: var(--muted); }
+.ft-notes-dialog-actions { display: flex; align-items: center; gap: 4px; }
+.ft-notes-dialog-actions .ui-icon-button, .ft-notes-delete > .ui-button { width: 28px; min-height: 28px; padding: 0; }
+.ft-notes-dialog-actions .ui-glyph, .ft-notes-delete > .ui-button .ui-glyph { font-size: 14px; }
+.ft-notes-delete > .ui-button:hover:enabled { color: var(--recording); }
+.ft-notes-group-rename { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px; align-items: center; }
+.ft-notes-group-rename .ui-icon-button { width: 32px; min-height: 32px; padding: 0; }
+.ft-notes-group-rename .ui-glyph { font-size: 14px; }
+.ft-notes-editor-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.ft-notes-editor-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.ft-notes-segmented { display: inline-flex; }
+.ft-notes-segmented .ui-button { min-width: 60px; }
+.ft-notes-segmented .ui-button:first-child { border-radius: 6px 0 0 6px; }
+.ft-notes-segmented .ui-button:last-child { border-radius: 0 6px 6px 0; margin-left: -1px; }
+.ft-notes-segmented .ui-button[aria-pressed="true"] {
+  position: relative; z-index: 1;
+  background: var(--selected); border-color: var(--accent); color: var(--accent); font-weight: 600;
+}
+.ft-notes-save-btn, .ft-notes-action-btn { gap: 6px; }
+.ft-notes-save-btn .ui-glyph, .ft-notes-action-btn .ui-glyph { font-size: 14px; }
+.ft-notes-dialog-editor .ui-textarea, .ft-notes-preview {
+  flex: 1; min-height: 0; padding: 10px 12px; border-radius: 6px;
+}
+.ft-notes-dialog-editor .ui-textarea {
+  width: 100%; resize: none; background: var(--card); color: var(--text);
+  border: 1px solid var(--line); font: inherit; line-height: 1.6;
+}
+.ft-notes-preview { overflow: auto; background: var(--card); border: 1px solid var(--line); }
+.ft-notes-delete .ui-flyout-content { width: min(240px, calc(100vw - 80px)); right: 0; left: auto; }
+.ft-notes-delete p { margin: 0 0 12px; line-height: 1.6; overflow-wrap: anywhere; }
+.ft-notes-delete .ui-flyout-content > .ui-button { display: flex; margin-left: auto; }
+.ft-notes-dialog .ui-modal-footer { justify-content: flex-end; }
+.ft-notes-dialog .ui-modal-footer > button { min-width: 88px; }
+
+@container (width < 840px) {
+  .ui-button.ft-notes-copy-all, .ft-notes-export > .ui-button { padding: 0 6px; gap: 4px; font-size: 12px; }
+}
+@media (max-width: 550px) {
+  .ft-notes-dialog-columns { grid-template-columns: minmax(0, 1fr); gap: 12px; }
+  .ft-notes-dialog-groups { height: auto; }
+  .ft-notes-dialog-list { max-height: 108px; }
+}

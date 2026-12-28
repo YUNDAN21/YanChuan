@@ -44,6 +44,34 @@ def audio(*parts):
     )
 
 
+def test_long_tail_and_reset_failure():
+    for amplitude in (0, 0.1):
+        speech = Speech()
+        speech.frame_samples = 16000
+        s = ModelSegmenter(speech, Endpoints([]))
+        assert not s.feed(audio((0.8, amplitude)), 0)
+        window = s.flush(0.8)
+        assert (window.end if window else None) == (0.8 if amplitude else None)
+        assert s.flush(0.8) is None
+
+    class Broken(Speech):
+        def reset(self):
+            super().reset()
+            raise ASRError("reset_failed", "重置失败")
+
+    class Failure(Endpoints):
+        def probability(self, pcm):
+            raise ASRError("endpoint_failed", "端点失败")
+
+    broken = Broken()
+    segmenter = ModelSegmenter(broken, Failure([]))
+    stream = Recognizer(Engine()).create_stream(segmenter=segmenter)
+    with pytest.raises(ASRError, match="端点失败"):
+        list(stream.feed(audio((1, 0.1), (1, 0)), emit_partial=False))
+    assert broken.resets == 1
+    assert stream.closed and stream.buffered_seconds == segmenter.buffered_seconds == 0
+
+
 def run(pcm, answers, *, packet=1600, options=None, partial=True):
     speech, endpoints = Speech(), Endpoints(answers)
     segmenter = ModelSegmenter(speech, endpoints, options)

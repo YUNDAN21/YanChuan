@@ -73,7 +73,7 @@ public sealed partial class MainWindow
         try
         {
             var usage = WireJson.Read<ChatContextUsage>(await Model.Backend.CallAsync("chat.usage",
-                new { question = ChatInput.Text }));
+                meeting.Length > 0 ? new { question = ChatInput.Text, meeting_id = meeting } : (object)new { question = ChatInput.Text }));
             if (closed || closing || revision != contextRevision || (usage.MeetingId ?? "") != Model.MeetingId
                 || meeting != Model.MeetingId) return;
             ChatContextRing.Value = usage.Percent;
@@ -98,7 +98,8 @@ public sealed partial class MainWindow
         }
     }
     private async void CancelChat(object sender, RoutedEventArgs args) => await Run(async () =>
-        await Model.Backend.CallAsync("chat.cancel"));
+        await Model.Backend.CallAsync("chat.cancel", new { meeting_id = Model.MeetingId,
+            request_id = Model.ChatMessages.LastOrDefault(m => m.Status == "pending")?.RequestId ?? Model.ChatContext.RequestId }));
     private async void RetryChat(object sender, RoutedEventArgs args) =>
         await Run(() => Model.RetryChatAsync((string)((Button)sender).Tag));
     private void OpenChatOptions(object sender, RoutedEventArgs args) =>

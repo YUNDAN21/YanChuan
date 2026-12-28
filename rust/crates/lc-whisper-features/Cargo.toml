@@ -1,0 +1,16 @@
+[package]
+name = "lc-whisper-features"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+lc-asr-core.workspace = true
+lc-asr-dsp.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

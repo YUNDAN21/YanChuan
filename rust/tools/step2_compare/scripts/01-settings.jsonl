@@ -1,0 +1,58 @@
+{"id":"hello","method":"hello"}
+{"id":"configuration","method":"configuration.get"}
+{"id":"appearance-dark","method":"appearance.set","params":{"mode":"dark"}}
+{"$wait":"appearance"}
+{"id":"close-to-tray","method":"window.configure","params":{"close_to_tray":true}}
+{"$wait":"configuration"}
+{"id":"captions-disable","method":"captions.configure","params":{"enabled":false,"display_mode":"bilingual","target_language":"ja","api_profile_id":null}}
+{"$wait":"configuration"}
+{"id":"captions-watch-on","method":"captions.watch","params":{"enabled":true}}
+{"id":"captions-watch-off","method":"captions.watch","params":{"enabled":false}}
+{"id":"chat-configure","method":"chat.configure","params":{"api_profile_id":null,"context_tokens":8192,"model":"  测试模型  ","reasoning_effort":"low"}}
+{"id":"schedule","method":"schedule.set","params":{"minutes":9,"automatic":false}}
+{"id":"initial-model-inventory","method":"models.list"}
+{"id":"model-controls","method":"models.configure","params":{"selected_model":"qwen-1.7b","source":"huggingface","device":"cpu"}}
+{"$wait":"models.configured"}
+{"id":"updated-model-inventory","method":"models.list"}
+{"id":"save-profiles","method":"profiles.save","params":{"profiles":[{"id":"one","name":"离线示例","base_url":"http://127.0.0.1:1/v1","model":"fixture-one","api_key":"fixture-one"},{"id":"two","name":"第二配置","base_url":"http://127.0.0.1:1/v1","model":"fixture-two","api_key":"fixture-two","protocol":"responses"}],"selected_id":"one"}}
+{"id":"select-profile","method":"profiles.select","params":{"id":"two"}}
+{"id":"missing-profile","method":"profiles.select","params":{"id":"absent"}}
+{"id":"empty-profile-library","method":"profiles.save","params":{"profiles":[],"selected_id":"two"}}
+{"id":"profile-readback","method":"configuration.get"}
+{"id":"invalid-catalog-url","method":"profiles.models","params":{"base_url":"not-a-url"}}
+{"id":"duplicate-profile","method":"profiles.save","params":{"profiles":[{"id":"http","name":"HTTP 服务","base_url":"http://127.0.0.1:1/v1","model":"fixture","api_key":"fixture-configured-key","protocol":"responses"},{"id":"http","name":"HTTP 服务","base_url":"http://127.0.0.1:1/v1","model":"fixture","api_key":"fixture-configured-key","protocol":"responses"}],"selected_id":"http"}}
+{"id":"absent-selected-profile","method":"profiles.save","params":{"profiles":[{"id":"http","name":"HTTP 服务","base_url":"http://127.0.0.1:1/v1","model":"fixture","api_key":"fixture-configured-key","protocol":"responses"}],"selected_id":"absent"}}
+{"id":"blank-profile-name","method":"profiles.save","params":{"profiles":[{"id":"http","name":" ","base_url":"http://127.0.0.1:1/v1","model":"fixture","api_key":"fixture-configured-key","protocol":"responses"}],"selected_id":"http"}}
+{"id":"invalid-profile-url","method":"profiles.save","params":{"profiles":[{"id":"http","name":"HTTP 服务","base_url":"http://","model":"fixture","api_key":"fixture-configured-key","protocol":"responses"}],"selected_id":"http"}}
+{"id":"invalid-profile-protocol","method":"profiles.save","params":{"profiles":[{"id":"http","name":"HTTP 服务","base_url":"http://127.0.0.1:1/v1","model":"fixture","api_key":"fixture-configured-key","protocol":"unknown"}],"selected_id":"http"}}
+{"id":"invalid-profile-connection","method":"profiles.save","params":{"profiles":[{"id":"http","name":"HTTP 服务","base_url":"http://127.0.0.1:1/v1","model":"fixture","api_key":"fixture-configured-key","protocol":"responses","connection":"unknown"}],"selected_id":"http"}}
+{"id":"empty-selected-key","method":"profiles.save","params":{"profiles":[{"id":"draft","name":"未配置草稿","base_url":"http://127.0.0.1:1/v1","model":"fixture","api_key":"","protocol":"responses"}],"selected_id":"draft"}}
+{"id":"invalid-agent-model","method":"profiles.save","params":{"profiles":[{"id":"codex","name":"本地 Codex","base_url":null,"model":"-invalid","api_key":"","protocol":null,"connection":"codex","executable":""}],"selected_id":"codex"}}
+{"id":"mixed-profiles","method":"profiles.save","params":{"profiles":[{"id":"http","name":"HTTP 服务","base_url":"http://127.0.0.1:1/v1","model":"fixture","api_key":"fixture-configured-key","protocol":"responses"},{"id":"codex","name":"本地 Codex","base_url":"","model":"codex-model","api_key":"","protocol":"","connection":"codex","executable":""},{"id":"agy","name":"本地 AGY","model":"agy-model","connection":"agy","executable":""},{"id":"draft","name":"未配置草稿","base_url":"http://127.0.0.1:1/v1","model":"fixture","api_key":"","protocol":"responses"},{"id":"marker","name":"未选择的草稿","base_url":"http://127.0.0.1:1/v1","model":"fixture","api_key":"HTTP"}],"selected_id":"codex"}}
+{"id":"captions-agent","method":"captions.configure","params":{"api_profile_id":"codex"}}
+{"id":"captions-missing-profile","method":"captions.configure","params":{"api_profile_id":"absent"}}
+{"id":"captions-incomplete-http","method":"captions.configure","params":{"api_profile_id":"draft"}}
+{"id":"captions-http","method":"captions.configure","params":{"api_profile_id":"http","enabled":true,"display_mode":"translated","target_language":"en"}}
+{"id":"select-translation-http","method":"profiles.select","params":{"id":"http"}}
+{"id":"captions-selected-profile","method":"captions.configure","params":{"api_profile_id":null}}
+{"id":"static-status-with-short-draft-key","method":"profiles.select","params":{"id":"codex"}}
+{"$wait":"translation.status"}
+{"id":"read-static-translation-status","method":"snapshot"}
+{"id":"templates-empty","method":"templates.save","params":{"templates":[],"selected_id":"custom"}}
+{"id":"templates-duplicate","method":"templates.save","params":{"templates":[{"id":"custom","name":"中文模板","prompt":"用中文总结，并列出行动项。"},{"id":"custom","name":"中文模板","prompt":"用中文总结，并列出行动项。"}],"selected_id":"custom"}}
+{"id":"templates-missing","method":"templates.save","params":{"templates":[{"id":"custom","name":"中文模板","prompt":"用中文总结，并列出行动项。"}],"selected_id":"absent"}}
+{"id":"templates-empty-prompt","method":"templates.save","params":{"templates":[{"id":"custom","name":"中文模板","prompt":" "}],"selected_id":"custom"}}
+{"id":"templates-custom","method":"templates.save","params":{"templates":[{"id":"custom","name":"中文模板","prompt":"用中文总结，并列出行动项。"}],"selected_id":"custom"}}
+{"id":"models-bad-device","method":"models.configure","params":{"selected_model":"qwen-0.6b","device":"gpu"}}
+{"id":"models-bad-source","method":"models.configure","params":{"selected_model":"qwen-0.6b","source":"other"}}
+{"id":"models-bad-directory","method":"models.configure","params":{"selected_model":"qwen-0.6b","directory":"relative"}}
+{"id":"models-bad-file","method":"models.configure","params":{"selected_model":"qwen-0.6b","model_file":"relative"}}
+{"$send":{"id":"models-location","method":"models.configure","params":{"selected_model":"qwen-0.6b","directory":{"$ref":"fixture_directory"}}}}
+{"id":"models-cancel-idle","method":"models.cancel","params":{}}
+{"$send":{"id":"save-null-agent","method":"profiles.save","params":{"profiles":[{"id":"codex","name":"本地 Codex","base_url":null,"api_key":null,"protocol":null,"connection":"codex"},{"id":"agy","name":"本地 AGY","model":null,"executable":null,"connection":"agy"}],"selected_id":"codex"}},"$expect":{"result":true}}
+{"$wait":"configuration"}
+{"id":"null-agent-readback","method":"configuration.get"}
+{"$send":{"id":"select-null-draft","method":"profiles.select","params":{"id":"agy"}},"$expect":{"error":{"code":"request_failed","message":"本地 Agent 路径或模型无效"}}}
+{"id":"templates","method":"templates.defaults"}
+{"id":"subtitle-width","method":"subtitle.split","params":{"text":"第一句。第二句。","width":44.0,"glyph_widths":{"。":6}}}
+{"id":"snapshot","method":"snapshot"}

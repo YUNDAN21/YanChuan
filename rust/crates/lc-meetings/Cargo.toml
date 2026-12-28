@@ -1,0 +1,30 @@
+[package]
+name = "lc-meetings"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[features]
+test-fixtures = []
+
+[[bin]]
+name = "lc-fake-agent"
+path = "tests/fixtures/fake_agent/main.rs"
+required-features = ["test-fixtures"]
+test = false
+bench = false
+
+[lints]
+workspace = true
+
+[dependencies]
+lc-pycompat.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+parking_lot.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+windows-sys.workspace = true

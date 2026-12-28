@@ -1,0 +1,5 @@
+{"$empty":true}
+{"id":"hello-empty","method":"hello","params":{}}
+{"$send":{"id":"missing-meeting","method":"meetings.open","params":{"directory":{"$ref":"missing"}}},"$expect":{"error":{"code":"request_failed","message":"会议记录不存在"}}}
+{"$catalog":true}
+{"$eof":{"id":"inventory-before-eof","method":"models.list"}}

@@ -30,8 +30,8 @@ class NativeQwenOptions:
             raise ASRError("invalid_options", "不支持的模型精度。")
         if (
             type(self.threads) is not int
-            or self.threads < 1
+            or not 1 <= self.threads <= 2**31 - 1
             or type(self.max_new_tokens) is not int
             or not 1 <= self.max_new_tokens <= 4096
         ):
-            raise ASRError("invalid_options", "线程数须为正整数，生成上限须为 1–4096。")
+            raise ASRError("invalid_options", "线程数须为 1–2147483647 的整数，生成上限须为 1–4096。")

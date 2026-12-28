@@ -35,6 +35,8 @@ class SummaryWorker:
         self._lock = threading.RLock()
         self._wake = threading.Event()
         self._closing = False
+        self._abandoned = False
+        self._commit = threading.Lock()
         self._requested = 0
         self._inflight = 0
         self.busy = False
@@ -69,6 +71,8 @@ class SummaryWorker:
 
     def request(self):
         with self._lock:
+            if self._closing:
+                return False
             target = self.store.last_entry
             if target <= self.store.metadata["summary_cursor"]:
                 return False
@@ -88,9 +92,15 @@ class SummaryWorker:
 
     def close(self, *, drain=True):
         with self._lock:
+            if drain:
+                self.request()
             self._closing = True
-        if drain:
-            self.request()
+        self._wake.set()
+
+    def abandon(self):
+        with self._commit, self._lock:
+            self._abandoned = self._closing = True
+            self._requested = 0
         self._wake.set()
 
     def wait(self, timeout=None):
@@ -116,13 +126,18 @@ class SummaryWorker:
                 self._notify("busy", True)
                 try:
                     while batch := self.store.pending_batch(target, self.max_chars):
+                        if self._abandoned:
+                            return
                         previous = self.store.last_summary()
                         text = client.summarize(
                             self.store.metadata["title"],
                             batch,
                             previous.text if previous else "",
                         )
-                        summary = self.store.save_summary(batch, text, client.model)
+                        with self._commit:
+                            if self._abandoned:
+                                return
+                            summary = self.store.save_summary(batch, text, client.model)
                         self.last_error = ""
                         self._notify("summary", summary)
                         self._notify("export", self.store.export_error)
@@ -132,7 +147,10 @@ class SummaryWorker:
                         getattr(getattr(client, "settings", None), "api_key", "\0"),
                         "[redacted]",
                     )
-                    self.store.record_summary_error(self.last_error)
+                    with self._commit:
+                        if self._abandoned:
+                            return
+                        self.store.record_summary_error(self.last_error)
                     self._notify("error", self.last_error)
                 finally:
                     self.busy = False

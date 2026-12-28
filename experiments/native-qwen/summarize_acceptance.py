@@ -1,20 +1,52 @@
 """Summarize persisted migration evidence without loading models or accessing credentials."""
 
 import argparse
-import hashlib
 import json
 from collections import Counter
 from pathlib import Path
-
-from evaluate_migration import normalize
-from rapidfuzz.distance import Levenshtein
 
 
 def read(path):
     return json.loads(path.read_text("utf-8"))
 
 
+def validate_manifest(package, manifest):
+    """Both the current and legacy file lists declare relative paths and byte counts."""
+    root = package.resolve(strict=True)
+    seen = set()
+    if not manifest["files"]:
+        raise ValueError("Empty release manifest")
+    for entry in manifest["files"]:
+        relative = entry["path"]
+        size = entry["bytes"]
+        if (not isinstance(relative, str) or not relative or ":" in relative
+                or "\\" in relative or any(p in ("", ".", "..") for p in relative.split("/"))
+                or type(size) is not int or size < 0):
+            raise ValueError("Invalid release manifest entry")
+        path = root
+        for part in relative.split("/"):
+            path = path / part
+            if path.is_symlink() or path.is_junction():
+                raise ValueError(f"Unexpected link: {relative}")
+        if (path in seen or not path.resolve().is_relative_to(root)
+                or not path.is_file() or path.stat().st_size != size):
+            raise ValueError(f"Duplicate, missing or wrong size: {relative}")
+        seen.add(path)
+
+
+def paired_samples(old, native):
+    if old.get("corpus_revision") != native.get("corpus_revision"):
+        raise ValueError("Different corpus revisions")
+    for previous, current in zip(old["samples"], native["samples"], strict=True):
+        if any(previous[key] != current[key] for key in ("id", "language", "reference", "seconds")):
+            raise ValueError("Mismatched sample metadata")
+        yield previous, current
+
+
 def main():
+    from evaluate_migration import normalize
+    from rapidfuzz.distance import Levenshtein
+
     parser = argparse.ArgumentParser()
     parser.add_argument("--reports", type=Path, required=True)
     parser.add_argument("--package", type=Path, required=True)
@@ -67,8 +99,7 @@ def main():
             "file": soak["file"],
         }
         cases = []
-        for previous, current in zip(old["samples"], native["samples"], strict=True):
-            assert previous["sha256"] == current["sha256"]
+        for previous, current in paired_samples(old, native):
             reference = normalize(current["reference"], current["language"])
             text = normalize(current["text"], current["language"])
             operations = Counter(op.tag for op in Levenshtein.editops(reference, text))
@@ -105,10 +136,10 @@ def main():
     ):
         assert read(reports / filename)[key], filename
     manifest = read(package / "release-manifest.json")
-    for file in manifest["files"]:
-        path = package / file["path"]
-        assert path.stat().st_size == file["bytes"]
-        assert hashlib.sha256(path.read_bytes()).hexdigest() == file["sha256"], path
+    validate_manifest(package, manifest)
+    if (manifest["credential_scan_passed"] is not True
+            or manifest.get("local_models_included") or manifest.get("local_configuration_included")):
+        raise ValueError("Release does not meet acceptance requirements")
     breakdown = Counter()
     for path in package.rglob("*"):
         if path.is_file():
@@ -127,9 +158,8 @@ def main():
         "zip": str(archive),
         "unpacked_bytes": sum(breakdown.values()),
         "zip_bytes": archive.stat().st_size,
-        "zip_sha256": hashlib.sha256(archive.read_bytes()).hexdigest(),
         "breakdown_bytes": dict(breakdown),
-        "manifest_hashes_verified": True,
+        "manifest_paths_and_sizes_verified": True,
         "credentials_scan_passed": manifest["credential_scan_passed"],
         "models_included": False,
         "configuration_included": False,

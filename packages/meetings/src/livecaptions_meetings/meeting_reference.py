@@ -86,7 +86,9 @@ class MeetingReference:
             text = chunk.text
             if index + 1 < len(self.chunks) and self.chunks[index + 1].entry_id == chunk.entry_id:
                 text += self.chunks[index + 1].text[:80]
-            if any(term in normalized(text) for term in terms):
+            boundary = len(normalized(chunk.text))
+            joined = normalized(text)
+            if any(0 <= joined.find(term) < boundary for term in terms):
                 matches.append(chunk)
         return {
             "items": [

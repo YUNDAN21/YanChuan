@@ -35,7 +35,7 @@ def verified_payload(package, secrets):
     return marker, audited
 
 
-def payload_include(package, output, marker, audited):
+def payload_include(package, output, marker, audited, *, checked_uninstall=False):
     version = marker["version"]
     if not re.fullmatch(r"\d+\.\d+\.\d+", version):
         raise ValueError("Expected a three-part numeric release version")
@@ -59,9 +59,27 @@ def payload_include(package, output, marker, audited):
         lines.append(f'  File "{nsis_string(package / relative)}"')
         directories.update(parent for parent in relative.parents if parent != Path("."))
     lines.extend(["!macroend", "!macro UninstallPayload"])
-    for item in audited["files"]:
+    files = audited["files"]
+    if checked_uninstall:
+        # Preserve the marker until every other file is gone so un.onInit can retry.
+        files = sorted(files, key=lambda item: item["path"] == "yanchuan.runtime.json")
+    for item in files:
         relative = nsis_string(str(Path(item["path"])))
-        lines.append(f'  Delete "$INSTDIR\\{relative}"')
+        if not checked_uninstall:
+            lines.append(f'  Delete "$INSTDIR\\{relative}"')
+            continue
+        # A retry may already have removed some files on the previous attempt.
+        lines.extend([
+            f'  ${{If}} ${{FileExists}} "$INSTDIR\\{relative}"',
+            '    ClearErrors',
+            f'    Delete "$INSTDIR\\{relative}"',
+            '    ${If} ${Errors}',
+            '      MessageBox MB_OK|MB_ICONSTOP "部分文件仍被占用或无法删除，请退出言川后重试卸载。" /SD IDOK',
+            '      SetErrorLevel 3',
+            '      Abort',
+            '    ${EndIf}',
+            '  ${EndIf}',
+        ])
     for directory in sorted(directories, key=lambda p: (-len(p.parts), str(p))):
         lines.append(f'  RMDir "$INSTDIR\\{nsis_string(directory)}"')
     lines.append("!macroend")

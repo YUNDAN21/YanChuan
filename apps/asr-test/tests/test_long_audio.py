@@ -261,7 +261,13 @@ def test_file_job_queue_is_bounded_and_live_capacity_is_available(tmp_path):
         with pytest.raises(ASRError) as exc:
             jobs.submit(io.BytesIO(source), "three.wav")
         assert exc.value.code == "server_busy"
-        jobs.find(second["id"]).cancel.set()
+        queued = jobs.find(second["id"])
+        assert jobs.cancel(queued.id)["state"] == "cancelled"
+        assert jobs.cancel(queued.id)["state"] == "cancelled"
+        assert queued.done.is_set() and not queued.path.exists()
+        third = jobs.submit(io.BytesIO(source), "three.wav")
+        assert third["state"] == "queued"
+        jobs.cancel(third["id"])
         release.set()
         assert jobs.find(first["id"]).done.wait(5)
         assert jobs.find(second["id"]).done.wait(5)
@@ -269,3 +275,22 @@ def test_file_job_queue_is_bounded_and_live_capacity_is_available(tmp_path):
         release.set()
         jobs.close()
     assert list((tmp_path / "uploads").iterdir()) == []
+
+
+def test_archive_incremental_recovery_and_linear_writes(tmp_path):
+    archive = AudioArchive(tmp_path / "journal", chunk_seconds=1)
+    archive.append(np.zeros(81000, dtype=np.float32))
+    journal = archive.directory / "manifest.jsonl"
+    sizes = []
+    for i in range(10000):
+        archive.section({"id": i, "start_seconds": 0, "end_seconds": 0, "text": "测试"})
+        if i + 1 in (100, 1000, 10000):
+            sizes.append(journal.stat().st_size)
+    assert sizes[1] <= 11 * sizes[0] and sizes[2] <= 11 * sizes[1]
+    with journal.open("ab") as stream:
+        stream.write(b'{"frames":')
+    recovered = archive.read_manifest(archive.directory)
+    assert recovered["source_parts"] == archive.parts
+    assert recovered["semantic_sections"] == archive.sections
+    archive.finish()
+    assert archive.read_manifest(archive.directory) == {**recovered, "closed": True}

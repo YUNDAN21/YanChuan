@@ -1,5 +1,6 @@
 using System.Text;
-using System.Text.RegularExpressions;
+using Markdig.Syntax;
+using Markdig.Syntax.Inlines;
 using Markdig;
 
 namespace LiveCaptions.Desktop.Rendering;
@@ -18,41 +19,21 @@ public static class MarkdownDocument
     public static string NormalizeMathDelimiters(string text)
     {
         var result = new StringBuilder(text.Length);
-        char fence = '\0'; int fenceLength = 0;
+        // Markdig supplies source spans for indented blocks, nested fences and exact inline runs.
+        var code = Markdown.Parse(text, Pipeline).Descendants()
+            .Where(node => node is CodeBlock or CodeInline)
+            .Select(node => node.Span).OrderBy(span => span.Start).ToArray();
+        var next = 0;
         for (var index = 0; index < text.Length;)
         {
-            if (index == 0 || text[index - 1] == '\n')
+            while (next < code.Length && code[next].End < index) next++;
+            var boundary = next < code.Length ? code[next].Start : text.Length;
+            if (index >= boundary)
             {
-                var end = text.IndexOf('\n', index);
-                if (end < 0) end = text.Length;
-                var line = text[index..end];
-                var match = Regex.Match(line, @"^ {0,3}(`{3,}|~{3,})(.*)$");
-                if (match.Success)
-                {
-                    var run = match.Groups[1].Value;
-                    if (fence == '\0') { fence = run[0]; fenceLength = run.Length; }
-                    else if (run[0] == fence && run.Length >= fenceLength && string.IsNullOrWhiteSpace(match.Groups[2].Value))
-                        fence = '\0';
-                    result.Append(line); index = end;
-                    if (index < text.Length) result.Append(text[index++]);
-                    continue;
-                }
-                if (fence != '\0')
-                {
-                    result.Append(line); index = end;
-                    if (index < text.Length) result.Append(text[index++]);
-                    continue;
-                }
-            }
-            if (text[index] == '`')
-            {
-                var start = index;
-                while (index < text.Length && text[index] == '`') index++;
-                var marker = text[start..index];
-                var close = text.IndexOf(marker, index, StringComparison.Ordinal);
-                if (close >= 0)
-                { result.Append(text[start..(close + marker.Length)]); index = close + marker.Length; continue; }
-                result.Append(marker); continue;
+                var end = Math.Min(text.Length, code[next++].End + 1);
+                result.Append(text, index, end - index);
+                index = end;
+                continue;
             }
             if (text[index] == '\\' && index + 1 < text.Length)
             {
@@ -63,7 +44,7 @@ public static class MarkdownDocument
                     bool display = text[index + 1] == '[';
                     var ending = display ? @"\]" : @"\)";
                     int close = text.IndexOf(ending, index + 2, StringComparison.Ordinal);
-                    if (close >= 0)
+                    if (close >= 0 && close < boundary)
                     {
                         var content = text[(index + 2)..close].Trim();
                         result.Append(display ? "\n$$\n" : "$").Append(content).Append(display ? "\n$$\n" : "$");

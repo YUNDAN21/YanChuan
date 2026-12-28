@@ -1,0 +1,31 @@
+{
+  "python": "3.12.14",
+  "sources": [
+    "rust/tools/step3_golden/generate.py:20 (outputs)",
+    "rust/tools/step3_golden/generate.py:38 (main)"
+  ],
+  "parameters": {
+    "first": "generate.py",
+    "second": "generate.py --check"
+  },
+  "runs": 2,
+  "comparison": "byte_for_byte",
+  "all_identical": true,
+  "files": {
+    "rust/crates/lc-meetings/src/unicode_data.rs": 325039,
+    "rust/crates/lc-meetings/tests/fixtures/step3/answer_preview.json": 3023,
+    "rust/crates/lc-meetings/tests/fixtures/step3/chat_prompts.json": 8784,
+    "rust/crates/lc-meetings/tests/fixtures/step3/codepoint_budgets.json": 87272,
+    "rust/crates/lc-meetings/tests/fixtures/step3/compression.json": 42162,
+    "rust/crates/lc-meetings/tests/fixtures/step3/http_requests.json": 119348,
+    "rust/crates/lc-meetings/tests/fixtures/step3/local_agent.json": 63430,
+    "rust/crates/lc-meetings/tests/fixtures/step3/meeting_agent.json": 32688,
+    "rust/crates/lc-meetings/tests/fixtures/step3/reference.json": 21910,
+    "rust/crates/lc-meetings/tests/fixtures/step3/summary_prompts.json": 119493,
+    "rust/crates/lc-meetings/tests/fixtures/step3/unicode_nonprintable.txt": 7828,
+    "rust/crates/lc-meetings/tests/fixtures/step3/unicode_scalars.txt": 102254,
+    "rust/crates/lc-meetings/tests/fixtures/step3/unicode_sequences.txt": 38081,
+    "rust/crates/lc-service/tests/fixtures/step3/note_titles.json": 1657,
+    "rust/crates/lc-service/tests/fixtures/step3/translation.json": 17090
+  }
+}

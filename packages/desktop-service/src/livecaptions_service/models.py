@@ -6,7 +6,9 @@ import queue
 import threading
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
+from uuid import uuid4
 
+from ._files import ModelConflict, write_settings
 from .endpoint_assets import (
     ENDPOINT_CATALOG,
     ModelAsset,
@@ -70,9 +72,7 @@ class ModelSettings:
 
     def save(self, path):
         path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = path.with_suffix(".tmp")
-        temporary.write_text(json.dumps(asdict(self), ensure_ascii=False, indent=2), "utf-8")
-        temporary.replace(path)
+        write_settings(path, json.dumps(asdict(self), ensure_ascii=False, indent=2))
 
 
 def local_asset(asset, storage):
@@ -119,6 +119,8 @@ def _download_process(
             destination = model_file if model_file and identifier == selected_model else storage
             downloader(asset, destination, source, progress)
         output.put({"state": "completed", "message": "所选识别模型和分段模型已就绪"})
+    except ModelConflict as exc:
+        output.put({"state": "failed", "message": str(exc)})
     except Exception:  # noqa: BLE001 - do not transmit SDK credentials or raw HTTP errors
         output.put({"state": "failed", "message": "模型下载失败，请检查网络或切换下载源后重试"})
 
@@ -144,6 +146,7 @@ class ModelManager:
         self._lock = threading.RLock()
         self._process = None
         self._thread = None
+        self._generation = uuid4().int >> 80
         self.state = {"state": "idle", "message": ""}
 
     @property
@@ -191,6 +194,12 @@ class ModelManager:
             if settings.source not in self.sources:
                 raise ValueError("请选择可用的模型下载源")
             settings.save(self.path)
+            if (settings.directory, settings.selected_model, settings.model_file) != (
+                self.settings.directory,
+                self.settings.selected_model,
+                self.settings.model_file,
+            ):
+                self.state = {"state": "idle", "message": ""}
             self.settings = settings
 
     def start(self):
@@ -215,7 +224,8 @@ class ModelManager:
                 daemon=True,
             )
             self._process = process
-            self.state = {"state": "downloading", "message": "正在准备下载"}
+            self._generation += 1
+            self.state = self._identified({"state": "downloading", "message": "正在准备下载"})
             try:
                 process.start()
                 self._thread = threading.Thread(
@@ -229,10 +239,15 @@ class ModelManager:
                     process.terminate()
                     process.join(timeout=2)
                 output.close()
-                self.state = {"state": "failed", "message": "下载进程未能启动，可重试"}
+                self.state = self._identified(
+                    {"state": "failed", "message": "下载进程未能启动，可重试"}
+                )
                 self.on_update(dict(self.state))
                 raise
             return dict(self.state)
+
+    def _identified(self, value):
+        return {**value, "target": "recognition", "generation": self._generation}
 
     def _observe(self, process, output):
         terminal = False
@@ -247,14 +262,16 @@ class ModelManager:
                 with self._lock:
                     if self._process is not process:
                         return
-                    self.state = value
-                    self.on_update(dict(value))
+                    self.state = self._identified(value)
+                    self.on_update(dict(self.state))
                 if value["state"] in {"completed", "failed"}:
                     terminal = True
                     break
             with self._lock:
                 if not terminal and self._process is process:
-                    self.state = {"state": "failed", "message": "下载进程已结束，可重试"}
+                    self.state = self._identified(
+                        {"state": "failed", "message": "下载进程已结束，可重试"}
+                    )
                     self.on_update(dict(self.state))
         finally:
             process.join(timeout=2)
@@ -263,12 +280,21 @@ class ModelManager:
                 process.join(timeout=2)
             output.close()
 
-    def cancel(self):
+    def cancel(self, target=None, generation=None):
         with self._lock:
+            if (target is not None or generation is not None) and (
+                target != "recognition"
+                or type(generation) is not int
+                or generation != self._generation
+                or not self.busy
+            ):
+                raise RuntimeError("下载任务已变更或已结束")
             if not self.busy:
                 return
             process, self._process = self._process, None
-            self.state = {"state": "cancelled", "message": "下载已取消；重试会复用已下载的缓存"}
+            self.state = self._identified(
+                {"state": "cancelled", "message": "下载已取消；重试会复用已下载的缓存"}
+            )
             self.on_update(dict(self.state))
         if process and process.is_alive():
             process.terminate()

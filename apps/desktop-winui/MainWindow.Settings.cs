@@ -66,6 +66,16 @@ public sealed partial class MainWindow
         var wasUpdating = updating;
         updating = true;
         TrayToggle.IsOn = Model.Configuration.CloseToTray;
+        RecordingRetentionPicker.SelectedItem = RecordingRetentionPicker.Items.OfType<ComboBoxItem>()
+            .FirstOrDefault(item => (string)item.Tag == Model.Configuration.RecordingRetention);
+        RecordingRetentionCount.Value = Model.Configuration.RecordingRetentionCount;
+        RecordingRetentionCount.Visibility = Model.Configuration.RecordingRetention == "recent"
+            ? Visibility.Visible : Visibility.Collapsed;
+        RecordingDescription.Text = $"仅会议实时录音；单声道 16 kHz、16-bit WAV，每小时约 {Model.Configuration.RecordingBytesPerHour / 1000000.0:F1} MB。\n"
+            + $"存放位置：{Model.Configuration.RecordingDirectory} 下各会议目录。清理只删除录音，会议内容保留。\n"
+            + "保存方式从新会议生效；改为不保存时，当前录音仍会保留。";
+        SaveRecordingButton.IsEnabled = RecordingRetentionPicker.IsEnabled = RecordingRetentionCount.IsEnabled
+            = Model.Connected && !savingRecording;
         updating = wasUpdating;
         var profiles = Model.Configuration.ApiProfiles;
         var profile = profiles.FirstOrDefault(p => p.Id == Model.Configuration.SelectedApiProfile);
@@ -107,6 +117,38 @@ public sealed partial class MainWindow
     }
 
     private async void RefreshDevices(object sender, RoutedEventArgs args) => await Run(Model.RefreshDevicesAsync);
+
+    private bool savingRecording;
+    private void RecordingRetentionChanged(object sender, SelectionChangedEventArgs args)
+    {
+        if (RecordingRetentionCount is not null)
+            RecordingRetentionCount.Visibility = (RecordingRetentionPicker.SelectedItem as ComboBoxItem)?.Tag as string == "recent"
+                ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private async void SaveRecordingRetention(object sender, RoutedEventArgs args)
+    {
+        if (savingRecording || !Model.Connected) return;
+        if (!double.IsFinite(RecordingRetentionCount.Value) || RecordingRetentionCount.Value % 1 != 0
+            || RecordingRetentionCount.Value < 1 || RecordingRetentionCount.Value > 999)
+        { Model.ShowError(new ArgumentException("录音保留数量须为 1–999 的整数")); return; }
+        var mode = Tag(RecordingRetentionPicker);
+        var count = (int)RecordingRetentionCount.Value;
+        savingRecording = true;
+        SaveRecordingButton.IsEnabled = RecordingRetentionPicker.IsEnabled = RecordingRetentionCount.IsEnabled = false;
+        try
+        {
+            await Run(async () => await Model.ConfigureRecordingRetentionAsync(mode, count, async preview =>
+            {
+                var dialog = new ContentDialog { XamlRoot = Root.XamlRoot, Title = "删除较早的原始录音？",
+                    Content = $"将删除 {preview.DeletionCount} 个较早的录音，共 {preview.TotalBytes / 1000000.0:F2} MB，删除后不可恢复。会议原文、总结、问答和笔记保留。",
+                    PrimaryButtonText = "删除录音并保存", CloseButtonText = "取消",
+                    DefaultButton = ContentDialogButton.Close, RequestedTheme = Root.ActualTheme };
+                return await dialog.ShowAsync() == ContentDialogResult.Primary;
+            }));
+        }
+        finally { savingRecording = false; RefreshSettings(); }
+    }
 
     private void PopulateDevicePickers()
     {

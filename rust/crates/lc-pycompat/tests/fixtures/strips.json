@@ -1,0 +1,62 @@
+[
+  [
+    "",
+    "",
+    "",
+    ""
+  ],
+  [
+    " \u001c\u001d\u001e\u001f\u00a0\u2003\u2028\u2029\u3000",
+    "",
+    "",
+    ""
+  ],
+  [
+    "\u200b\u4e2d\u200b",
+    "\u200b\u4e2d\u200b",
+    "\u200b\u4e2d\u200b",
+    "\u200b\u4e2d\u200b"
+  ],
+  [
+    "\ufeff\u5e26 BOM\ufeff",
+    "\ufeff\u5e26 BOM\ufeff",
+    "\ufeff\u5e26 BOM\ufeff",
+    "\ufeff\u5e26 BOM\ufeff"
+  ],
+  [
+    "\u00a0\t\u4e2d\u6587\u2003\u3000",
+    "\u4e2d\u6587",
+    "\u4e2d\u6587\u2003\u3000",
+    "\u00a0\t\u4e2d\u6587"
+  ],
+  [
+    " \u0085a \u0085b \u0085",
+    "a \u0085b",
+    "a \u0085b \u0085",
+    " \u0085a \u0085b"
+  ],
+  [
+    "\u2007\u202fa\u0301\u205f",
+    "a\u0301",
+    "a\u0301\u205f",
+    "\u2007\u202fa\u0301"
+  ],
+  [
+    "\ud83d\udc4b\u2003",
+    "\ud83d\udc4b",
+    "\ud83d\udc4b\u2003",
+    "\ud83d\udc4b"
+  ],
+  [
+    " plain",
+    "plain",
+    "plain",
+    " plain"
+  ],
+  [
+    "plain ",
+    "plain",
+    "plain ",
+    "plain"
+  ]
+]

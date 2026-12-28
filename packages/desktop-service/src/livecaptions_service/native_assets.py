@@ -1,9 +1,13 @@
 """Pinned native Qwen catalogue and resumable downloads."""
 
 import re
+import shutil
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.request import Request, urlopen
+from uuid import uuid4
+
+from ._files import ModelConflict, destination_lock, require_empty
 
 
 @dataclass(frozen=True)
@@ -53,16 +57,38 @@ def verified_file(path, size, validate):
 def download_verified(url, destination, size, progress, *, validate):
     """Resume a public file; check ranges, byte count and format before publication."""
     destination = Path(destination)
+    with destination_lock(destination):
+        return _download_locked(url, destination, size, progress, validate)
+
+
+def _download_locked(url, destination, size, progress, validate):
     if verified_file(destination, size, validate):
         progress({"current": size, "total": size, "message": "模型已就绪，跳过下载"})
         return destination
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    partial = destination.with_suffix(destination.suffix + ".download")
+    require_empty(destination)
+    # Preserve legacy partials in user-selected folders, including on failed retries.
+    legacy = destination.with_suffix(destination.suffix + ".download")
+    cache = destination.parent / ".lc-downloads"
+    cache.mkdir(exist_ok=True)
+    if cache.is_symlink() or getattr(cache, "is_junction", lambda: False)():
+        raise ModelConflict()
+    partial = cache / legacy.name
+    invalid = partial.with_suffix(".invalid")
+    if (
+        not partial.exists()
+        and not invalid.exists()
+        and not legacy.is_symlink()
+        and legacy.is_file()
+        and 0 < legacy.stat().st_size <= size
+    ):
+        with legacy.open("rb") as seed, partial.open("xb") as target:
+            shutil.copyfileobj(seed, target)
+
+    if partial.is_symlink() or (partial.exists() and not partial.is_file()):
+        raise ModelConflict()
     offset = partial.stat().st_size if partial.exists() else 0
     if offset > size:
-        with partial.open("wb"):
-            pass
-        offset = 0
+        raise ModelConflict()
     if offset < size:
         headers = {"Accept-Encoding": "identity"}
         if offset:
@@ -96,9 +122,13 @@ def download_verified(url, destination, size, progress, *, validate):
     if not verified_file(partial, size, validate):
         # A short transfer remains resumable. A complete but corrupt one must restart.
         if partial.stat().st_size == size:
-            partial.replace(partial.with_suffix(".invalid"))
+            if invalid.exists():
+                invalid = cache / f"{uuid4().hex}.invalid"
+            invalid.hardlink_to(partial)
+            partial.unlink()
         raise ValueError("模型下载校验失败，请重试")
-    partial.replace(destination)
+    destination.hardlink_to(partial)
+    partial.unlink()
     progress({"current": size, "total": size, "message": "模型下载校验完成"})
     return destination
 

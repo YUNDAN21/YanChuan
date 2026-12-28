@@ -17,6 +17,51 @@ public sealed partial class MainWindow
 {
     // ── Silent verification ─────────────────────────────────────────────────
 
+    private async Task VerifyRecordingsAsync()
+    {
+        try
+        {
+            if (!Model.Connected) throw new InvalidOperationException("后端未连接");
+            var meeting = Model.Meetings.First();
+            await Model.OpenAsync(meeting);
+            ShowView("meeting");
+            if (string.IsNullOrEmpty(Model.RecordingPath) || RecordingButton.Visibility != Visibility.Visible)
+                throw new InvalidOperationException("会议页录音操作未显示");
+            await CaptureVerificationAsync(Root, "recording-meeting");
+            ShowView("settings");
+            SettingsNav.SelectedItem = SettingsNav.Items.OfType<ListViewItem>().First(item => (string)item.Tag == "audio");
+            RecordingRetentionPicker.SelectedIndex = 1;
+            RecordingRetentionCount.Value = 10;
+            await CaptureVerificationAsync(Root, "recording-settings");
+            var original = Model.Configuration.RecordingRetention;
+            RecordingRetentionPicker.SelectedIndex = 0;
+            SaveRecordingRetention(this, new RoutedEventArgs());
+            ContentDialog? dialog = null;
+            var deadline = DateTime.UtcNow.AddSeconds(10);
+            while (dialog is null)
+            {
+                if (DateTime.UtcNow > deadline) throw new TimeoutException("录音删除确认未显示");
+                await Task.Delay(25);
+                foreach (var popup in VisualTreeHelper.GetOpenPopupsForXamlRoot(Root.XamlRoot))
+                    if (FindDialog(popup.Child) is { } found) { dialog = found; break; }
+            }
+            await CaptureVerificationAsync(dialog, "recording-confirmation");
+            dialog.Hide();
+            while (savingRecording) await Task.Delay(25);
+            var settings = WireJson.Read<Configuration>(await Model.Backend.CallAsync("configuration.get"));
+            if (settings.RecordingRetention != original) throw new InvalidOperationException("取消确认改变了设置");
+            if (reportPath is not null) await File.WriteAllTextAsync(reportPath, JsonSerializer.Serialize(new {
+                success = true, silent = true, device_opened = false, recording_action_visible = true,
+                settings_visible = true, confirmation_visible = true, cancellation_preserved_settings = true
+            }));
+        }
+        catch (Exception error)
+        {
+            if (reportPath is not null) await File.WriteAllTextAsync(reportPath,
+                JsonSerializer.Serialize(new { success = false, error = error.Message, stack = error.StackTrace }));
+        }
+    }
+
     private async Task VerifyAsync(string file)
     {
         var completed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -106,6 +151,7 @@ public sealed partial class MainWindow
     {
         var completed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         void Changed(string kind) { if (kind == "finished") completed.TrySetResult(); }
+        var original = Model.Configuration.Captions;
         Model.Changed += Changed;
         try
         {
@@ -133,7 +179,17 @@ public sealed partial class MainWindow
                 JsonSerializer.Serialize(new { success = false, error = error.Message,
                     type = error.GetType().FullName, hresult = error.HResult, stack = error.StackTrace }));
         }
-        finally { Model.Changed -= Changed; }
+        finally
+        {
+            Model.Changed -= Changed;
+            try { await Model.Backend.CallAsync("captions.configure", original); }
+            catch (Exception error)
+            {
+                Model.ShowError(error);
+                await File.WriteAllTextAsync(reportPath ?? Path.Combine(root, "data", "caption-verification.json"),
+                    JsonSerializer.Serialize(new { success = false, error = "字幕验证后无法恢复设置，请检查字幕偏好。" }));
+            }
+        }
     }
 
     private async Task<Dictionary<string, double>> VerifyPresentationAsync()
@@ -141,7 +197,7 @@ public sealed partial class MainWindow
         var timings = new Dictionary<string, double>();
         if (screenshotPath is null) return timings;
         var previousView = view;
-        var previousTheme = Model.Configuration.Appearance;
+        var previousTheme = Root.RequestedTheme;
         ShowView("meeting");
         await CaptureVerificationAsync(Root, "meeting");
         var clock = Stopwatch.StartNew();
@@ -176,12 +232,21 @@ public sealed partial class MainWindow
         dialog.Hide();
         await management;
         ShowView("chat");
-        await CaptureVerificationAsync(Root, "chat-light");
-        await SetAppearance("dark");
-        await Task.Delay(100);
-        await CaptureVerificationAsync(Root, "chat-dark");
-        await SetAppearance(previousTheme);
-        ShowView(previousView);
+        try
+        {
+            foreach (var theme in new[] { ElementTheme.Light, ElementTheme.Dark })
+            {
+                Root.RequestedTheme = theme;
+                await Task.Delay(100);
+                if (Root.ActualTheme != theme) throw new InvalidOperationException("聊天主题尚未生效");
+                await CaptureVerificationAsync(Root, theme == ElementTheme.Light ? "chat-light" : "chat-dark");
+            }
+        }
+        finally
+        {
+            Root.RequestedTheme = previousTheme;
+            ShowView(previousView);
+        }
         return timings;
     }
 

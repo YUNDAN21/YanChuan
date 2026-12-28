@@ -53,13 +53,17 @@ class RecordingService:
         with self._lock:
             return self._session is not None
 
-    def start(self, source, microphone_id, system_id, *, save_audio=False):
+    def start(self, source, microphone_id, system_id, *, save_audio=False, defer_sections=False):
         with self._lock:
             if self._session is not None:
                 raise ASRError("recording_busy", "已有字幕采集，请先结束会话。")
             session_id = uuid4().hex
             archive = (
-                AudioArchive(self.archive_dir / session_id, self.archive_chunk_seconds)
+                AudioArchive(
+                    self.archive_dir / session_id,
+                    self.archive_chunk_seconds,
+                    defer_sections=defer_sections,
+                )
                 if save_audio
                 else None
             )
@@ -76,7 +80,7 @@ class RecordingService:
                 session.start()
             except Exception:
                 if archive and not archive.closed:
-                    archive.finish()
+                    archive.finalize()
                 raise
             self._session, self._session_id = session, session_id
             return {"id": session_id, **session.status()}
@@ -115,7 +119,7 @@ class RecordingService:
             if (
                 archive
                 and through is not None
-                and not archive.closed
+                and not archive.pcm_closed
                 and archive.duration < through
             ):
                 session.flush_to(through)
@@ -132,7 +136,10 @@ class RecordingService:
         return self._finished
 
     def _release(self):
+        archive = self._session.archive
         self._session = self._session_id = self._finished = None
+        if archive and archive.pcm_closed:
+            archive.finalize()
 
     def stop(self, session_id):
         """Stop hardware if still running, then release the recording; safe after finish()."""

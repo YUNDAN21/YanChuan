@@ -1,0 +1,36 @@
+{"$send":{"id":"open-outside","method":"meetings.open","params":{"directory":{"$ref":"outside"}}},"$expect":{"error":{"code":"request_failed","message":"会议记录不在当前项目的记录目录中"}}}
+{"id":"meetings","method":"meetings.list"}
+{"$send":{"id":"open","method":"meetings.open","params":{"directory":{"$ref":"latest"}}},"$save":{"meeting_id":["result","metadata","id"]}}
+{"$wait":"meeting.loaded"}
+{"id":"content","method":"meetings.content"}
+{"id":"content-transcript","method":"meetings.content","params":{"kind":"transcript"}}
+{"id":"content-summaries","method":"meetings.content","params":{"kind":"summaries"}}
+{"id":"content-invalid","method":"meetings.content","params":{"kind":"invalid"}}
+{"id":"unconfigured-summary","method":"summary.request"}
+{"id":"preview-none","method":"recordings.preview","params":{"mode":"none"}}
+{"$send":{"id":"preview-stale","method":"recordings.preview","params":{"mode":"recent","count":1}},"$save":{"stale":["result","token"]}}
+{"$change_recording":"older"}
+{"$send":{"id":"reject-stale","method":"recordings.configure","params":{"mode":"recent","count":1,"confirmation":{"$ref":"stale"}}},"$expect":{"error":{"code":"request_failed","message":"录音清理范围已变化，请重新预览并确认删除"}}}
+{"id":"unconfigured-chat","method":"chat.send","params":{"question":"会议说了什么？"}}
+{"$send":{"id":"unconfigured-compression","method":"chat.compress","params":{"meeting_id":{"$ref":"meeting_id"}}}}
+{"id":"rename","method":"meetings.rename","params":{"title":"  修改后的会议  "}}
+{"$wait":"meeting.renamed"}
+{"$wait":"summary.export"}
+{"id":"blank-title","method":"meetings.rename","params":{"title":"  "}}
+{"$export_block":true}
+{"$send":{"id":"blocked-export","method":"meetings.export"},"$expect":{"result":{"success":false,"error":"会议内容已保存，导出文件写入失败；请检查目录权限或磁盘空间后重试导出。"}}}
+{"$wait":"summary.export"}
+{"$export_block":false}
+{"$send":{"id":"retry-export","method":"meetings.export"},"$expect":{"result":{"success":true,"error":""}}}
+{"$wait":"summary.export"}
+{"id":"recording-confirmation-missing","method":"recordings.configure","params":{"mode":"recent","count":1}}
+{"$send":{"id":"preview","method":"recordings.preview","params":{"mode":"recent","count":1}},"$save":{"confirmation":["result","token"]}}
+{"$send":{"id":"confirm","method":"recordings.configure","params":{"mode":"recent","count":1,"confirmation":{"$ref":"confirmation"}}}}
+{"$wait":"meeting.recording"}
+{"$send":{"id":"delete-other","method":"meetings.delete","params":{"directory":{"$ref":"older"}}}}
+{"$wait":"meeting.deleted"}
+{"$send":{"id":"delete-current","method":"meetings.delete","params":{"directory":{"$ref":"latest"}}}}
+{"$wait":"state"}
+{"$wait":"meeting.deleted"}
+{"$send":{"id":"empty-meetings","method":"meetings.list"},"$expect":{"result":[]}}
+{"id":"snapshot","method":"snapshot"}

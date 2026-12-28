@@ -6,7 +6,6 @@ import json
 import os
 import subprocess
 import time
-import uuid
 import winreg
 from pathlib import Path
 
@@ -24,7 +23,7 @@ def registry_value(key, name):
         return None
 
 
-def run(executable, *args, expected=0):
+def run(executable, *args, env, expected=0):
     # NSIS parses /D= from the raw command line: its final path must not be quoted.
     command = (
         subprocess.list2cmdline([str(executable), *args[:-1]]) + " " + args[-1]
@@ -33,6 +32,7 @@ def run(executable, *args, expected=0):
     )
     result = subprocess.run(
         command,
+        env=env,
         check=False,
         capture_output=True,
         text=True,
@@ -84,16 +84,16 @@ def main():
             "Existing installation/shortcuts found; isolated installer verification requires an unused application identity"
         )
     output.mkdir(parents=True, exist_ok=False)
-    sentinel = (
-        Path(os.environ["LOCALAPPDATA"])
-        / "LiveCaptions/data"
-        / f"installer-test-{uuid.uuid4().hex}.json"
-    )
+    local = output / "isolated-localappdata"
+    isolated = {**os.environ, "LOCALAPPDATA": str(local)}
+    sentinel = local / "LiveCaptions/data/installer-test.json"
+    uninstaller = installation / "Uninstall.exe"
+    uninstall_started = False
     sentinel.parent.mkdir(parents=True, exist_ok=True)
     sentinel.write_text('{"keep_user_data":true}', "utf-8")
     report = {"success": False, "audio_played": False, "devices_opened": False}
     try:
-        run(args.installer.resolve(), "/S", f"/D={installation}")
+        run(args.installer.resolve(), "/S", f"/D={installation}", env=isolated)
         check_payload(args.package.resolve(), installation)
         assert registry_value(UNINSTALL_KEY, "InstallLocation") == str(installation)
         assert (menu / "言川.lnk").is_file() and (menu / "卸载言川.lnk").is_file()
@@ -103,7 +103,7 @@ def main():
         keep.parent.mkdir()
         keep.write_text("user model directory must survive", "utf-8")
         # Same-version reinstall exercises the upgrade path with retained user data.
-        run(args.installer.resolve(), "/S", f"/D={installation}")
+        run(args.installer.resolve(), "/S", f"/D={installation}", env=isolated)
         check_payload(args.package.resolve(), installation)
         assert keep.read_text("utf-8") == "user model directory must survive"
         report["reinstall"] = True
@@ -125,13 +125,13 @@ def main():
         )
         assert handle != ctypes.c_void_p(-1).value
         try:
-            run(args.installer.resolve(), "/S", f"/D={installation}", expected=2)
+            run(args.installer.resolve(), "/S", f"/D={installation}", env=isolated, expected=2)
         finally:
             kernel.CloseHandle(handle)
         report["running_app_not_overwritten"] = True
         python = installation / "backend/python/python.exe"
         env = {
-            **os.environ,
+            **isolated,
             "PYTHONUTF8": "1",
             "PYTHONDONTWRITEBYTECODE": "1",
             "PATH": os.pathsep.join(
@@ -184,9 +184,9 @@ def main():
         )
         assert result.returncode == 0
         report["installed_native_library"] = True
-        uninstaller = installation / "Uninstall.exe"
         assert uninstaller.resolve().is_relative_to(output)
-        run(uninstaller, "/S")
+        run(uninstaller, "/S", env=isolated)
+        uninstall_started = True
         deadline = time.monotonic() + 60
         while (
             (installation / "YanChuan.exe").exists()
@@ -205,8 +205,13 @@ def main():
             success=True, uninstall=True, user_data_retained=True, unknown_model_files_retained=True
         )
     finally:
-        sentinel.unlink(missing_ok=True)
-        (output / "report.json").write_text(json.dumps(report, indent=2), "utf-8")
+        try:
+            if (not uninstall_started and uninstaller.is_file()
+                    and uninstaller.resolve().is_relative_to(output)
+                    and registry_value(PRODUCT_KEY, "InstallDir") == str(installation)):
+                run(uninstaller, "/S", env=isolated)
+        finally:
+            (output / "report.json").write_text(json.dumps(report, indent=2), "utf-8")
     print(json.dumps(report))
 
 

@@ -1,7 +1,6 @@
 using Microsoft.UI.Xaml;
 using LiveCaptions.Desktop.Services;
 using LiveCaptions.Desktop.ViewModels;
-using System.Text.Json;
 
 namespace LiveCaptions.Desktop;
 
@@ -23,6 +22,7 @@ public partial class App : Application
     protected override void OnLaunched(LaunchActivatedEventArgs args)
     {
         var arguments = Environment.GetCommandLineArgs();
+        var backend = ApplicationPaths.BackendArgument(arguments);
         var root = Argument(arguments, "--root") ?? FindRoot();
         var dataRoot = ApplicationPaths.DataRoot(root,
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
@@ -37,14 +37,14 @@ public partial class App : Application
         var captionVerification = Argument(arguments, "--verify-captions");
         var client = new BackendClient(root, dataRoot, verificationFile: captionVerification,
             nativeLibrary: Argument(arguments, "--native-library") ?? BundledNativeLibrary(root),
-            pythonExecutable: Argument(arguments, "--backend-python"));
+            pythonExecutable: Argument(arguments, "--backend-python"), backend: backend);
         var model = new DesktopViewModel(client);
         var dispatcher = Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread();
         model.PrepareConnection(action => dispatcher.TryEnqueue(() => action()));
         window = new MainWindow(model, dataRoot, Argument(arguments, "--verify") ?? captionVerification,
                                 Argument(arguments, "--report"), captionVerification is not null,
                                 arguments.Contains("--verify-startup"), arguments.Contains("--verify-exit"),
-                                Argument(arguments, "--screenshot"));
+                                Argument(arguments, "--screenshot"), arguments.Contains("--verify-recordings"));
         window.Closed += (_, _) => { instanceLock?.Dispose(); instanceLock = null; };
         window.Activate();
         StartupMetrics.Record("window_activated");
@@ -60,9 +60,8 @@ public partial class App : Application
     {
         var marker = ApplicationPaths.FindMarker(root);
         if (marker is null) return null;
-        using var document = JsonDocument.Parse(File.ReadAllText(marker));
-        return document.RootElement.TryGetProperty("native_runtime", out var runtime)
-            && runtime.GetString() is { Length: > 0 } path ? Path.Combine(root, path) : null;
+        return ApplicationPaths.ReadRuntimeValue(marker, "native_runtime") is { } path
+            ? Path.Combine(root, path) : null;
     }
 
     private static string FindRoot()

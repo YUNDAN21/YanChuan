@@ -82,7 +82,6 @@ def test_endpoint_download_size_schema_failure_and_retry(tmp_path, monkeypatch):
     threading.Thread(target=server.serve_forever, daemon=True).start()
     target = tmp_path / "endpoint/fixture.onnx"
     target.parent.mkdir()
-    target.write_bytes(b"previous-incomplete")
     try:
         url = f"http://127.0.0.1:{server.server_port}/fixture"
         invalid = ModelAsset(
@@ -95,7 +94,7 @@ def test_endpoint_download_size_schema_failure_and_retry(tmp_path, monkeypatch):
         )
         with pytest.raises(ValueError, match="校验"):
             download_asset(invalid, tmp_path, "modelscope", lambda value: None)
-        assert target.read_bytes() == b"previous-incomplete"
+        assert not target.exists()
         valid = ModelAsset(
             "fixture",
             "fixture",

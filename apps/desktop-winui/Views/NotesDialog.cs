@@ -10,7 +10,8 @@ namespace LiveCaptions.Desktop.Views;
 public static class NotesDialog
 {
     public static async Task ShowAsync(XamlRoot root, IBackendClient backend, string meetingId,
-        string? groupId = null, string? noteId = null, bool createNote = false)
+        string? groupId = null, string? noteId = null, bool createNote = false,
+        Action<Func<Task>, Action>? registerSave = null)
     {
         var model = new NotesViewModel(backend);
         await model.LoadAsync(meetingId, groupId, noteId);
@@ -64,8 +65,10 @@ public static class NotesDialog
             XamlRoot = root, RequestedTheme = ((FrameworkElement)root.Content).ActualTheme };
         dialog.Resources["ContentDialogMaxWidth"] = 1200d;
         bool changing = false, busy = false;
+        TaskCompletionSource<bool>? operation = null;
+        string? owner = null;
 
-        Task Save() => model.SaveAsync(title.Text, editor.Text);
+        Task Save() => model.SaveDraftAsync(owner, title.Text, editor.Text);
         void Render()
         {
             changing = true;
@@ -73,6 +76,7 @@ public static class NotesDialog
             groupTitle.Text = model.Group?.Title ?? "";
             groupTitle.IsEnabled = model.Group is not null;
             list.ItemsSource = null; list.ItemsSource = model.Notes; list.SelectedItem = model.Note;
+            owner = model.Note?.Id;
             title.Text = model.Note?.Title ?? ""; editor.Text = model.Note?.Content ?? "";
             title.IsEnabled = editor.IsEnabled = model.Note is not null;
             preview.Text = editor.Text;
@@ -81,14 +85,16 @@ public static class NotesDialog
         async Task Run(Func<Task> action)
         {
             if (busy) return;
+            operation = new(TaskCreationOptions.RunContinuationsAsynchronously);
             busy = true; host.IsEnabled = false; error.Text = "";
             try { await action(); Render(); status.Text = "已保存 · 修改在切换笔记或关闭时保存"; }
             catch (Exception ex)
             {
                 error.Text = ex.Message;
-                changing = true; groups.SelectedItem = model.Group; list.SelectedItem = model.Note; changing = false;
+                if (owner != model.Note?.Id) Render();
+                else { changing = true; groups.SelectedItem = model.Group; list.SelectedItem = model.Note; changing = false; }
             }
-            finally { busy = false; host.IsEnabled = true; }
+            finally { busy = false; host.IsEnabled = true; operation.SetResult(error.Text.Length == 0); operation = null; }
         }
         Button Action(string glyph, string label, Func<Task> action)
         {
@@ -135,12 +141,18 @@ public static class NotesDialog
         {
             if (busy) { args.Cancel = true; return; }
             var deferral = args.GetDeferral();
-            busy = true; host.IsEnabled = false;
-            try { await Save(); }
-            catch (Exception ex) { error.Text = ex.Message; args.Cancel = true; }
-            finally { busy = false; host.IsEnabled = true; deferral.Complete(); }
+            try { await Run(Save); args.Cancel = error.Text.Length != 0; }
+            finally { deferral.Complete(); }
         };
         Render();
+        registerSave?.Invoke(async () =>
+        {
+            while (operation is { } pending)
+                if (!await pending.Task) throw new InvalidOperationException(error.Text);
+            busy = true; host.IsEnabled = false;
+            try { await Save(); }
+            catch (Exception ex) { busy = false; host.IsEnabled = true; error.Text = ex.Message; throw; }
+        }, () => { busy = false; host.IsEnabled = true; });
         await dialog.ShowAsync();
     }
 }

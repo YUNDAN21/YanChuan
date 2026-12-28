@@ -6,6 +6,7 @@ namespace LiveCaptions.Desktop.ViewModels;
 /// <summary>Notebook requests and selection, independent of XAML.</summary>
 public sealed class NotesViewModel(IBackendClient backend)
 {
+    private readonly HashSet<string> uncertain = [];
     public List<NoteGroup> Groups { get; private set; } = [];
     public List<NoteEntry> Notes { get; private set; } = [];
     public NoteGroup? Group { get; private set; }
@@ -36,14 +37,24 @@ public sealed class NotesViewModel(IBackendClient backend)
 
     public void SelectNote(NoteEntry? note) => Note = note;
 
+    public Task SaveDraftAsync(string? owner, string title, string content)
+    {
+        if (owner != Note?.Id) throw new InvalidOperationException("笔记已切换，请核对当前内容。");
+        return SaveAsync(title, content);
+    }
+
     public async Task SaveAsync(string title, string content)
     {
-        if (Note is null || (title == Note.Title && content == Note.Content)) return;
+        if (Note is not { } owner || (!uncertain.Contains(owner.Id) && title == owner.Title && content == owner.Content)) return;
+        // The service may have committed even if the reply is lost.
+        uncertain.Add(owner.Id);
         var saved = WireJson.Read<NoteEntry>(await backend.CallAsync("notes.update",
-            new { note_id = Note.Id, title, content }));
+            new { note_id = owner.Id, title, content }));
+        if (saved.Id != owner.Id) throw new InvalidDataException("保存的笔记标识不匹配。");
+        uncertain.Remove(owner.Id);
         var index = Notes.FindIndex(n => n.Id == saved.Id);
         if (index >= 0) Notes[index] = saved;
-        Note = saved;
+        if (Note?.Id == owner.Id) Note = saved;
     }
 
     public async Task CreateGroupAsync()
@@ -65,6 +76,7 @@ public sealed class NotesViewModel(IBackendClient backend)
     {
         if (Group is null) return;
         await backend.CallAsync("notes.group.delete", new { group_id = Group.Id });
+        Group = null; Notes = []; Note = null;
         await RefreshGroupsAsync();
         await OpenGroupAsync(Groups.FirstOrDefault());
     }
@@ -83,6 +95,8 @@ public sealed class NotesViewModel(IBackendClient backend)
     {
         if (Note is null) return;
         await backend.CallAsync("notes.delete", new { note_id = Note.Id });
+        Notes.RemoveAll(n => n.Id == Note.Id);
+        Note = null;
         await OpenGroupAsync(Group);
         await RefreshGroupsAsync();
     }

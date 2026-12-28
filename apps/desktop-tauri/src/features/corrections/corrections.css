@@ -1,0 +1,64 @@
+.transcript .correction-time {
+  align-self: start;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+  border-radius: 3px;
+  user-select: none;
+}
+.transcript .correction-time:is(:hover, :focus-visible) time,
+.transcript .correction-time[data-edited=true] time { color: var(--accent); text-decoration: underline; text-underline-offset: 3px; }
+.correction-hint, .transcript-card .correction-action {
+  flex: none;
+  margin-inline-start: auto;
+  color: var(--muted);
+  font-size: 12px;
+}
+.transcript-card .correction-action {
+  font-size: 13px;
+  min-height: 22px;
+  padding: 0 8px;
+  color: var(--accent);
+  border-color: transparent;
+  background: transparent;
+}
+.transcript-card .correction-action:hover { background: var(--hover); }
+.ui-modal.correction-dialog { width: min(560px, calc(100vw - 32px)); }
+.correction-body { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; padding: 0 24px 20px; }
+.correction-body p, .correction-selection { color: var(--muted); font-size: 13px; line-height: 1.6; margin: 0; overflow-wrap: anywhere; }
+.correction-selection mark { color: inherit; background: var(--hover); border-bottom: 2px solid var(--accent); }
+.correction-field { display: grid; gap: 5px; min-width: 0; }
+.correction-field :is(input, select, textarea) { width: 100%; min-width: 0; }
+.correction-field textarea { line-height: 1.65; resize: vertical; }
+.correction-original { font-size: 13px; user-select: text; }
+.correction-original summary { color: var(--accent); cursor: pointer; }
+.correction-original p { margin-top: 5px; }
+.correction-pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.correction-dialog .ui-modal-footer, .correction-modes { display: flex; flex-wrap: wrap; gap: 8px; }
+.correction-dialog .ui-modal-footer { justify-content: flex-end; }
+.correction-dialog .undo-edit { margin-right: auto; }
+.correction-modes .ui-button { flex: 1 0 auto; }
+.correction-modes .ui-button[aria-pressed=true] { border-color: var(--accent); color: var(--accent); background: var(--hover); }
+.correction-body .ui-info-bar { margin-top: 0; }
+.correction-reminder { font-size: 13px; color: var(--muted); margin: 12px 0; }
+@media (max-width: 480px) {
+  .correction-body { padding-inline: 12px; }
+  .correction-pair { grid-template-columns: minmax(0, 1fr); }
+  .correction-dialog .ui-modal-footer .ui-button, .correction-modes .ui-button { padding-inline: 8px; }
+}
+
+.segment-tools, .segment-turn > div, .segment-time > div { display: flex; align-items: center; gap: 8px; }
+.segment-tools { flex-wrap: wrap; }
+.segment-tools .ui-button { color: var(--accent); min-height: 28px; }
+.segment-turn { border: 1px solid var(--border-strong); border-radius: 8px; padding: 10px 12px; min-width: 0; }
+.segment-turn .ui-select { flex: 1; min-width: 0; }
+.segment-turn p { margin-top: 6px; white-space: pre-wrap; color: inherit; font-size: 15px; max-height: 15vh; overflow-y: auto; }
+.segment-time > div { justify-content: center; }
+.segment-time strong { font-variant-numeric: tabular-nums; }
+.segment-time small { color: var(--muted); }
+.segment-time input { min-width: 0; flex: 1; accent-color: var(--accent); }
+.segment-time .ui-button { font-variant-numeric: tabular-nums; padding-inline: 8px; }
+.segment-dialog textarea { caret-color: var(--accent); cursor: text; }
+.segment-turn .ui-input { display: block; width: 100%; margin-top: 8px; }

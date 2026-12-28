@@ -4,6 +4,8 @@ import json
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+from ._files import write_settings
+
 
 @dataclass(frozen=True)
 class AppearanceSettings:
@@ -25,6 +27,4 @@ class AppearanceSettings:
 
     def save(self, path: Path):
         path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = path.with_suffix(".tmp")
-        temporary.write_text(json.dumps(asdict(self)), encoding="utf-8")
-        temporary.replace(path)
+        write_settings(path, json.dumps(asdict(self)))

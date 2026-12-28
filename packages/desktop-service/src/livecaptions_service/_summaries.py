@@ -1,3 +1,4 @@
+import sqlite3
 import threading
 from dataclasses import asdict, replace
 
@@ -11,12 +12,30 @@ class SummaryMixin:
             raise RuntimeError("请先结束当前任务")
         with self._lock:
             worker, store = self.worker, self.store
+            try:
+                old_id = store.metadata["id"] if store else None
+            except (ValueError, KeyError, sqlite3.Error):
+                old_id = None
+            self.summary_state = ""
             self.store = self.worker = None
+            if not self._closing:
+                self.history = type(self.history)()
+                self.translation_units.clear()
+                self._pending_unit_keys.clear()
+                self.translations.clear()
+                self.translation_state = ""
+                if self.translation_worker:
+                    self.translation_worker.configure(
+                        self.translation_worker.translator, self.caption_settings.target_language
+                    )
+                if self.session_id is not None or store is not None:
+                    self._emit("captions.cleared", None)
+            if old_id and not self._closing:
+                self._emit("meeting.cleared", old_id)
         if worker and worker.running:
             worker.close(drain=False)
             if worker.pending:
                 self._continue_in_background(worker, store)
-                self.summary_state = ""
                 self._emit("summary.busy", False)
                 return
             worker.wait()
@@ -73,6 +92,7 @@ class SummaryMixin:
             return self._create_worker(automatic=automatic)
 
     def _create_worker(self, *, automatic=False):
+        self.store.require_writable()
         if self.worker and self.worker.running:
             return self.worker
         client = self.client_factory(self.settings.summary_settings())
@@ -94,7 +114,13 @@ class SummaryMixin:
         )
         with self._lock:
             self.worker = worker
-        worker.start()
+        try:
+            worker.start()
+        except Exception:
+            with self._lock:
+                if self.worker is worker:
+                    self.worker = None
+            raise
         return worker
 
     def summarize_now(self):

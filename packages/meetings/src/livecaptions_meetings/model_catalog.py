@@ -47,7 +47,17 @@ def list_api_models(settings: ModelCatalogSettings) -> list[str]:
         request = Request(url + ("?" + urlencode(query) if query else ""), headers=headers)
         try:
             with opener.open(request, timeout=min(15, remaining)) as response:
-                raw = response.read(4 * 1024 * 1024 + 1)
+                raw = bytearray()
+                read = getattr(response, "read1", response.read)
+                while len(raw) <= 4 * 1024 * 1024:
+                    if monotonic() >= deadline:
+                        raise TimeoutError
+                    block = read(65536)
+                    if monotonic() >= deadline:
+                        raise TimeoutError
+                    if not block:
+                        break
+                    raw.extend(block)
                 if len(raw) > 4 * 1024 * 1024:
                     raise ModelCatalogError("模型列表响应过大，请手动填写模型。")
                 payload = json.loads(raw)

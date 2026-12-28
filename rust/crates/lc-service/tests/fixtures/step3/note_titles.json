@@ -1,0 +1,30 @@
+{
+  "python": "3.12.14",
+  "sources": [
+    "packages/desktop-service/src/livecaptions_service/notes.py:61 (NotesService.from_chat)",
+    "packages/meetings/src/livecaptions_meetings/chat.py:85 (ChatHistory.begin)",
+    "packages/meetings/src/livecaptions_meetings/chat.py:97 (ChatHistory.finish)"
+  ],
+  "parameters": {
+    "meeting_title": "离线会议“原型”👩‍💻",
+    "title_codepoints": 80,
+    "storage": "temporary SQLite"
+  },
+  "count": 2,
+  "cases": [
+    {
+      "id": "collapsed-title",
+      "question": "　中文🫨é👩‍💻\n\t中文🫨é👩‍💻\n\t中文🫨é👩‍💻\n\t中文🫨é👩‍💻\n\t中文🫨é👩‍💻\n\t中文🫨é👩‍💻\n\t中文🫨é👩‍💻\n\t中文🫨é👩‍💻\n\t中文🫨é👩‍💻\n\t中文🫨é👩‍💻\n\t中文🫨é👩‍💻\n\t中文🫨é👩‍💻\n\t中文🫨é👩‍💻\n\t中文🫨é👩‍💻\n\t中文🫨é👩‍💻\n\t中文🫨é👩‍💻\n\t中文🫨é👩‍💻\n\t中文🫨é👩‍💻\n\t中文🫨é👩‍💻\n\t中文🫨é👩‍💻\n\t",
+      "answer": "这是一条离线结果 🫨。",
+      "title": "中文🫨é👩‍💻 中文🫨é👩‍💻 中文🫨é👩‍💻 中文🫨é👩‍💻 中文🫨é👩‍💻 中文🫨é👩‍💻 中文🫨é👩‍💻 中文🫨é👩‍💻 中文🫨é👩‍💻",
+      "content": "这是一条离线结果 🫨。"
+    },
+    {
+      "id": "empty-title",
+      "question": " \t ",
+      "answer": "这是一条离线结果 🫨。",
+      "title": "会议问答",
+      "content": "这是一条离线结果 🫨。"
+    }
+  ]
+}

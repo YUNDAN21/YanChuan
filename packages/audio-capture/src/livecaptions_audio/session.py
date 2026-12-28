@@ -120,7 +120,7 @@ class SessionRunner:
                 stream = self.recognizer.create_stream(language=language, segmenter=segmenter)
                 capture = self.capture_factory()
             if stop.is_set() or cancel.is_set():
-                capture = None
+                capture_stopped = True
                 return
             with self._capture_lock:
                 self._capture = capture
@@ -132,8 +132,9 @@ class SessionRunner:
                         return
                     control_done.wait(0.02)
 
-            control = threading.Thread(target=watch_stop, name="capture-control", daemon=True)
-            control.start()
+            watcher = threading.Thread(target=watch_stop, name="capture-control", daemon=True)
+            watcher.start()
+            control = watcher
             with timer.phase("audio_start"):
                 capture.start()
             if not stop.is_set() and not cancel.is_set():
@@ -153,11 +154,12 @@ class SessionRunner:
                     capture_stopped = True
                     capture.stop()
                 status = capture.status()
-                duration = status["duration_seconds"]
+                frames = status.get("duration_frames")
+                duration = frames / 16000 if frames is not None else status["duration_seconds"]
                 if status["state"] == "error":
                     raise ASRError("capture_failed", "音频采集失败，请检查所选设备。")
                 finished = status["state"] == "stopped"
-                available = max(0, status["duration_seconds"] - (0 if finished else 0.15))
+                available = max(0, duration - (0 if finished else 0.15))
                 if not finished:
                     available = int(available * 10) / 10
                 if monotonic() - lag_clock >= LAG_LOG_SECONDS:
@@ -241,7 +243,7 @@ class SessionRunner:
                 self._capture = None
             # Cancellation and failures stop devices without additional inference.
             try:
-                if capture is not None and not capture_stopped:
+                if capture is not None and control is not None and not capture_stopped:
                     capture.stop()
             finally:
                 try:

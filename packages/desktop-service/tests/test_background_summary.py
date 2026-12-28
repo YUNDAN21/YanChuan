@@ -124,12 +124,16 @@ def test_exit_waits_only_briefly_for_a_blocked_summary(setup, monkeypatch):
 
     service, _, client = setup
     monkeypatch.setattr(module, "SHUTDOWN_SUMMARY_SECONDS", 0.3)
-    record(service, "第一场")
+    first = record(service, "第一场")
     assert client.entered.wait(3)
     started = time.monotonic()
     service.close()
     assert time.monotonic() - started < 2
     client.release.set()
+    wait(lambda: str(first) not in service._background)
+    with sqlite3.connect(first / "meeting.sqlite3") as db:
+        assert db.execute("SELECT summary_cursor FROM meeting").fetchone()[0] == 0
+        assert db.execute("SELECT COUNT(*) FROM summary").fetchone()[0] == 0
 
 
 def test_finished_background_summary_closes_its_store_before_leaving(setup):
@@ -189,3 +193,66 @@ def test_second_close_does_not_wait_again(setup, monkeypatch):
     started = time.monotonic()
     service.close()
     assert time.monotonic() - started < 0.2
+
+
+def test_failed_start_and_recording_cleanup_release_session(setup, monkeypatch):
+    service, events, client = setup
+    client.release.set()
+    original = threading.Thread.start
+
+    def fail(thread):
+        if thread.name == "desktop-transcription":
+            raise RuntimeError("thread creation")
+        return original(thread)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(threading.Thread, "start", fail)
+        with pytest.raises(RuntimeError, match="thread creation"):
+            service.start()
+        assert service.wait(0) and service.store.metadata["status"] == "error"
+    assert sum(e.name == "finished" for e in events) == 1
+    service.start()
+    wait(lambda: service.state == "recording")
+
+    class Recording:
+        def finish(self):
+            pass
+
+    def bad_metadata():
+        raise sqlite3.OperationalError("metadata")
+
+    service._recording = Recording()
+    monkeypatch.setattr(service, "_emit_recording", bad_metadata)
+    service.stop()
+    assert service.wait(3)
+    assert sum(e.name == "finished" for e in events) == 2
+    record(service, "下一次")
+
+
+@pytest.mark.parametrize("failure", ["factory", "worker"])
+def test_summary_setup_failure_does_not_end_transcription(setup, monkeypatch, failure):
+    service, events, client = setup
+    original = threading.Thread.start
+
+    def fail(thread):
+        if thread.name == "meeting-summary":
+            raise RuntimeError("worker failure")
+        return original(thread)
+
+    def broken(_):
+        raise RuntimeError("fake")
+
+    with monkeypatch.context() as patch:
+        if failure == "factory":
+            patch.setattr(service, "client_factory", broken)
+        else:
+            patch.setattr(threading.Thread, "start", fail)
+        record(service, "正常记录")
+        assert service.state == "ended" and service.worker is None
+        assert service.store.last_entry == 1
+        assert service.store.metadata["summary_cursor"] == 0
+        errors = [e.payload for e in events if e.name == "summary.error"]
+        assert len(errors) == 2 and "fake" not in str(errors)
+    client.release.set()
+    assert service.summarize_now()
+    wait(lambda: service.store.metadata["summary_cursor"] == 1)

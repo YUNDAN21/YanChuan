@@ -43,6 +43,7 @@ class CaptionSession:
         self.segments = {}
         self.duration = 0.0
         self.processed = 0.0
+        self.skipped = 0.0
         self.first_text_seconds = None
         self.error = None
         self.audio: AudioArchive | None = None
@@ -78,6 +79,7 @@ class CaptionSession:
                 "text": "\n".join(item["text"] for item in segments if item["text"]),
                 "duration_seconds": round(duration, 2),
                 "processed_seconds": round(self.processed, 2),
+                "skipped_seconds": round(self.skipped, 2),
                 "backlog_seconds": round(max(0, duration - self.processed), 2),
                 "first_text_seconds": self.first_text_seconds,
                 "limit_seconds": self.recordings.max_seconds,
@@ -146,9 +148,15 @@ class CaptionSession:
             self._capture_started,
             self._capture_status,
         )
-        recognizer = CaptionRecognizer(
-            self.asr, self.config, capture, lambda seconds: self._update(processed=seconds)
-        )
+
+        def progress(seconds):
+            self._update(processed=seconds, skipped=max(0, seconds - capture.read_seconds))
+
+        def warn(message):
+            with self.lock:
+                self.warnings.append(message)
+
+        recognizer = CaptionRecognizer(self.asr, self.config, capture, progress)
         runner = SessionRunner(recognizer, self.segmenter_factory, lambda: capture)
         try:
             runner.run(
@@ -157,6 +165,7 @@ class CaptionSession:
                 self.cancel_requested,
                 self._events,
                 self._state,
+                on_warning=warn,
             )
         except Exception as exc:
             logger.exception("Caption session failed")
@@ -168,7 +177,7 @@ class CaptionSession:
             if self.capture_id is not None:
                 try:
                     audio, warnings = self.recordings.stop(self.capture_id)
-                    self._update(audio=audio, warnings=warnings)
+                    self._update(audio=audio, warnings=[*self.warnings, *warnings])
                 except Exception as exc:
                     logger.exception("Failed to release caption recording")
                     self._update(

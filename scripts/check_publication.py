@@ -17,7 +17,8 @@ PATTERNS = {
         r"https?://(?:192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+"
         r"|172\.(?:1[6-9]|2\d|3[01])\.\d+\.\d+)(?=[:/\s\"']|$)"
     ),
-    "credential_in_url": re.compile(r"https?://[^/\s:@]+:[^/\s@]+@"),
+    # A NUL terminates embedded URLs. Never join a URL to a separate PE data record.
+    "credential_in_url": re.compile(r"https?://[^/\s\x00:@]+:[^/\s\x00@]+@"),
     "personal_absolute_path": re.compile(
         r"\b[A-Za-z]:[\\/](?:Users[\\/][^\\/\s\"'<>]+|(?:project|programs)[\\/])",
         re.IGNORECASE,
@@ -151,10 +152,12 @@ def scan_paths(root, candidates, *, secrets=(), ignored=(), staged=None):
 
     # A file staged with a secret and then cleaned only in the working tree still commits it.
     for name, raw in sorted((staged or {}).items()):
-        if len(raw) <= MAX_SOURCE_BYTES:
+        if len(raw) > MAX_SOURCE_BYTES:
+            issue(name, "oversized_source_file", source="staged")
+        else:
             scan_content(name, raw, "staged")
 
-    for name in candidates:
+    for name in dict.fromkeys([*candidates, *(staged or {})]):
         relative = Path(name)
         path = root / relative
         if relative.is_absolute() or ".." in relative.parts:
@@ -171,6 +174,17 @@ def scan_paths(root, candidates, *, secrets=(), ignored=(), staged=None):
         ):
             issue(name, "linked_file")
             continue
+        if name in ignored:
+            issue(name, "ignored_file_still_tracked")
+        if (
+            relative.parts[0] in LOCAL_ROOTS
+            or (
+                relative.as_posix() != "rust/crates/lc-voice/src/bin/voice-worker.rs"
+                and any(part in LOCAL_DIRECTORIES for part in relative.parts)
+            )
+            or path.suffix.lower() in BLOCKED_SUFFIXES
+        ):
+            issue(name, "local_or_generated_asset")
         if not path.is_file():
             if name not in (staged or {}):  # deleted locally but still staged: scanned above
                 issue(name, "missing_candidate")
@@ -178,14 +192,6 @@ def scan_paths(root, candidates, *, secrets=(), ignored=(), staged=None):
         scanned += 1
         size = path.stat().st_size
         total += size
-        if name in ignored:
-            issue(name, "ignored_file_still_tracked")
-        if (
-            relative.parts[0] in LOCAL_ROOTS
-            or any(part in LOCAL_DIRECTORIES for part in relative.parts)
-            or path.suffix.lower() in BLOCKED_SUFFIXES
-        ):
-            issue(name, "local_or_generated_asset")
         if size > MAX_SOURCE_BYTES:
             issue(name, "oversized_source_file")
             continue

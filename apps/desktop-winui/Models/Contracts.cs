@@ -20,8 +20,11 @@ public sealed record TranscriptEntry(int Id, string SourceKey, double StartSecon
 {
     public string Time => $"{Format(StartSeconds)} — {Format(EndSeconds)}";
     public string StartLabel => Format(StartSeconds);
-    public static string Format(double seconds) => TimeSpan.FromSeconds(Math.Max(0, seconds))
-        .ToString(@"hh\:mm\:ss");
+    public static string Format(double seconds)
+    {
+        var time = TimeSpan.FromSeconds(Math.Max(0, seconds));
+        return $"{time.Ticks / TimeSpan.TicksPerHour:D2}:{time.Minutes:D2}:{time.Seconds:D2}";
+    }
 }
 public sealed record SummaryEntry(int Id, int FirstEntry, int LastEntry, double StartSeconds,
                                   double EndSeconds, string Text, string Model, string CreatedAt)
@@ -31,7 +34,7 @@ public sealed record SummaryEntry(int Id, int FirstEntry, int LastEntry, double 
 public sealed record CaptionEntry(string Key, string Text, double StartSeconds, bool Pending = false);
 public sealed record TranslationUnit(string Key, string Text, double StartSeconds, string SourceLanguage, bool Pending);
 public sealed record TranslationResult(string Key, string SourceText, string Text, string TargetLanguage,
-    double StartSeconds, bool Pending, string State, string Error, int Generation);
+    double StartSeconds, bool Pending, string State, string Error, int Generation, string? SourceLanguage = null);
 public sealed class CaptionSettings
 {
     public bool Enabled { get; set; } = true;
@@ -43,7 +46,9 @@ public sealed record MeetingMetadata(string Id, string Title, string StartedAt, 
                                      string Status, int SummaryCursor);
 public sealed record MeetingData(string Directory, MeetingMetadata Metadata,
                                  List<TranscriptEntry> Entries, List<SummaryEntry> Summaries,
-                                 string ExportError = "");
+                                 string ExportError = "", string? RecordingPath = null);
+public sealed record MeetingRecordingInfo(string MeetingId, string? RecordingPath);
+public sealed record RecordingRetentionPreview(string Token, int DeletionCount, long TotalBytes);
 public sealed record DeletedMeeting(string Id, string Directory, string Title, bool Current);
 public sealed record MeetingItem(string Directory, string Title, string StartedAt, string Status,
                                  string? EndedAt = null)
@@ -162,8 +167,14 @@ public sealed class PromptTemplate
 }
 public sealed class Configuration
 {
-    public int IntervalMinutes { get; set; } = 5;
-    public bool AutomaticSummary { get; set; } = true;
+    [JsonPropertyName("interval_minutes")]
+    public int? SavedIntervalMinutes { get; set; } = 5;
+    [JsonIgnore]
+    public int IntervalMinutes { get => SavedIntervalMinutes ?? 5; set => SavedIntervalMinutes = value; }
+    [JsonPropertyName("automatic_summary")]
+    public bool? SavedAutomaticSummary { get; set; } = true;
+    [JsonIgnore]
+    public bool AutomaticSummary { get => SavedAutomaticSummary ?? false; set => SavedAutomaticSummary = value; }
     public List<ApiProfile> ApiProfiles { get; set; } = [];
     public string SelectedApiProfile { get; set; } = "default";
     public List<PromptTemplate> PromptTemplates { get; set; } = [];
@@ -172,9 +183,16 @@ public sealed class Configuration
     public bool CloseToTray { get; set; }
     public CaptionSettings Captions { get; set; } = new();
     public string? ChatApiProfile { get; set; }
-    public int ChatContextTokens { get; set; } = 272000;
+    [JsonPropertyName("chat_context_tokens")]
+    public int? SavedChatContextTokens { get; set; } = 272000;
+    [JsonIgnore]
+    public int ChatContextTokens { get => SavedChatContextTokens ?? 272000; set => SavedChatContextTokens = value; }
     public string ChatModel { get; set; } = "";
     public string ChatReasoningEffort { get; set; } = "default";
+    public string RecordingRetention { get; set; } = "none";
+    public int RecordingRetentionCount { get; set; } = 10;
+    public string RecordingDirectory { get; set; } = "";
+    public long RecordingBytesPerHour { get; set; } = 115200044;
 }
 public sealed record AudioSourceState(string Source, string? RequestedSource = null,
                                      bool Switching = false, string Error = "");
@@ -198,6 +216,16 @@ public sealed record ModelAsset(string Id, string Name, string Kind, bool Ready,
 {
     public override string ToString() => Name + (Ready ? " · 已下载" : " · 未下载");
 }
-public sealed record ModelDownload(string State, string Message, double Current = 0, double Total = 0);
+public sealed record ModelDownload(string State, string Message, double Current = 0, double Total = 0, string? Target = null, long? Generation = null)
+{
+    public bool Supersedes(ModelDownload previous)
+    {
+        if (Generation != previous.Generation)
+            return Generation.HasValue && (!previous.Generation.HasValue || Generation > previous.Generation);
+        if (previous.State is "completed" or "cancelled" or "failed")
+            return State != "downloading";
+        return State != "downloading" || previous.State != "downloading" || Total != previous.Total || Current >= previous.Current;
+    }
+}
 public sealed record ModelInventory(ModelPreferences Settings, string Directory, List<ModelAsset> Assets,
     ModelDownload Download, List<string>? Sources = null, string Runtime = "crispasr-0.8.45-lc1");

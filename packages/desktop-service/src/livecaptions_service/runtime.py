@@ -11,6 +11,7 @@ from livecaptions_audio.session import SessionRunner
 
 from livecaptions_asr.startup import StartupEvent, StartupObserver, StartupTimer
 
+from ._recordings import SessionRecording
 from .models import ModelSettings, asset_by_id, local_asset
 
 logger = logging.getLogger(__name__)
@@ -155,20 +156,30 @@ class DesktopRuntime:
                 )
             return self._recognizer
 
-    def runner(self, selection: InputSelection) -> SessionRunner:
+    def runner(self, selection: InputSelection, *, recording=None) -> SessionRunner:
         with StartupTimer(self._report).phase("capture_import"):
             from livecaptions_audio import PcmSpool, WasapiRecording
-        return SessionRunner(
-            self.recognizer(),
-            self._segmenter,
-            lambda: WasapiRecording(
+            from livecaptions_audio.recording import RecordingBacklog
+
+        def capture():
+            backlog = PcmSpool()
+            if recording is not None:
+                backlog = RecordingBacklog(backlog, recording)
+            device = WasapiRecording(
                 selection.source,
                 selection.microphone_id,
                 selection.system_id,
                 None,
                 buffer_seconds=90,
-                # Slow (CPU) recognition catches up from a deleted-on-close temporary file
-                # instead of losing audio older than the memory buffer.
-                backlog=PcmSpool(),
-            ),
+                backlog=backlog,
+            )
+            if isinstance(recording, SessionRecording):
+                recording.capture_thread = device.thread
+                recording.capture_done = device.done_event
+            return device
+
+        return SessionRunner(
+            self.recognizer(),
+            self._segmenter,
+            capture,
         )

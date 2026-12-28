@@ -19,6 +19,7 @@ public sealed partial class MainWindow : Window
     private readonly bool verifyCaptions;
     private readonly bool verifyStartup;
     private readonly bool verifyExit;
+    private readonly bool verifyRecordings;
     private readonly string? screenshotPath;
     private CaptionWindow? captions;
     private string? microphoneId, systemId;
@@ -58,13 +59,14 @@ public sealed partial class MainWindow : Window
 
     public MainWindow(DesktopViewModel model, string root, string? verifyFile = null, string? reportPath = null,
                       bool verifyCaptions = false, bool verifyStartup = false, bool verifyExit = false,
-                      string? screenshotPath = null)
+                      string? screenshotPath = null, bool verifyRecordings = false)
     {
         Model = model; this.root = root; this.verifyFile = verifyFile; this.reportPath = reportPath;
         this.verifyCaptions = verifyCaptions;
         this.verifyStartup = verifyStartup;
         this.verifyExit = verifyExit;
         this.screenshotPath = screenshotPath;
+        this.verifyRecordings = verifyRecordings;
         InitializeComponent(); Root.DataContext = model;
         meetingGroups = (CollectionViewSource)Root.Resources["MeetingGroups"];
         ExtendsContentIntoTitleBar = true;
@@ -129,10 +131,18 @@ public sealed partial class MainWindow : Window
         if (summaryScroll is not null) summaryScroll.ViewChanged += (_, _) =>
             summaryFollowing = summaryScroll.ScrollableHeight - summaryScroll.VerticalOffset < 40;
         await Run(Model.ConnectAsync);
+        if (verifyRecordings)
+        {
+            await VerifyRecordingsAsync();
+            await Model.Backend.DisposeAsync();
+            Application.Current.Exit();
+            return;
+        }
         if (verifyStartup)
         {
-            await CaptureVerificationAsync(Root, "startup");
-            Close(); return;
+            try { await CaptureVerificationAsync(Root, "startup"); }
+            finally { Close(); }
+            return;
         }
         if (verifyFile is not null)
         {
@@ -202,6 +212,7 @@ public sealed partial class MainWindow : Window
         SummaryProgress.IsActive = Model.SummaryBusy;
         SummaryProgress.Visibility = Model.SummaryBusy ? Visibility.Visible : Visibility.Collapsed;
         FolderButton.IsEnabled = Model.Directory.Length > 0;
+        RecordingButton.Visibility = string.IsNullOrEmpty(Model.RecordingPath) ? Visibility.Collapsed : Visibility.Visible;
         ExportBar.Message = Model.ExportError;
         ExportBar.IsOpen = Model.ExportError.Length > 0;
         ExportBar.Visibility = ExportBar.IsOpen ? Visibility.Visible : Visibility.Collapsed;
@@ -238,6 +249,7 @@ public sealed partial class MainWindow : Window
             RefreshSettings();
         }
         if (kind == "devices") PopulateDevicePickers();
+        if (renaming && renameOwner != Model.MeetingId) EndRename();
         if ((kind is "meeting" or "meeting.loaded" or "meeting.renamed" or "meeting.deleted") && !renaming)
             TitleEdit.Text = Model.MeetingTitle;
         if (kind == "progress") { progressStarted = DateTime.Now; progressStatus = Model.Status; startupClock.Start(); }
@@ -343,7 +355,8 @@ public sealed partial class MainWindow : Window
         if (closing) return;
         try
         {
-            await lifetime.CloseAsync(Model.Configuration.CloseToTray && !forceExit && verifyFile is null,
+            await lifetime.CloseAsync(Services.WindowLifetime.ShouldHide(Model.Configuration.CloseToTray,
+                forceExit, verifyFile is not null, verifyStartup, verifyExit),
                 () => { tray.Show(); tray.Update(Model.Status); AppWindow.Hide(); },
                 async () =>
                 {

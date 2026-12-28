@@ -190,3 +190,25 @@ def test_meeting_translation_only_runs_with_caption_view_and_drops_closed_result
     finally:
         release.set()
         service.close()
+
+
+def test_translation_start_failure_leaves_original_and_retries(tmp_path, monkeypatch):
+    from livecaptions_service import _translation
+
+    real = _translation.TranslationWorker
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("synthetic")
+
+    service = DesktopService(tmp_path, translator_factory=lambda _: Translator())
+    service.mode = "captions"
+    try:
+        monkeypatch.setattr(_translation, "TranslationWorker", fail)
+        ingest(service)
+        assert service.history.confirmed and "重试" in service.translation_state
+        monkeypatch.setattr(_translation, "TranslationWorker", real)
+        ingest(service, "再次尝试", 2)
+        wait(lambda: bool(service.translations))
+        assert len(service.history.confirmed) == 2
+    finally:
+        service.close()
